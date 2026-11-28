@@ -1102,6 +1102,47 @@ class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
             'api': {'environment': {'OLLAMA_PORT': self.VALUE}},
             'weaviate': {'environment': {'TEXT2VEC_OLLAMA_APIENDPOINT': 'http://ollama:' + self.VALUE}}}})
 
+    # Testing reviewer (#954): the overlay as Compose really resolves it, with
+    # the four files in stack.sh's order. Needs the real Docker CLI (config only:
+    # nothing is built or started, and no Ollama is contacted).
+    def resolve(self, exports, port):
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        env = {k: v for k, v in os.environ.items() if k != 'RAG_VERIFY_OLLAMA_PORT'}
+        env.update({'RAG_VERIFY_PORT': '8081', 'RAG_EXPORTS_DIR': str(exports),
+                    'COMPOSE_FILE': ':'.join(str(ROOT / f) for f in (
+                        'docker-compose.yml', 'docker-compose.external-ollama.yml',
+                        'docker-compose.verify.yml', 'docker-compose.external-ollama.verify.yml'))})
+        if port is not None:
+            env['RAG_VERIFY_OLLAMA_PORT'] = port
+        return subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', '--format', 'json'],
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_resolved_configuration_carries_the_port(self):
+        box = ExternalOllamaPreflightTests.sandbox(self, '127.0.0.1', '200', port='11435')
+        result = self.resolve(box.exports, '11435')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertNotIn('ollama', config['services'])
+        self.assertEqual(config['services']['api']['environment'].get('OLLAMA_PORT'), '11435')
+        self.assertEqual(config['services']['api']['environment'].get('OLLAMA_HOST'), 'ollama')
+        self.assertEqual(config['services']['weaviate']['environment'].get('TEXT2VEC_OLLAMA_APIENDPOINT'),
+                         'http://ollama:11435')
+        # The guard in stack.sh accepts that real configuration, and it is built.
+        (box.root / 'config.json').write_text(json.dumps(config))
+        run = box.run(['bash', str(STACK), 'up', '--external-ollama'], RAG_VERIFY_OLLAMA_PORT='11435',
+                      STUB_UP_OK='1')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        compose = [c[1:] for c in box.calls() if c[0] == 'docker' and c[1:2] == ['compose']]
+        self.assertTrue(any('build' in c or 'up' in c for c in compose), 'the configuration was never built')
+
+    def test_the_overlay_refuses_to_resolve_without_the_port(self):
+        with tempfile.TemporaryDirectory() as exports:
+            result = self.resolve(exports, None)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('set by scripts/verify/stack.sh', result.stderr)
+
 
 class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
     """#954: in external-Ollama mode the checks that need the ollama container
