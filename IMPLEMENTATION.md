@@ -31096,8 +31096,9 @@ and 4 min 10 s in a full run (the Prepare case about 25 s), most of it the large
 26.5 min, which is why it uses `fixed` with the merge.
 
 `23_llm_split.sh` checks that each task uses its own LLM (#671): preparation and gold standard
-generation the build model, query the answer model. It runs only in a full run (`RAG_SKIP_SLOW`
-unset); every other check stays on one model. It ingests the fixtures' `policies.txt` into
+generation the build model, query the answer model. Its host test runs in every run but an
+external-Ollama one (below), and its model checks only in a full run (`RAG_SKIP_SLOW` unset or
+`0`); every other check stays on one model. In a full run it ingests the fixtures' `policies.txt` into
 `VfyLlmSplit`, then runs `llm_split.py` in the api container with `BUILD_LLM_MODEL=qwen2.5:0.5b`
 set for that process only, the answer model left as compose sets it, so neither the API nor the
 compose settings change. `llm_split.py` pulls `qwen2.5:0.5b` into the verify project's Ollama, then
@@ -32176,7 +32177,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `browser/ui_ingest.js` | the browser side of suite 22: the Import and Prepare pages driven as a user does, the observations printed as one JSON line (#641) |
 | `ui_ingest_weaviate.py` | helper for suite 22, run in the API container: the `VfyUiIngest*` collections' documents and chunk text, read only (#641) |
 | `ui_ingest_check.py` | the checks of suite 22, one per subcommand, on the host, and its cleanup (#641) |
-| `23_llm_split.sh` | the build and answer models (#671), full runs only: with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
+| `23_llm_split.sh` | the build and answer models (#671): registers `../tests/test_llm_split.py`, run in every run but an external-Ollama one; in full runs only, with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
 | `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
@@ -37422,8 +37423,9 @@ finally:
 # Build and answer models (#671): preparation and gold standard generation use
 # the build model, query uses the answer model.
 #
-# Slow only (it pulls a small model and makes real LLM calls), so a run with
-# RAG_SKIP_SLOW=1 skips it; every other check stays on one model. It runs
+# Its model checks are slow (they pull a small model and make real LLM calls),
+# so a run with RAG_SKIP_SLOW=1 skips them; its host test (below) runs in every
+# run but an external-Ollama one. Every other check stays on one model. It runs
 # llm_split.py in the api container with BUILD_LLM_MODEL set to a small model
 # for that process only, leaving the answer model as compose sets it: the API
 # itself and the compose settings are not changed. Its collection is
