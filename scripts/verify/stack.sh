@@ -63,8 +63,10 @@
 # --external-ollama (#673) runs the verify project in external-Ollama mode (the
 # checkout's docker-compose.external-ollama.yml): no ollama service, and api and
 # weaviate reach an Ollama installed natively on this host as `ollama`, through
-# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434;
-# #954), so a test-only Ollama on its own port can serve the verify project.
+# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# but `run --external-ollama all` needs it set to another port; 8080 and
+# RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
+# port can serve the verify project.
 # Before anything else it checks that host the way the README's guide does:
 # scripts/check-external-ollama.sh --host-only --port <port> must pass with no
 # warning (Ollama listening only on loopback, or on Linux the docker0 address),
@@ -227,6 +229,15 @@ if [ "$EXTERNAL" = 1 ]; then
   OLLAMA_PORT=$((10#$OLLAMA_PORT))
   { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
     || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  [ "$OLLAMA_PORT" -ne 8080 ] || fail "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."
+  [ "$OLLAMA_PORT" -ne "$PORT" ] \
+    || fail "RAG_VERIFY_OLLAMA_PORT can't be $PORT: that is the verify project's port (RAG_VERIFY_PORT)."
+  # `run --external-ollama all` (#959) runs every suite, so it never falls back
+  # to 11434, the shared native Ollama: it needs a test-only Ollama's port.
+  if [ "$CMD" = run ] && [ "${#ARGS[@]}" -eq 1 ] && [ "${ARGS[0]}" = all ]; then
+    { [ -n "${RAG_VERIFY_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" -ne 11434 ]; } \
+      || fail "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, not 11434: that is the shared native Ollama, which verify runs must not use (#959)."
+  fi
   export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
 fi
 
