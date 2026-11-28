@@ -2,8 +2,9 @@
 # Build and answer models (#671): preparation and gold standard generation use
 # the build model, query uses the answer model.
 #
-# Slow only (it pulls a small model and makes real LLM calls), so a run with
-# RAG_SKIP_SLOW=1 skips it; every other check stays on one model. It runs
+# Its model checks are slow (they pull a small model and make real LLM calls),
+# so a run with RAG_SKIP_SLOW=1 skips them; its host test (below) runs in every
+# run but an external-Ollama one. Every other check stays on one model. It runs
 # llm_split.py in the api container with BUILD_LLM_MODEL set to a small model
 # for that process only, leaving the answer model as compose sets it: the API
 # itself and the compose settings are not changed. Its collection is
