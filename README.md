@@ -674,9 +674,11 @@ never pulls, installs, deletes or unloads a model in it, and never changes its
 server settings: it checks that the models it needs are there and tells you
 what to pull.
 
-Tested with Ollama v0.40.18 (the release the CI job pins; macOS and Linux).
-Older than 0.3.14, the version the contained stack runs, isn't supported. The
-Windows steps below are **not yet verified**.
+Tested with Ollama v0.40.18, the release the CI job pins: on Linux by that
+job; on macOS the stack's relay (step 3) was checked against v0.40.18, and a
+full verify run on macOS is still to come. Older than 0.3.14, the version the
+contained stack runs, isn't supported. The Windows steps below are **not yet
+verified**.
 
 ### 1. Install Ollama
 
@@ -720,8 +722,13 @@ delete its models. Keep it where only this machine's Docker reaches it, never
 on `0.0.0.0`.
 
 - **Docker Desktop (macOS, Windows):** keep Ollama's default, `127.0.0.1:11434`.
-  The containers reach it through Docker Desktop's `host-gateway`, which leads
-  to the host's loopback.
+  The stack reaches it through Docker Desktop's `host-gateway`, which leads
+  to the host's loopback. Ollama on loopback refuses (`403 Forbidden`) a
+  request whose host name isn't a local one (`localhost`, `*.local`,
+  `*.internal`), and the containers call it `ollama`. So the overlay runs a
+  small relay, `ollama-relay` (nginx, the proxy's image): it answers as
+  `ollama` inside the stack and passes each request on to the host as
+  `host.docker.internal`, which Ollama accepts (#966). It publishes no port.
 - **Linux:** a container can't reach the host's `127.0.0.1`. Bind Ollama to the
   `docker0` bridge address, which is what `host-gateway` resolves to (find it
   with `ip -4 addr show docker0`; by default `172.17.0.1`):
@@ -1469,6 +1476,7 @@ rag-docker/
 │   ├── nginx.conf        # The default server: HTTP on port 80
 │   ├── nginx.lan.conf    # LAN mode's server: TLS on port 443 (#26)
 │   ├── locations.conf    # Routes /api/ to API, / to UI; shared by both
+│   ├── ollama-relay.conf.template # External-Ollama mode's relay to the host's Ollama (#966)
 │   └── certs/            # Your own LAN mode certificate, if any (ignored by git)
 ├── exports/              # Export packages land here (bind mount)
 ├── docker-compose.yml

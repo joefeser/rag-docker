@@ -437,16 +437,24 @@ The stack uses an Ollama it doesn't run, usually one installed natively on the s
 its own `ollama` container. It is opt-in: only `docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml
 ...` turns it on, alone or listed last after LAN mode's and query-only mode's files; the contained stack stays the
 default. It applies to full and query-only instances. README "External Ollama (native)" is the setup guide for
-macOS, Linux and Windows (Windows not yet verified); tested with Ollama v0.40.18, and older than 0.3.14 isn't
+macOS, Linux and Windows (Windows not yet verified); tested with Ollama v0.40.18 (on Linux by the CI job; on macOS
+the relay below was checked against it, a full macOS verify run still to come), and older than 0.3.14 isn't
 supported.
 
 **File:** `docker-compose.external-ollama.yml`. Over the base file:
 - `ollama`: `profiles: [contained-ollama]`, never enabled, so it is neither created nor started;
-- `api` and `weaviate`: `extra_hosts: ["ollama:host-gateway"]`. The name `ollama` reaches the host (Docker Desktop:
-  the host's loopback; Linux: the `docker0` address), so `OLLAMA_HOST` stays `ollama`, Weaviate's
-  `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`, nothing is
-  migrated, and reindex's endpoint check (§3.1, tuning) keeps passing;
-- `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with only `weaviate` healthy, and `volumes: !override`
+- `ollama-relay` (#966): `nginx:1.29-alpine` (the `proxy` image), on `rag-internal` with the alias `ollama`,
+  `extra_hosts: ["host.docker.internal:host-gateway"]`, `OLLAMA_RELAY_PORT: "11434"`, and one read-only mount,
+  `proxy/ollama-relay.conf.template` at `/etc/nginx/templates/default.conf.template`; no published port. It listens
+  on `OLLAMA_RELAY_PORT` and forwards every request, unbuffered, with no body limit and 3600 s timeouts, to
+  `http://host.docker.internal:<port>`, which reaches the host (Docker Desktop: the host's loopback; Linux: the
+  `docker0` address). Ollama on loopback answers 403 to a request whose `Host` isn't a local name (`localhost`,
+  `*.local`, `*.internal`, a private address), so the name `ollama` can't go to the host directly; the relay's
+  `Host` is `host.docker.internal:<port>`. `api` and `weaviate` set no `extra_hosts`: `OLLAMA_HOST` stays `ollama`,
+  Weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`,
+  nothing is migrated, reindex's endpoint check (§3.1, tuning) keeps passing, and moving between the modes needs
+  nothing;
+- `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with `weaviate` healthy and `ollama-relay` started, and `volumes: !override`
   with the base file's api mounts except `ollama_models:/ollama`. A user's own override file comes before it in the
   `-f` list; api mounts it adds are dropped unless repeated in a later file.
 
@@ -5251,10 +5259,11 @@ The stack uses a native Ollama on the host instead of its own container (§2.7).
 reviewer's full `stack.sh run` and `stack.sh run --external-ollama` (on the maintainer's Mac, with native Ollama
 v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 
-- [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, gives api and weaviate exactly
-      `ollama:host-gateway`, makes the api wait only for weaviate, drops only its model-store mount and sets
-      `RAG_EXTERNAL_OLLAMA=true`, alone and after the LAN and query-only files; the base file keeps the contained
-      default.
+- [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, adds the `ollama-relay` (the alias
+      `ollama`, `host.docker.internal:host-gateway`, its template; #966) and its config forwards to
+      `host.docker.internal` on its port, gives api and weaviate no `extra_hosts`, makes the api wait for weaviate
+      and the relay, drops only its model-store mount and sets `RAG_EXTERNAL_OLLAMA=true`, alone and after the LAN
+      and query-only files; the base file keeps the contained default.
       *Evidence: `test_external_ollama.py` `ComposeFileTests` (suite 26, every run); `docker compose config` in
       `stack.sh --external-ollama`'s guard.*
 - [ ] The three settings are validated; `/api/chat` carries `num_ctx` and `keep_alive`, embedding requests go to
@@ -5274,7 +5283,8 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       pull.
       *Evidence: `test_check_external_ollama.py`, `test_external_ollama.py` `OllamaCheckTests`; suite 26.*
 - [ ] `stack.sh --external-ollama` refuses a host that doesn't follow the guide before any Docker command, uses no
-      model copy, and its guard allows exactly `ollama:host-gateway` on api and weaviate and no ollama service.
+      model copy, and its guard allows `extra_hosts` and a network alias only on the `ollama-relay`, exactly as the
+      overlay sets them, none on api and weaviate, and no ollama service.
       *Evidence: `test_verify_stack.py` `ExternalOllamaGuardTests` and `ExternalOllamaPreflightTests`.*
 - [ ] In external-Ollama mode no verify suite pulls, deletes, creates, copies or pushes a model: `23_llm_split`
       skips before it touches the stack, and `llm_split.py` refuses before any request.

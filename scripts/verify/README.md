@@ -367,9 +367,12 @@ README's "External Ollama (native)" says, with its models already pulled: `stack
 `scripts/check-external-ollama.sh --host-only --port <port>` from the harness (Ollama listening only on loopback, or on
 Linux the `docker0` address; a warning fails the run) and asks the host's Ollama for `/api/version`, before any Docker
 command;
-it never installs Ollama or pulls a model, and the model copy isn't used. The guard then allows `extra_hosts` exactly
-`ollama:host-gateway` on api and weaviate, and refuses a configuration that still has an ollama service. The suite
-checks that no ollama service runs, `python -m ollama_check` in the api container, `/health/details` (the version,
+it never installs Ollama or pulls a model, and the model copy isn't used. The guard then allows `extra_hosts` and a
+network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
+`host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
+a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
+loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
+checks that no ollama service runs and the relay does, `python -m ollama_check` in the api container, `/health/details` (the version,
 memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
@@ -379,9 +382,9 @@ number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY
 Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
 Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
 listener check (`--port`), the `/api/version` probe and, through the harness overlay
-`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT` and weaviate's
-`TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a port, so without the overlay the
-containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT`, weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT` and the relay's `OLLAMA_RELAY_PORT` (it listens on and forwards to that port): without
+the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
 verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
 `export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
 external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
@@ -1156,7 +1159,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `lan_stack.py` | the stack checks of `18_lan.sh` in a `--lan` run, one per subcommand (#26) |
 | `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
 | `docker-compose.lan.verify.yml` | the harness overlay of a `--lan` run: TLS on loopback at the verify port, the verify image for `tls-init`, reserved test names (#26) |
-| `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954) |
+| `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT`, weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and the ollama-relay's `OLLAMA_RELAY_PORT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954, #966) |
 | `16_api_paths.sh` | ingest, query, metrics and health API paths (#399), run last by suite 01: `NO_SUPPORTED_FILES`, `JOB_NOT_FOUND`, schema rules, the proxy's `/api/` timeouts, `/metrics/latency`, a default query and its metric (LLM); opt-in restart and first-start checks |
 | `../tests/test_api_paths.py` | controlled ingest error, `/query` default, §6 prompt, query metric, retrieval-config file, ingest-config file (#515), `/metrics/latency` and `/health` probe regressions (#399), registered by `16_api_paths.sh` |
 | `../tests/test_ollama_entrypoint.py` | `ollama/entrypoint.sh` with stub commands, on the host: skip present models, timed pull, retries (#399), registered by `16_api_paths.sh` |
