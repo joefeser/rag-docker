@@ -2,9 +2,9 @@
 #
 # Check an external Ollama for rag-docker (#673): README "External Ollama (native)".
 #
-#   bash scripts/check-external-ollama.sh              # on the host, from anywhere
-#   bash scripts/check-external-ollama.sh --host-only  # only the listener check
-#   bash scripts/check-external-ollama.sh --port N     # another port (default 11434)
+#   bash scripts/check-external-ollama.sh                        # on the host, from anywhere
+#   bash scripts/check-external-ollama.sh --host-only            # only the listener check
+#   bash scripts/check-external-ollama.sh --host-only --port N   # the listener check on another port (default 11434)
 #
 # 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
 #    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
@@ -32,14 +32,19 @@ usage() {
 
 HOST_ONLY=0
 PORT=11434
+PORT_SET=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) HOST_ONLY=1; shift ;;
-    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; shift 2 ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; PORT_SET=1; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
 done
+
+# --port only with --host-only (#959): the container check reaches the api's
+# own configured port, whatever --port says.
+[ "$PORT_SET" = 0 ] || [ "$HOST_ONLY" = 1 ] || usage
 
 case "$PORT" in ''|*[!0-9]*) usage ;; esac
 [ "${#PORT}" -le 5 ] || usage

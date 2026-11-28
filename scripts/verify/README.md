@@ -374,19 +374,22 @@ memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
 
-The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a
-port number from 1 to 65535, or the run stops before any Docker command. It reaches the listener check (`--port`), the
-`/api/version` probe and, through the harness overlay `docker-compose.external-ollama.verify.yml` loaded last, the
-api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a
-port, so without the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native
-Ollama on its own port serve verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the
-setting with its other `export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all`
-runs every suite in external-Ollama mode. The checks that need the ollama container skip there, each with an
-"external-Ollama mode:" reason, and the before-release container run covers them: `01_infrastructure`'s exact service
-inventory (and its repeats after the opt-in restarts; suite 26 checks that no ollama service runs),
-`05_transfer`'s E30 mismatch exports (they ask for models, which external mode refuses first) and its #452
-install-then-report check (no ollama container mounts the model copy), and all of `23_llm_split`. The rest of each
-suite runs.
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a port
+number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY_PORT`, or the run stops before any
+Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
+Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
+listener check (`--port`), the `/api/version` probe and, through the harness overlay
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT` and weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a port, so without the overlay the
+containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
+`export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
+external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
+reason, and the before-release container run covers them: `01_infrastructure`'s exact service inventory (and its
+repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
+(they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
+mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
+store), and all of `23_llm_split`. The rest of each suite runs.
 
 ## Continuous integration
 
