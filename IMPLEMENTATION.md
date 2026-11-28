@@ -5343,11 +5343,13 @@ def keep_alive() -> int | str:
 
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
-    """The query vector for `text`: `/api/embed`, the endpoint and body Weaviate's
-    text2vec-ollama uses, so it is the unit-length vector Weaviate stores for the
-    same text (#936). `/api/embeddings` returns the model's raw vector, not unit
-    length, which put `dot` and `l2-squared` scores on another scale. An empty
-    `embeddings` (an empty text) gives `[]`."""
+    """The query vector for `text`: `/api/embed`, the endpoint and input Weaviate's
+    text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector), so it
+    is the unit-length vector Weaviate makes for the same string (#936): Weaviate
+    stores a document's vector for `content <text>` (the property name first) and
+    embeds a question bare, as its own `near_text` does. `/api/embeddings` returns
+    the model's raw vector, not unit length, which put `dot` and `l2-squared` scores
+    on another scale. An empty `embeddings` (an empty text) gives `[]`."""
     # keep_alive only: the embedding model keeps its own context (num_ctx), as
     # Weaviate's own embedding calls do (#673).
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -41432,8 +41434,9 @@ class RequestBodyTests(unittest.TestCase):
                     self.assertIs(type(body["keep_alive"]), type(sent))
 
     def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
-        # The endpoint and body Weaviate's text2vec-ollama uses, so the query vector
-        # is the unit-length one Weaviate stores; never /api/embeddings (#936).
+        # The endpoint and input Weaviate's text2vec-ollama uses (plus keep_alive,
+        # which doesn't change the vector), so the query vector is the unit-length
+        # one Weaviate makes for the same string; never /api/embeddings (#936).
         for on in (False, True):
             with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
                 vector = asyncio.run(ollama_client.embed("a question"))
@@ -52836,7 +52839,8 @@ def stored_vector_matches(coll, metric, text):
     its name (the collection's properties have vectorize_property_name on), so the
     probe has only `content` and its stored vector is Ollama's /api/embed vector of
     `content <text>`. The API's vector for that same string must match it: the same
-    endpoint, body and normalisation. (The bare text differs, cosine about 0.97, by
+    endpoint, input and normalisation (the API also sends `keep_alive`, which doesn't
+    change the vector). (The bare text differs, cosine about 0.97, by
     design: a question is embedded without a property name, as Weaviate's own
     near_text does; the score checks below cover that.) The probe is deleted before
     any question is asked."""

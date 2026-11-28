@@ -207,8 +207,9 @@ class RequestBodyTests(unittest.TestCase):
                     self.assertIs(type(body["keep_alive"]), type(sent))
 
     def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
-        # The endpoint and body Weaviate's text2vec-ollama uses, so the query vector
-        # is the unit-length one Weaviate stores; never /api/embeddings (#936).
+        # The endpoint and input Weaviate's text2vec-ollama uses (plus keep_alive,
+        # which doesn't change the vector), so the query vector is the unit-length
+        # one Weaviate makes for the same string; never /api/embeddings (#936).
         for on in (False, True):
             with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
                 vector = asyncio.run(ollama_client.embed("a question"))
