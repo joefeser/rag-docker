@@ -73,8 +73,9 @@ else
 fi
 
 echo
-# Five services, six with telemetry; one fewer with an external Ollama (#673).
-EXPECTED=$((5 + TELEMETRY - EXTERNAL))
+# Five services, six with telemetry. With an external Ollama (#673) the
+# ollama-relay takes the ollama service's place (#966).
+EXPECTED=$((5 + TELEMETRY))
 if [ "$EXTERNAL" = 1 ]; then
   echo "Waiting for the $EXPECTED services to be running (docker compose up has already waited for weaviate and api to report healthy)..."
 else

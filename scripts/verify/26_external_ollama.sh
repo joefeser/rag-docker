@@ -5,11 +5,11 @@
 # test_check_external_ollama.py on the host (the helper, with stub tools). The
 # external-mode checks need `stack.sh run --external-ollama`, on a host with a
 # native Ollama set up as README "External Ollama (native)" says (its models
-# pulled): no ollama service runs, the api container's check passes,
-# /api/health/details reports the version and what the shared Ollama has
-# loaded, ingest proves Weaviate reaches the host's Ollama through
-# host-gateway, export with models is refused and one without them imports
-# back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
+# pulled): no ollama service runs and the ollama-relay does, the api
+# container's check passes, /api/health/details reports the version and what
+# the shared Ollama has loaded, ingest proves Weaviate reaches the host's
+# Ollama through the ollama-relay (#966), export with models is refused and
+# one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
 # questions return the fixture. Anywhere else they are skipped. Nothing here
 # pulls, loads or unloads a model in the host's Ollama.
 cd "$(dirname "$0")" && . ./lib.sh
@@ -43,11 +43,17 @@ case " $services " in
   *) true ;;
 esac
 check "no ollama service runs in the project" $? "services: $services"
+running=$(cd "$REPO_ROOT" && docker compose ps --services --filter status=running 2>/dev/null | tr '\n' ' ')
+case " $running " in
+  *" ollama-relay "*) true ;;
+  *) false ;;
+esac
+check "the ollama-relay runs (the name ollama, forwarding to the host's Ollama, #966)" $? "running: $running"
 _rag_require_lock_owner
 (cd "$REPO_ROOT" && docker compose exec -T api python -m ollama_check </dev/null) > "$OUT" 2>&1
 check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
 grep -q "^ollama-check: ok: reached Ollama " "$OUT"
-check "... and it reached the host's Ollama through ollama:host-gateway" $? "$(head -3 "$OUT")"
+check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
 
 section "Health in external mode"
 check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"

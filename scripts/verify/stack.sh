@@ -62,8 +62,9 @@
 #
 # --external-ollama (#673) runs the verify project in external-Ollama mode (the
 # checkout's docker-compose.external-ollama.yml): no ollama service, and api and
-# weaviate reach an Ollama installed natively on this host as `ollama`, through
-# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# weaviate reach an Ollama installed natively on this host as `ollama`, the
+# ollama-relay service (nginx), which forwards to the host as
+# host.docker.internal through host-gateway (#966). That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
 # but `run --external-ollama all` needs it set to another port; 8080 and
 # RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
 # port can serve the verify project.
@@ -72,12 +73,13 @@
 # warning (Ollama listening only on loopback, or on Linux the docker0 address),
 # and that Ollama must answer on that port. Nothing here installs Ollama or
 # pulls a model into it: its models must already be there, or the start fails
-# with the `ollama pull` lines. The model copy is not used. host-gateway maps a
-# name, not a port, so the harness's docker-compose.external-ollama.verify.yml,
-# loaded last, gives the api OLLAMA_PORT and weaviate its endpoint at that port.
-# The guard then allows exactly `ollama:host-gateway` as extra_hosts on api and
-# weaviate, and nothing else, and refuses a configuration that still has an
-# ollama service. Without suite names, an --external-ollama run runs
+# with the `ollama pull` lines. The model copy is not used. The harness's
+# docker-compose.external-ollama.verify.yml, loaded last, gives the api
+# OLLAMA_PORT, weaviate its endpoint and the relay its port, all that port.
+# The guard then allows extra_hosts and a network alias only on ollama-relay,
+# exactly as the overlay sets them (nginx:1.29-alpine, host.docker.internal at
+# host-gateway, the alias `ollama` on rag-internal), none on api and weaviate,
+# and refuses a configuration that still has an ollama service. Without suite names, an --external-ollama run runs
 # 26_external_ollama; `run --external-ollama all` runs every suite, and the
 # checks that need the ollama container skip (#954).
 #
@@ -574,24 +576,35 @@ for svc, service in services.items():
     allowed = SERVICE_KEYS
     if svc in ('otel-collector', 'otel-capture'):
         allowed = allowed | {'profiles', 'mem_limit', 'cpus', 'stop_grace_period', 'read_only', 'logging'}
-    if mode == 'external-ollama' and svc in ('api', 'weaviate'):
+    if mode == 'external-ollama' and svc == 'ollama-relay':
         allowed = allowed | {'extra_hosts'}
     if extra(service, allowed):
         problems.append(f"(h) service {svc!r} uses keys not allowed: {extra(service, allowed)}")
 
-# (k) external-Ollama mode (#673): api and weaviate may name the host only as
-# `ollama`, at host-gateway, and nothing else; the ollama service is left out.
+# (k) external-Ollama mode (#673): only the ollama-relay (#966) names the host,
+# exactly as the overlay does: nginx:1.29-alpine, host.docker.internal at
+# host-gateway, and the alias `ollama` on rag-internal; api and weaviate name
+# no host; the ollama service is left out.
+RELAY_ALIAS = {'rag-internal': {'aliases': ['ollama']}}
 if mode == 'external-ollama':
     for svc in ('api', 'weaviate'):
         hosts = (services.get(svc) or {}).get('extra_hosts')
-        if hosts is None:
-            continue
+        if hosts is not None:
+            problems.append(f"(k) service {svc!r} sets extra_hosts {hosts!r}; only ollama-relay may")
+    relay = services.get('ollama-relay')
+    if relay is not None:
+        if normalise(relay.get('image') or '') != 'nginx:1.29-alpine':
+            problems.append(f"(k) ollama-relay uses the image {relay.get('image')!r}, not nginx:1.29-alpine")
+        hosts = relay.get('extra_hosts')
         if isinstance(hosts, dict):
             hosts = [f"{name}={value}" for name, value in hosts.items()]
         if not (isinstance(hosts, list) and len(hosts) == 1
-                and hosts[0] in ('ollama=host-gateway', 'ollama:host-gateway')):
-            problems.append(f"(k) service {svc!r} sets extra_hosts {hosts!r}; only "
-                            f"['ollama:host-gateway'] is allowed")
+                and hosts[0] in ('host.docker.internal=host-gateway', 'host.docker.internal:host-gateway')):
+            problems.append(f"(k) ollama-relay sets extra_hosts {hosts!r}; only "
+                            f"['host.docker.internal:host-gateway'] is allowed")
+        if relay.get('networks') != RELAY_ALIAS:
+            problems.append(f"(k) ollama-relay joins {relay.get('networks')!r}; only "
+                            f"{RELAY_ALIAS!r} is allowed")
     if 'ollama' in services:
         problems.append("(k) the ollama service must be left out in external-Ollama mode")
 if {'otel-collector', 'otel-capture'} & services.keys():
@@ -674,7 +687,8 @@ for svc, service in services.items():
     for name, options in joined.items():
         if name not in networks:
             problems.append(f"(j) service {svc!r} joins the undeclared network {name!r}")
-        if options:
+        if options and not (mode == 'external-ollama' and svc == 'ollama-relay'
+                            and {name: options} == RELAY_ALIAS):
             problems.append(f"(j) service {svc!r} sets options on network {name!r}")
 
 # (c) exactly one published port: the proxy, on loopback, the verify port,
