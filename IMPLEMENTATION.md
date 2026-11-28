@@ -499,6 +499,27 @@ services:
       RAG_LAN_HOSTNAMES: "vfy-lan.invalid,192.0.2.10"
 ```
 
+### docker-compose.external-ollama.verify.yml
+
+```yaml
+# Overlay for external-Ollama mode on the disposable verify project (#673, #954).
+# Loaded only by scripts/verify/stack.sh --external-ollama, last, after the
+# checkout's docker-compose.external-ollama.yml and docker-compose.verify.yml,
+# from the harness checkout. Run any other way, it refuses to resolve.
+#
+# The native Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434, set by
+# stack.sh). host-gateway maps the name `ollama` to the host, not a port, so the
+# api and weaviate are given the port here: every Ollama URL and every
+# collection's stored endpoint is then http://ollama:<port>.
+services:
+  api:
+    environment:
+      OLLAMA_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+  weaviate:
+    environment:
+      TEXT2VEC_OLLAMA_APIENDPOINT: "http://ollama:${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+```
+
 ### ollama/entrypoint.sh
 
 ```bash
@@ -5302,7 +5323,6 @@ def _sample_chunks_sync(collection_name: str, limit: int, seed: int | None = Non
 ```python
 from __future__ import annotations
 from services import telemetry
-import logging
 import re
 import time
 
@@ -5311,12 +5331,6 @@ import httpx
 from config import settings
 
 _BASE = f"http://{settings.ollama_host}:{settings.ollama_port}"
-_log = logging.getLogger(__name__)
-
-# Set once /api/embeddings answers 404 for a missing route: an Ollama that has
-# dropped the older endpoint, superseded by /api/embed (#673). Every later
-# embedding goes to /api/embed, the endpoint Weaviate's text2vec-ollama calls.
-_use_embed = False
 
 
 def keep_alive() -> int | str:
@@ -5327,43 +5341,24 @@ def keep_alive() -> int | str:
     return int(value) if re.fullmatch(r"-?[0-9]+", value) else value
 
 
-def _route_missing(resp: httpx.Response) -> bool:
-    """A 404 for the route itself, not for the model: Ollama answers a missing
-    model with a JSON `error` ("model ... not found"), and a missing route with
-    plain text ("404 page not found")."""
-    if resp.status_code != 404:
-        return False
-    try:
-        body = resp.json()
-    except ValueError:
-        return True
-    return not (isinstance(body, dict) and "error" in body)
-
-
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
+    """The query vector for `text`: `/api/embed`, the endpoint and body Weaviate's
+    text2vec-ollama uses, so it is the unit-length vector Weaviate stores for the
+    same text (#936). `/api/embeddings` returns the model's raw vector, not unit
+    length, which put `dot` and `l2-squared` scores on another scale. An empty
+    `embeddings` (an empty text) gives `[]`."""
     # keep_alive only: the embedding model keeps its own context (num_ctx), as
     # Weaviate's own embedding calls do (#673).
-    global _use_embed
     async with httpx.AsyncClient(timeout=60.0) as client:
-        if not _use_embed:
-            resp = await client.post(
-                f"{_BASE}/api/embeddings",
-                json={"model": settings.embed_model, "prompt": text,
-                      "keep_alive": keep_alive()},
-            )
-            if not _route_missing(resp):
-                resp.raise_for_status()
-                return resp.json()["embedding"]
-            _use_embed = True
-            _log.warning("Ollama answered 404 for /api/embeddings; using /api/embed from now on")
         resp = await client.post(
             f"{_BASE}/api/embed",
             json={"model": settings.embed_model, "input": text,
                   "keep_alive": keep_alive()},
         )
         resp.raise_for_status()
-        return resp.json()["embeddings"][0]
+        embeddings = resp.json()["embeddings"]
+        return embeddings[0] if embeddings else []
 
 
 async def _chat(model: str, system: str, user: str) -> str:
@@ -30981,6 +30976,8 @@ bash scripts/verify/stack.sh run 02 04              # only the named suites
 bash scripts/verify/stack.sh run --lan              # LAN mode, TLS on loopback only (#26)
 bash scripts/verify/stack.sh run --query-only       # query-only mode on a second instance (#670)
 bash scripts/verify/stack.sh run --external-ollama  # a native Ollama on this host (#673)
+bash scripts/verify/stack.sh run --external-ollama all  # every suite in external-Ollama mode (#954)
+RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama all  # a native Ollama on another port
 ```
 
 Exits non-zero if any check fails.
@@ -31174,8 +31171,8 @@ against" below).
 
 | Command | What it does |
 |---|---|
-| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). |
+| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
+| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -31328,18 +31325,33 @@ need PyYAML on the host; without it they are skipped.
 
 `26_external_ollama.sh` checks external-Ollama mode (#673, SPECIFICATIONS.md §2.7 and §10.12). In every run
 `../tests/test_external_ollama.py` runs in the API image with no network (the settings, the request bodies in both
-modes and the `/api/embed` fallback, the tag-exact check, `/health/details`, the start-up lines, import and export,
+modes and the embedding endpoint (`/api/embed` only, #936), the tag-exact check, `/health/details`, the start-up lines, import and export,
 `python -m ollama_check`, the overlay and `install-offline.sh --external-ollama`). The rest needs
 `stack.sh run --external-ollama`, which runs this suite alone, on a host whose native Ollama is set up as the main
 README's "External Ollama (native)" says, with its models already pulled: `stack.sh` first runs
-`scripts/check-external-ollama.sh --host-only` from the harness (Ollama listening only on loopback, or on Linux the
-`docker0` address; a warning fails the run) and asks the host's Ollama for `/api/version`, before any Docker command;
+`scripts/check-external-ollama.sh --host-only --port <port>` from the harness (Ollama listening only on loopback, or on
+Linux the `docker0` address; a warning fails the run) and asks the host's Ollama for `/api/version`, before any Docker
+command;
 it never installs Ollama or pulls a model, and the model copy isn't used. The guard then allows `extra_hosts` exactly
 `ollama:host-gateway` on api and weaviate, and refuses a configuration that still has an ollama service. The suite
 checks that no ollama service runs, `python -m ollama_check` in the api container, `/health/details` (the version,
 memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
+
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a
+port number from 1 to 65535, or the run stops before any Docker command. It reaches the listener check (`--port`), the
+`/api/version` probe and, through the harness overlay `docker-compose.external-ollama.verify.yml` loaded last, the
+api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a
+port, so without the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native
+Ollama on its own port serve verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the
+setting with its other `export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all`
+runs every suite in external-Ollama mode. The checks that need the ollama container skip there, each with an
+"external-Ollama mode:" reason, and the before-release container run covers them: `01_infrastructure`'s exact service
+inventory (and its repeats after the opt-in restarts; suite 26 checks that no ollama service runs),
+`05_transfer`'s E30 mismatch exports (they ask for models, which external mode refuses first) and its #452
+install-then-report check (no ollama container mounts the model copy), and all of `23_llm_split`. The rest of each
+suite runs.
 
 ## Continuous integration
 
@@ -32106,6 +32118,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `lan_stack.py` | the stack checks of `18_lan.sh` in a `--lan` run, one per subcommand (#26) |
 | `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
 | `docker-compose.lan.verify.yml` | the harness overlay of a `--lan` run: TLS on loopback at the verify port, the verify image for `tls-init`, reserved test names (#26) |
+| `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954) |
 | `16_api_paths.sh` | ingest, query, metrics and health API paths (#399), run last by suite 01: `NO_SUPPORTED_FILES`, `JOB_NOT_FOUND`, schema rules, the proxy's `/api/` timeouts, `/metrics/latency`, a default query and its metric (LLM); opt-in restart and first-start checks |
 | `../tests/test_api_paths.py` | controlled ingest error, `/query` default, §6 prompt, query metric, retrieval-config file, ingest-config file (#515), `/metrics/latency` and `/health` probe regressions (#399), registered by `16_api_paths.sh` |
 | `../tests/test_ollama_entrypoint.py` | `ollama/entrypoint.sh` with stub commands, on the host: skip present models, timed pull, retries (#399), registered by `16_api_paths.sh` |
@@ -32114,6 +32127,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_metrics.py` | controlled metrics-file regressions (#374): a failed write keeps the answer, the bound, crash-safe compaction, reload after a restart; registered by suite 03 |
 | `../tests/test_citation_score.py` | controlled citation-score regressions (#376): each metric's distance-to-score conversion, best first, missing values and unknown metrics as `null`, a failed metric read as the 503, the metric read on every query; registered by suite 03 |
 | `citation_score.py` | helper for suite 03 (#376), run in the API container: citation scores of known vectors on a real Weaviate for each distance metric, and after a collection is recreated with another metric |
+| `query_embedding.py` | helper for suite 03 (#936), run in the API container: Ollama's two embedding endpoints compared for one text, the API's query vector against Weaviate's stored one, and `dot` and `l2-squared` collections citing their own fixture with the `semantic` mode's scores |
 | `08_overlap.sh` | called by suite02 (and thus all.sh); runs `test_overlap_chunks.py` in the API image with the repository mounted read-only and no network; real parser/ingest/Weaviate text-storage check on an owned fixture with vectorization disabled; optional `RAG_OVERLAP_REAL_EMBEDDING=1` model acceptance |
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
@@ -32164,7 +32178,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
 | `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
-| `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673) |
+| `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
@@ -32703,6 +32717,17 @@ vectors, asks `/query` in the `hnsw` and `flat` modes with the models controlled
 scores against the expected similarities; then it deletes the cosine collection, recreates it
 with l2-squared, and checks the next query uses the new metric. With models, the suite checks
 that in each of the four modes the citation scores are numbers, highest first.
+
+Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
+SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
+container with the embedding model real and the reformulation and answer controlled. It reports,
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine,
+and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
+embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
+probe object holding only that text (deleted before the questions); and, for a known question in
+each collection, that the `hnsw` and `flat` modes cite its own fixture first, with the `semantic`
+mode's scores for the same chunks (within 1e-3). Its collections are deleted at the end.
 `browser/query_config.js` (suite 06) checks that the Q&A page shows a score with 3 decimals and
 `n/a` for a `null` score.
 
@@ -32995,15 +33020,21 @@ exit "$overall"
 # --external-ollama (#673) runs the verify project in external-Ollama mode (the
 # checkout's docker-compose.external-ollama.yml): no ollama service, and api and
 # weaviate reach an Ollama installed natively on this host as `ollama`, through
-# host-gateway. Before anything else it checks that host the way the README's
-# guide does: scripts/check-external-ollama.sh --host-only must pass with no
+# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434;
+# #954), so a test-only Ollama on its own port can serve the verify project.
+# Before anything else it checks that host the way the README's guide does:
+# scripts/check-external-ollama.sh --host-only --port <port> must pass with no
 # warning (Ollama listening only on loopback, or on Linux the docker0 address),
-# and that Ollama must answer on port 11434. Nothing here installs Ollama or
+# and that Ollama must answer on that port. Nothing here installs Ollama or
 # pulls a model into it: its models must already be there, or the start fails
-# with the `ollama pull` lines. The model copy is not used. The guard then
-# allows exactly `ollama:host-gateway` as extra_hosts on api and weaviate, and
-# nothing else, and refuses a configuration that still has an ollama service.
-# Without suite names, an --external-ollama run runs 26_external_ollama.
+# with the `ollama pull` lines. The model copy is not used. host-gateway maps a
+# name, not a port, so the harness's docker-compose.external-ollama.verify.yml,
+# loaded last, gives the api OLLAMA_PORT and weaviate its endpoint at that port.
+# The guard then allows exactly `ollama:host-gateway` as extra_hosts on api and
+# weaviate, and nothing else, and refuses a configuration that still has an
+# ollama service. Without suite names, an --external-ollama run runs
+# 26_external_ollama; `run --external-ollama all` runs every suite, and the
+# checks that need the ollama container skip (#954).
 #
 # --telemetry checks the collector image against this checkout's own
 # telemetry/image.json, so a PR that changes the pin is refused. To evaluate
@@ -33126,6 +33157,13 @@ if [ "$CMD" = query-only-mode ]; then
     || fail "query-only-mode needs --package with a package name (ragpkg-*.tar.gz), not '$QO_PACKAGE'."
 fi
 [ "$PIN_SET" = 0 ] || [ "$TELEMETRY" = 1 ] || fail "--telemetry-pin requires --telemetry."
+# `all` (#954): every suite, only as the one suite name of run --external-ollama.
+for arg in ${ARGS[@]+"${ARGS[@]}"}; do
+  if [ "$arg" = all ]; then
+    { [ "$CMD" = run ] && [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 1 ]; } \
+      || fail "'all' runs every suite, and only as the one suite name of run --external-ollama."
+  fi
+done
 
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
@@ -33135,6 +33173,19 @@ esac
 PORT=$((10#$PORT))
 { [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ]; } || fail "RAG_VERIFY_PORT must be from 1024 to 65535, not $PORT."
 [ "$PORT" -ne 8080 ] || fail "RAG_VERIFY_PORT can't be 8080: that is the live rag-docker stack's port."
+
+# The native Ollama's port in external-Ollama mode (#954): read only there.
+if [ "$EXTERNAL" = 1 ]; then
+  OLLAMA_PORT="${RAG_VERIFY_OLLAMA_PORT:-11434}"
+  case "$OLLAMA_PORT" in
+    ''|*[!0-9]*) fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'." ;;
+  esac
+  [ "${#OLLAMA_PORT}" -le 5 ] || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'."
+  OLLAMA_PORT=$((10#$OLLAMA_PORT))
+  { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
+    || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
+fi
 
 if [ "$CMD" != down ]; then
   { [ -d "$CHECKOUT" ] && [ -f "$CHECKOUT/docker-compose.yml" ]; } \
@@ -33148,16 +33199,16 @@ fi
 if [ "$EXTERNAL" = 1 ]; then
   [ -f "$CHECKOUT/docker-compose.external-ollama.yml" ] \
     || fail "--external-ollama needs a checkout with docker-compose.external-ollama.yml: $CHECKOUT"
-  bash "$HARNESS/scripts/check-external-ollama.sh" --host-only \
+  bash "$HARNESS/scripts/check-external-ollama.sh" --host-only --port "$OLLAMA_PORT" \
     || fail "the host's Ollama isn't set up as README \"External Ollama (native)\" says (above): it must listen on loopback, or on Linux the docker0 address, and nowhere else."
   OLLAMA_ADDR=127.0.0.1
   if [ "$(uname -s)" = Linux ]; then
     OLLAMA_ADDR=$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
     [ -n "$OLLAMA_ADDR" ] || fail "--external-ollama on Linux needs the docker0 bridge, where Ollama listens."
   fi
-  code=$(command curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$OLLAMA_ADDR:11434/api/version" 2>/dev/null)
+  code=$(command curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$OLLAMA_ADDR:$OLLAMA_PORT/api/version" 2>/dev/null)
   [ "$code" = 200 ] \
-    || fail "no Ollama answers at http://$OLLAMA_ADDR:11434 (HTTP $code). Install and start it as README \"External Ollama (native)\" says, with its models pulled."
+    || fail "no Ollama answers at http://$OLLAMA_ADDR:$OLLAMA_PORT (HTTP $code). Install and start it as README \"External Ollama (native)\" says, with its models pulled."
 fi
 
 # The reviewed collector pin (#532): the evaluator's file, never the checkout's.
@@ -33273,7 +33324,7 @@ export RAG_VERIFY_LAN="$LAN"
 # External-Ollama mode (#673): its configuration from the start.
 export RAG_VERIFY_EXTERNAL_OLLAMA="$EXTERNAL"
 if [ "$EXTERNAL" = 1 ]; then
-  export COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.external-ollama.yml:$HARNESS/docker-compose.verify.yml"
+  export COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.external-ollama.yml:$HARNESS/docker-compose.verify.yml:$HARNESS/docker-compose.external-ollama.verify.yml"
   GUARD_MODE=external-ollama
 fi
 # Query-only mode's configuration (#670), switched to by query-only-mode.
@@ -33760,6 +33811,9 @@ do_up() {
       printf 'export %s=%q\n' "$var" "${!var}"
     done
   fi
+  if [ "$EXTERNAL" = 1 ]; then
+    printf 'export %s=%q\n' RAG_VERIFY_OLLAMA_PORT "$RAG_VERIFY_OLLAMA_PORT"
+  fi
   if [ "$TELEMETRY" = 1 ]; then
     for var in COMPOSE_PROFILES RAG_VERIFY_HARNESS RAG_VERIFY_CHECKOUT RAG_VERIFY_OTEL_ENABLED RAG_VERIFY_TELEMETRY_PIN; do
       printf 'export %s=%q\n' "$var" "${!var}"
@@ -33789,8 +33843,13 @@ case "$CMD" in
     [ "$LAN" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(18_lan)
     # A query-only run checks query-only mode (#670).
     [ "$QUERY_ONLY" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(24_query_only)
-    # An external-Ollama run checks external-Ollama mode (#673).
-    [ "$EXTERNAL" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(26_external_ollama)
+    # An external-Ollama run checks external-Ollama mode (#673), or with `all`
+    # runs every suite (#954): all.sh with no names.
+    if [ "$EXTERNAL" = 1 ] && [ "${ARGS[*]-}" = all ]; then
+      ARGS=()
+    elif [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 0 ]; then
+      ARGS=(26_external_ollama)
+    fi
     # In the background with job control on, all.sh leads a process group of
     # its own (pgid $!), which stop_suite ends; and `wait`, unlike a foreground
     # command, returns as soon as INT or TERM arrives, so the traps act at once.
@@ -40976,7 +41035,7 @@ sys.exit(0 if any('reported by the external Ollama' in n for n in notes) else 1)
 check "the import checked the embedding model through the external Ollama" $? "$(head -c 400 /tmp/vfy_eo.json)"
 imported=$(jfield "['collection']" < /tmp/vfy_eo.json)
 
-section "Reindex keeps the stored endpoint (http://ollama:11434)"
+section "Reindex keeps the stored endpoint (http://ollama:${RAG_VERIFY_OLLAMA_PORT:-11434})"
 api_post "/tune/reindex" "{\"collection\":\"$C\"}" > /tmp/vfy_eo.json
 rjob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
 check_eq "a reindex of the collection completes" "$([ -n "$rjob" ] && wait_for_job "/tune/job/$rjob" 1800 || echo "refused: $(head -c 200 /tmp/vfy_eo.json)")" "completed"
@@ -41011,8 +41070,10 @@ exit $?
 #
 #   bash scripts/check-external-ollama.sh              # on the host, from anywhere
 #   bash scripts/check-external-ollama.sh --host-only  # only the listener check
+#   bash scripts/check-external-ollama.sh --port N     # another port (default 11434)
 #
-# 1. On this host (macOS or Linux): what listens on TCP port 11434. Ollama has
+# 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
+#    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
 #    no authentication, so it should listen only where Docker reaches it:
 #    loopback (127.0.0.1, ::1) with Docker Desktop, and on Linux the docker0
 #    bridge address too, which is safe only with the README's firewall rule (it
@@ -41031,20 +41092,25 @@ exit $?
 set -uo pipefail
 
 usage() {
-  sed -n '5,6p' "${BASH_SOURCE[0]}" | sed 's/^#  //' >&2
+  sed -n '5,7p' "${BASH_SOURCE[0]}" | sed 's/^#  //' >&2
   exit 2
 }
 
 HOST_ONLY=0
+PORT=11434
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) HOST_ONLY=1; shift ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
 done
 
-PORT=11434
+case "$PORT" in ''|*[!0-9]*) usage ;; esac
+[ "${#PORT}" -le 5 ] || usage
+PORT=$((10#$PORT))
+{ [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || usage
 WARNINGS=0
 PROBLEMS=0
 say() { printf 'check-external-ollama: %s: %s\n' "$1" "$2"; }
@@ -41140,8 +41206,8 @@ exit 0
 
 The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE), the bodies
 of rag-docker's own Ollama requests in both modes (num_ctx on chat only,
-keep_alive everywhere) and the /api/embed fallback (for a missing route only,
-never a missing model), the tag-exact model check, the version and, in external
+keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
+the tag-exact model check, the version and, in external
 mode, the memory report and what Ollama has loaded in /health/details, the
 start-up lines for missing models, import's check-only path and the refused
 export with models, `python -m ollama_check`, the overlay file and the base
@@ -41197,13 +41263,13 @@ class FakeOllama:
     """An Ollama answering /api/tags, /api/version, /api/ps, /api/chat and the two
     embedding endpoints, recording every request's path and JSON body."""
 
-    def __init__(self, models=None, down=False, version="0.40.18", embeddings_gone=False,
-                 loaded=None, ps_fails=False, embed_model_missing=False):
+    def __init__(self, models=None, down=False, version="0.40.18", loaded=None,
+                 ps_fails=False, embed_model_missing=False, empty_embeddings=False):
         self.models = models
         self.down = down
         self.version = version
-        self.embeddings_gone = embeddings_gone
         self.embed_model_missing = embed_model_missing
+        self.empty_embeddings = empty_embeddings
         self.loaded = loaded if loaded is not None else []
         self.ps_fails = ps_fails
         self.requests = []
@@ -41228,14 +41294,15 @@ class FakeOllama:
         if path == "/api/chat":
             return httpx.Response(200, json={"message": {"content": "an answer"}})
         if path == "/api/embeddings":
-            if self.embeddings_gone:
-                return httpx.Response(404, text="404 page not found")
-            if self.embed_model_missing:
-                # The route is there; the model isn't (Ollama's own JSON error).
-                return httpx.Response(404, json={"error": f'model "{body["model"]}" not found, '
-                                                          "try pulling it first"})
+            # Still answered, with another vector, so a test sees which one was asked.
             return httpx.Response(200, json={"embedding": [0.1, 0.2, 0.3]})
         if path == "/api/embed":
+            if self.embed_model_missing:
+                # Ollama's own JSON error for a model it doesn't have.
+                return httpx.Response(404, json={"error": f'model "{body["model"]}" not found, '
+                                                          "try pulling it first"})
+            if self.empty_embeddings:
+                return httpx.Response(200, json={"embeddings": []})
             return httpx.Response(200, json={"embeddings": [[0.4, 0.5, 0.6]]})
         return httpx.Response(404)
 
@@ -41313,10 +41380,6 @@ class SettingsTests(unittest.TestCase):
 class RequestBodyTests(unittest.TestCase):
     """S3: the same bodies in both modes; num_ctx on chat only."""
 
-    def setUp(self):
-        ollama_client._use_embed = False
-        self.addCleanup(setattr, ollama_client, "_use_embed", False)
-
     def test_chat_carries_num_ctx_and_keep_alive_in_both_modes(self):
         for on in (False, True):
             with self.subTest(external=on), external(on), \
@@ -41341,74 +41404,53 @@ class RequestBodyTests(unittest.TestCase):
                 asyncio.run(ollama_client.chat("system", "user"))
                 asyncio.run(ollama_client.build_chat("system", "user"))
                 asyncio.run(ollama_client.embed("a question"))
-                bodies = fake.bodies("/api/chat") + fake.bodies("/api/embeddings")
+                bodies = fake.bodies("/api/chat") + fake.bodies("/api/embed")
                 self.assertEqual(len(bodies), 3)
                 for body in bodies:
                     self.assertEqual(body["keep_alive"], sent)
                     self.assertIs(type(body["keep_alive"]), type(sent))
 
-    def test_keep_alive_in_seconds_is_a_number_on_api_embed_too(self):
-        with patch.object(settings, "ollama_keep_alive", "300"), \
-                FakeOllama(embeddings_gone=True).serving() as fake, \
-                self.assertLogs("services.ollama_client", "WARNING"):
-            asyncio.run(ollama_client.embed("one"))
-        [body] = fake.bodies("/api/embed")
-        self.assertEqual(body["keep_alive"], 300)
-        self.assertIs(type(body["keep_alive"]), int)
-
-    def test_embedding_carries_keep_alive_and_no_num_ctx(self):
+    def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
+        # The endpoint and body Weaviate's text2vec-ollama uses, so the query vector
+        # is the unit-length one Weaviate stores; never /api/embeddings (#936).
         for on in (False, True):
             with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
                 vector = asyncio.run(ollama_client.embed("a question"))
-                self.assertEqual(vector, [0.1, 0.2, 0.3])
-                [body] = fake.bodies("/api/embeddings")
-                self.assertEqual(body, {"model": settings.embed_model, "prompt": "a question",
+                self.assertEqual(vector, [0.4, 0.5, 0.6])
+                self.assertEqual(len(fake.requests), 1)
+                [body] = fake.bodies("/api/embed")
+                self.assertEqual(body, {"model": settings.embed_model, "input": "a question",
                                         "keep_alive": ollama_client.keep_alive()})
                 self.assertNotIn("options", body)
-                self.assertEqual(fake.bodies("/api/embed"), [])
+                self.assertEqual(fake.bodies("/api/embeddings"), [])
 
-    def test_a_404_from_embeddings_falls_back_to_embed_for_good(self):
-        with FakeOllama(embeddings_gone=True).serving() as fake, self.assertLogs(
-                "services.ollama_client", "WARNING") as logs:
-            self.assertEqual(asyncio.run(ollama_client.embed("one")), [0.4, 0.5, 0.6])
-            self.assertEqual(asyncio.run(ollama_client.embed("two")), [0.4, 0.5, 0.6])
-        self.assertEqual(len(fake.bodies("/api/embeddings")), 1, "the older endpoint is asked once")
-        self.assertEqual(fake.bodies("/api/embed"), [
-            {"model": settings.embed_model, "input": "one", "keep_alive": ollama_client.keep_alive()},
-            {"model": settings.embed_model, "input": "two", "keep_alive": ollama_client.keep_alive()}])
-        self.assertEqual(len(logs.records), 1)
-        self.assertIn("using /api/embed", logs.output[0])
-
-    def test_a_missing_model_404_is_an_error_not_a_fallback(self):
-        with FakeOllama(embed_model_missing=True).serving() as fake, \
-                self.assertNoLogs("services.ollama_client", "WARNING"):
+    def test_a_missing_model_404_raises(self):
+        with FakeOllama(embed_model_missing=True).serving() as fake:
             with self.assertRaises(httpx.HTTPStatusError) as caught:
                 asyncio.run(ollama_client.embed("x"))
         self.assertEqual(caught.exception.response.status_code, 404)
-        self.assertIs(ollama_client._use_embed, False, "the endpoint stays /api/embeddings")
-        self.assertEqual(fake.bodies("/api/embed"), [])
-        self.assertEqual(len(fake.bodies("/api/embeddings")), 1)
+        self.assertEqual(len(fake.bodies("/api/embed")), 1)
+        self.assertEqual(fake.bodies("/api/embeddings"), [])
 
-    def test_only_a_404_without_a_json_error_is_a_missing_route(self):
-        for response, missing in ((httpx.Response(404, text="404 page not found"), True),
-                                  (httpx.Response(404), True),
-                                  (httpx.Response(404, json=["not", "an", "object"]), True),
-                                  (httpx.Response(404, json={"error": "model not found"}), False),
-                                  (httpx.Response(200, json={"embedding": [1.0]}), False),
-                                  (httpx.Response(500, text="oops"), False)):
-            with self.subTest(status=response.status_code, body=response.text):
-                self.assertIs(ollama_client._route_missing(response), missing)
+    def test_another_error_raises(self):
+        paths = []
 
-    def test_another_error_is_not_a_fallback(self):
         def failing(request):
+            paths.append(request.url.path)
             return httpx.Response(500)
-        fake = FakeOllama()
-        fake.__call__ = failing
         with patch.object(httpx, "AsyncClient",
                           lambda *a, **k: REAL_ASYNC_CLIENT(*a, **{**k, "transport": httpx.MockTransport(failing)})):
             with self.assertRaises(httpx.HTTPStatusError):
                 asyncio.run(ollama_client.embed("x"))
-        self.assertIs(ollama_client._use_embed, False)
+        self.assertEqual(paths, ["/api/embed"])
+
+    def test_no_embeddings_gives_an_empty_vector(self):
+        # Ollama answers an empty input with no embeddings; the vector is empty, as
+        # /api/embeddings answered an empty prompt.
+        with FakeOllama(empty_embeddings=True).serving() as fake:
+            self.assertEqual(asyncio.run(ollama_client.embed("")), [])
+        self.assertEqual(fake.bodies("/api/embed"), [
+            {"model": settings.embed_model, "input": "", "keep_alive": ollama_client.keep_alive()}])
 
     def test_version_and_ps_have_their_own_span_names(self):
         names = []
@@ -41884,17 +41926,17 @@ SCRIPT = ROOT / 'scripts/check-external-ollama.sh'
 LSOF_HEADER = 'COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME'
 
 
-def lsof_line(address):
-    return 'ollama  4242 mike    3u  IPv4 0x1234567890abcdef      0t0  TCP {}:11434 (LISTEN)'.format(address)
+def lsof_line(address, port=11434):
+    return 'ollama  4242 mike    3u  IPv4 0x1234567890abcdef      0t0  TCP {}:{} (LISTEN)'.format(address, port)
 
 
-def ss_line(address):
-    return 'LISTEN 0      4096      {}:11434      0.0.0.0:*'.format(address)
+def ss_line(address, port=11434):
+    return 'LISTEN 0      4096      {}:{}      0.0.0.0:*'.format(address, port)
 
 
 class HelperTests(unittest.TestCase):
     def run_helper(self, os_name, listening, *args, docker0='172.17.0.1', tools=('lsof', 'ss', 'ip'),
-                   docker_status=0, compose_file=None):
+                   docker_status=0, compose_file=None, port=11434):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
         log = folder / 'log'
@@ -41904,10 +41946,10 @@ class HelperTests(unittest.TestCase):
                       'echo "ollama-check: ok: stub"; exit {}'.format(log, log, docker_status),
         }
         if 'lsof' in tools:
-            body = '\n'.join([LSOF_HEADER] + [lsof_line(a) for a in listening]) if listening else ''
+            body = '\n'.join([LSOF_HEADER] + [lsof_line(a, port) for a in listening]) if listening else ''
             stubs['lsof'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 1'
         if 'ss' in tools:
-            body = '\n'.join(ss_line(a) for a in listening)
+            body = '\n'.join(ss_line(a, port) for a in listening)
             stubs['ss'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 0'
         if 'ip' in tools:
             stubs['ip'] = ('echo "4: docker0    inet {}/16 brd 172.17.255.255 scope global docker0"'.format(docker0)
@@ -41940,6 +41982,35 @@ class HelperTests(unittest.TestCase):
         self.assertIn('ok: Ollama listens on ::1:11434 (loopback)', out.stdout)
         self.assertIn('docker compose exec -T api python -m ollama_check', calls)
         self.assertIn('COMPOSE_FILE=docker-compose.yml:docker-compose.external-ollama.yml', calls)
+
+    # --port N (#954): stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT.
+    def test_another_port_is_checked_and_named(self):
+        for os_name in ('Darwin', 'Linux'):
+            with self.subTest(os=os_name):
+                out, calls = self.run_helper(os_name, ['127.0.0.1'], '--host-only', '--port', '11435', port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+        out, _ = self.run_helper('Linux', ['0.0.0.0'], '--host-only', '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 3, out.stdout)
+        self.assertIn('warning: Ollama listens on every address (0.0.0.0:11435)', out.stdout)
+
+    def test_a_listener_on_the_default_port_only_is_nothing_on_another(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', '--port', '11435')
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn('problem: nothing listens on port 11435', out.stdout)
+        self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
+        self.assertNotIn('11434', out.stdout)
+
+    def test_a_bad_port_is_a_usage_error(self):
+        for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
+                     ['--port', ''], ['--port', '-1'], ['--port']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', *args)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn('--port N', out.stderr)
+                self.assertEqual(out.stdout, '')
+                self.assertEqual(calls, '')
 
     def test_a_wildcard_is_a_warning(self):
         for os_name, address in (('Darwin', '*'), ('Linux', '0.0.0.0'), ('Linux', '[::]'), ('Linux', '*')):
@@ -50031,8 +50102,15 @@ verify_service_inventory() {
     "$RAG_INFRA_TMP/vfy_compose.json" "$RAG_INFRA_TMP/vfy_running_services" "$RAG_INFRA_TMP/vfy_all_services" \
     --mode "${RAG_VERIFY_TELEMETRY:-0}" --project "${COMPOSE_PROJECT_NAME:-}" --profiles "${COMPOSE_PROFILES:-}"
 }
-verify_service_inventory
-check "exact configured and running service inventory for verification mode" $?
+# External-Ollama mode (#954) has no ollama service, so this inventory doesn't
+# apply there; each inventory check below skips in that mode.
+INVENTORY_SKIP="external-Ollama mode: there is no ollama service, so the default mode's inventory doesn't apply; suite 26 checks that none runs, and the before-release container run checks the inventory (#954)"
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "exact configured and running service inventory for verification mode" "$INVENTORY_SKIP"
+else
+  verify_service_inventory
+  check "exact configured and running service inventory for verification mode" $?
+fi
 unhealthy=$( (cd "$REPO_ROOT" && docker compose ps --format '{{.Status}}') | grep -c 'unhealthy' || true)
 check_eq "no service reports unhealthy" "$unhealthy" "0"
 
@@ -50143,8 +50221,12 @@ elif [ "${RAG_ALLOW_RESTART:-0}" = "1" ]; then
   # Wait up to twice the limit, so a slow restart is still timed (#130).
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   restart_timing_check "$restart_limit" "$elapsed"
-  verify_service_inventory
-  check "exact service inventory survives restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives restart" $?
+  fi
   api_get "/collections" > "$RAG_INFRA_TMP/vfy_after.json"
   python3 -c "
 import json,sys,os
@@ -50235,8 +50317,12 @@ ENDPY
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   [ -n "$elapsed" ]
   check "healthy again after a restart from the snapshot (took ${elapsed:-unknown}s)" $? "not healthy after $((restart_limit * 2))s"
-  verify_service_inventory
-  check "exact service inventory survives snapshot restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives snapshot restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives snapshot restart" $?
+  fi
   # Weaviate logs the snapshot it started from on "raft node constructed".
   restored=$( (cd "$REPO_ROOT" && docker compose -p "$project" logs weaviate 2>/dev/null) | python3 -c "
 import json, sys
@@ -52334,6 +52420,10 @@ check "a failed metrics write keeps the answer; metrics.jsonl is bounded and rel
 check "citation scores convert each metric's distance, best first; missing reads as null (#376)" $?
 (cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/citation_score.py)
 check "real Weaviate: cosine, dot and l2-squared scores, and a recreated collection's new metric (#376)" $?
+# hnsw and flat query vectors are the ones Weaviate makes (/api/embed, #936): the
+# embedding model is real, the reformulation and answer controlled.
+(cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py)
+check "hnsw and flat query vectors match Weaviate's (/api/embed): dot and l2-squared collections return their own fixture, scores as semantic's (#936)" $?
 
 drop_collection "$C"; make_collection "$C"
 curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixed" \
@@ -52585,6 +52675,206 @@ if failures:
     print("FAIL " + "; ".join(failures), flush=True)
     sys.exit(1)
 print("PASS citation scores convert by each collection's metric, best first", flush=True)
+```
+
+### scripts/verify/query_embedding.py
+
+```python
+"""The API's query vectors are the ones Weaviate makes, on a real Ollama and Weaviate (#936).
+
+Inside the disposable API container (`03_query.sh`):
+
+    docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py
+
+Weaviate's text2vec-ollama embeds documents (and `semantic`/`hybrid` questions)
+through Ollama's `/api/embed`, which returns unit-length vectors; the API embeds
+`hnsw`/`flat` questions itself. This first reports, for one text, the norms of
+Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine (step 1 of
+#936, on the verify project's Ollama), and fails only if `/api/embed`'s vector
+isn't unit length. Then it creates an owned `dot` collection (flat index) and an
+owned `l2-squared` collection (hnsw index), each with its own three fixtures,
+embedded by Weaviate, and checks that:
+
+- the vector the API makes for a fixture's text matches the one Weaviate stored
+  for a probe object holding only that text (deleted before the questions);
+- a known question returns its own fixture first in the `hnsw` and `flat` modes;
+- each `hnsw`/`flat` citation's score equals the `semantic` mode's for the same
+  chunk (a query vector of another length would change `dot` and `l2-squared`
+  scores).
+
+The question's reformulation and the answer are controlled (no answer-model
+work); the embedding model is real. Its collections are deleted at the end,
+pass or fail.
+"""
+import asyncio
+import math
+import os
+import sys
+import tempfile
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from fastapi.testclient import TestClient
+
+from config import settings
+from main import app
+from auth import testing as auth_testing  # a real session in a temporary store (#25)
+from services import ollama_client
+from services import weaviate_client as wc
+
+prefix = os.environ.get("RAG_TEST_PREFIX", "Vfy") + "QEmbed" + uuid.uuid4().hex[:8]
+
+# metric -> (index type, fixtures, a known question about the second fixture).
+# Lowercase and under 200 characters, so a citation's excerpt is the whole text.
+CASES = {
+    "dot": ("flat", [
+        "the cafeteria opens at seven in the morning and serves breakfast until ten.",
+        "employees must submit travel expense reports within thirty days of returning.",
+        "the parking garage is closed on weekends for cleaning and repairs.",
+    ], "how long do i have to file a travel expense report?"),
+    "l2-squared": ("hnsw", [
+        "the library lends laptops to students for up to two weeks at a time.",
+        "fire drills happen on the first monday of every month at noon.",
+        "the gym pool is heated to twenty-eight degrees all year round.",
+    ], "when are the monthly fire drills held?"),
+}
+
+client = TestClient(app, headers=auth_testing.headers())
+created = []
+failures = []
+
+
+def norm(vector):
+    return math.sqrt(sum(v * v for v in vector))
+
+
+def cosine(a, b):
+    return sum(x * y for x, y in zip(a, b)) / (norm(a) * norm(b))
+
+
+def report(ok, message):
+    print(("PASS " if ok else "FAIL ") + message, flush=True)
+    if not ok:
+        failures.append(message)
+
+
+def step_one():
+    """Both endpoints' vectors for one text on the running Ollama (informational,
+    except that /api/embed must be unit length)."""
+    text = "who approves overtime?"
+    with httpx.Client(timeout=120.0) as http:
+        embed = http.post(f"{ollama_client._BASE}/api/embed",
+                          json={"model": settings.embed_model, "input": text})
+        embed.raise_for_status()
+        unit = embed.json()["embeddings"][0]
+        try:
+            legacy = http.post(f"{ollama_client._BASE}/api/embeddings",
+                               json={"model": settings.embed_model, "prompt": text})
+            legacy.raise_for_status()
+            raw = legacy.json()["embedding"]
+            print(f"INFO {settings.embed_model}: /api/embeddings norm {norm(raw):.4f}, "
+                  f"/api/embed norm {norm(unit):.4f}, cosine {cosine(raw, unit):.6f}", flush=True)
+        except Exception as error:  # noqa: BLE001
+            print(f"INFO /api/embeddings didn't answer: {error!r}; /api/embed norm {norm(unit):.4f}",
+                  flush=True)
+    report(abs(norm(unit) - 1) <= 1e-3, f"/api/embed returns a unit-length vector (norm {norm(unit):.6f})")
+
+
+def create(name, metric, index_type, fixtures):
+    response = client.post("/collections", json={"name": name, "index_type": index_type,
+                                                  "distance_metric": metric})
+    assert response.status_code == 201, response.text
+    created.append(name)
+    coll = wc.get_client().collections.get(name)
+    for i, text in enumerate(fixtures):
+        # Weaviate embeds it (/api/embed); a citation needs source_file and chunk_index.
+        coll.data.insert(properties={"content": text, "source_file": "query-embedding.txt",
+                                     "chunk_index": i})
+    return coll
+
+
+def stored_vector_matches(coll, metric, text):
+    """Weaviate embeds an object's text properties joined by spaces, each preceded by
+    its name (the collection's properties have vectorize_property_name on), so the
+    probe has only `content` and its stored vector is Ollama's /api/embed vector of
+    `content <text>`. The API's vector for that same string must match it: the same
+    endpoint, body and normalisation. (The bare text differs, cosine about 0.97, by
+    design: a question is embedded without a property name, as Weaviate's own
+    near_text does; the score checks below cover that.) The probe is deleted before
+    any question is asked."""
+    probe = coll.data.insert(properties={"content": text})
+    try:
+        vector = coll.query.fetch_object_by_id(probe, include_vector=True).vector
+        stored = vector.get("default") if isinstance(vector, dict) else vector
+    finally:
+        coll.data.delete_by_id(probe)
+    mine = asyncio.run(ollama_client.embed("content " + text))
+    ok = (stored is not None and len(stored) == len(mine)
+          and cosine(stored, mine) >= 0.9999 and abs(norm(stored) - norm(mine)) <= 1e-3)
+    detail = ("no stored vector" if stored is None else
+              f"cosine {cosine(stored, mine):.6f}, norms {norm(stored):.4f} and {norm(mine):.4f}")
+    report(ok, f"{metric}: the API's vector for a fixture's document string is the one Weaviate stored ({detail})")
+
+
+def ask(name, question, mode):
+    with patch("services.rag_pipeline.ollama.chat", new=AsyncMock(return_value=question)):
+        response = client.post("/query", json={"collection": name, "question": question,
+                                               "retrieval_mode": mode, "top_k": 3,
+                                               "include_citations": True})
+    if response.status_code != 200:
+        return None, f"{response.status_code} {response.text[:300]}"
+    return response.json()["citations"], None
+
+
+def check_queries(name, metric, fixtures, question):
+    semantic, error = ask(name, question, "semantic")
+    if error:
+        report(False, f"{metric}, semantic mode: {error}")
+        return
+    expected = {c["excerpt"]: c["score"] for c in semantic}
+    for mode in ("hnsw", "flat"):
+        citations, error = ask(name, question, mode)
+        label = f"{metric} collection, {mode} mode"
+        if error:
+            report(False, f"{label}: {error}")
+            continue
+        first = citations[0]["excerpt"] if citations else None
+        report(first == fixtures[1], f"{label}: its own fixture comes first ({first!r})")
+        got = {c["excerpt"]: c["score"] for c in citations}
+        ok = (set(got) == set(expected)
+              and all(isinstance(got[k], (int, float)) and isinstance(expected[k], (int, float))
+                      and abs(got[k] - expected[k]) <= 1e-3 for k in got))
+        report(ok, f"{label}: scores as the semantic mode's ({sorted(got.values(), reverse=True)} "
+                   f"vs {sorted(expected.values(), reverse=True)})")
+
+
+with tempfile.TemporaryDirectory(prefix="query-embedding-") as directory, \
+        patch.object(settings, "upload_dir", directory):
+    try:
+        step_one()
+        for metric, (index_type, fixtures, question) in CASES.items():
+            name = prefix + ("Dot" if metric == "dot" else "L2")
+            coll = create(name, metric, index_type, fixtures)
+            stored_vector_matches(coll, metric, fixtures[0])
+            check_queries(name, metric, fixtures, question)
+    except Exception as error:  # noqa: BLE001
+        failures.append(f"unexpected error: {error!r}")
+    finally:
+        for name in created:
+            try:
+                if wc._collection_exists_sync(name):
+                    response = client.delete("/collections/" + name + "?confirm=true")
+                    if response.status_code != 200:
+                        failures.append(f"cleanup {name}: {response.status_code} {response.text}")
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"cleanup {name}: {error!r}")
+        wc.close_client()
+
+if failures:
+    print("FAIL " + "; ".join(failures), flush=True)
+    sys.exit(1)
+print("PASS hnsw and flat query vectors are Weaviate's: own fixtures first, scores as semantic's", flush=True)
 ```
 
 ### scripts/verify/12_persistence.sh
@@ -53386,6 +53676,13 @@ sys.exit(0 if model and coll.get("embedding_model") == model == man["embedding"]
 ENDPY
 check "E30: a matching collection records its stored model in collection.json and the manifest" $? "$(tail -1 /tmp/vfy_e30_match.txt)"
 
+# E30's mismatch exports ask for models, which external-Ollama mode refuses
+# before the mismatch check (MODELS_NOT_EXPORTABLE, suite 26), so they skip
+# there (#954). The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E30: exports of mismatched collections refuse with the re-embedding remedy and leave nothing behind" \
+    "external-Ollama mode: these exports ask for models, which external mode refuses first (MODELS_NOT_EXPORTABLE, checked by suite 26); the before-release container run covers them (#954)"
+else
 # Collections the API would never create: an equal-width vector from another
 # model's name, a named-vector schema, and no vectorizer. Each export must fail
 # with the re-embedding remedy and leave nothing in the exports folder.
@@ -53435,6 +53732,7 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
 done
 e30_collections drop >/dev/null 2>&1
 check "E30: mismatch fixtures removed" $?
+fi
 
 # ── corruption is detected ───────────────────────────────────────────────────
 python3 - "$EXPORTS/$PKG" <<'ENDPY'
@@ -54144,6 +54442,12 @@ e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" !
 # that one manifest is written. It runs only when both the api and ollama
 # containers mount rag-verify-ollama-models, never the live volume; stack.sh's
 # copy sync removes anything left behind on the next `up`.
+# External-Ollama mode (#954): there is no ollama container or model copy to
+# install into. The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "a model installed from a bundle is reported by Ollama's /api/tags (#452)" \
+    "external-Ollama mode: no ollama container mounts the verify model copy, and rag-docker never writes a model in an external Ollama (#673); the before-release container run covers it (#954)"
+else
 alias_mounts=$(cd "$REPO_ROOT" && for mount in api:/ollama ollama:/root/.ollama; do
   docker inspect -f "{{range .Mounts}}{{if eq .Destination \"${mount#*:}\"}}{{.Name}}{{end}}{{end}}" \
     "$(docker compose ps -q "${mount%%:*}")" 2>/dev/null
@@ -54200,6 +54504,7 @@ ENDPY
 else
   check "the install-then-report check runs only on the verify model copy" 1 \
     "api and ollama must both mount rag-verify-ollama-models; found: '${alias_mounts}'"
+fi
 fi
 
 # ── tuning ───────────────────────────────────────────────────────────────────
