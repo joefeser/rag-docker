@@ -99,6 +99,20 @@ class HelperTests(unittest.TestCase):
         self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
         self.assertNotIn('11434', out.stdout)
 
+    # #959: --port only with --host-only, in either order.
+    def test_port_needs_host_only(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('--host-only --port N', out.stderr)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(calls, '')
+        for args in (['--port', '11435', '--host-only'], ['--host-only', '--port', '11435']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], *args, port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+
     def test_a_bad_port_is_a_usage_error(self):
         for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
                      ['--port', ''], ['--port', '-1'], ['--port']):

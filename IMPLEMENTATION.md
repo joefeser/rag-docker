@@ -31339,19 +31339,22 @@ memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
 
-The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a
-port number from 1 to 65535, or the run stops before any Docker command. It reaches the listener check (`--port`), the
-`/api/version` probe and, through the harness overlay `docker-compose.external-ollama.verify.yml` loaded last, the
-api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a
-port, so without the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native
-Ollama on its own port serve verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the
-setting with its other `export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all`
-runs every suite in external-Ollama mode. The checks that need the ollama container skip there, each with an
-"external-Ollama mode:" reason, and the before-release container run covers them: `01_infrastructure`'s exact service
-inventory (and its repeats after the opt-in restarts; suite 26 checks that no ollama service runs),
-`05_transfer`'s E30 mismatch exports (they ask for models, which external mode refuses first) and its #452
-install-then-report check (no ollama container mounts the model copy), and all of `23_llm_split`. The rest of each
-suite runs.
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a port
+number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY_PORT`, or the run stops before any
+Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
+Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
+listener check (`--port`), the `/api/version` probe and, through the harness overlay
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT` and weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a port, so without the overlay the
+containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
+`export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
+external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
+reason, and the before-release container run covers them: `01_infrastructure`'s exact service inventory (and its
+repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
+(they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
+mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
+store), and all of `23_llm_split`. The rest of each suite runs.
 
 ## Continuous integration
 
@@ -33020,8 +33023,10 @@ exit "$overall"
 # --external-ollama (#673) runs the verify project in external-Ollama mode (the
 # checkout's docker-compose.external-ollama.yml): no ollama service, and api and
 # weaviate reach an Ollama installed natively on this host as `ollama`, through
-# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434;
-# #954), so a test-only Ollama on its own port can serve the verify project.
+# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# but `run --external-ollama all` needs it set to another port; 8080 and
+# RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
+# port can serve the verify project.
 # Before anything else it checks that host the way the README's guide does:
 # scripts/check-external-ollama.sh --host-only --port <port> must pass with no
 # warning (Ollama listening only on loopback, or on Linux the docker0 address),
@@ -33184,6 +33189,15 @@ if [ "$EXTERNAL" = 1 ]; then
   OLLAMA_PORT=$((10#$OLLAMA_PORT))
   { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
     || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  [ "$OLLAMA_PORT" -ne 8080 ] || fail "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."
+  [ "$OLLAMA_PORT" -ne "$PORT" ] \
+    || fail "RAG_VERIFY_OLLAMA_PORT can't be $PORT: that is the verify project's port (RAG_VERIFY_PORT)."
+  # `run --external-ollama all` (#959) runs every suite, so it never falls back
+  # to 11434, the shared native Ollama: it needs a test-only Ollama's port.
+  if [ "$CMD" = run ] && [ "${#ARGS[@]}" -eq 1 ] && [ "${ARGS[0]}" = all ]; then
+    { [ -n "${RAG_VERIFY_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" -ne 11434 ]; } \
+      || fail "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, not 11434: that is the shared native Ollama, which verify runs must not use (#959)."
+  fi
   export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
 fi
 
@@ -41068,9 +41082,9 @@ exit $?
 #
 # Check an external Ollama for rag-docker (#673): README "External Ollama (native)".
 #
-#   bash scripts/check-external-ollama.sh              # on the host, from anywhere
-#   bash scripts/check-external-ollama.sh --host-only  # only the listener check
-#   bash scripts/check-external-ollama.sh --port N     # another port (default 11434)
+#   bash scripts/check-external-ollama.sh                        # on the host, from anywhere
+#   bash scripts/check-external-ollama.sh --host-only            # only the listener check
+#   bash scripts/check-external-ollama.sh --host-only --port N   # the listener check on another port (default 11434)
 #
 # 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
 #    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
@@ -41098,14 +41112,19 @@ usage() {
 
 HOST_ONLY=0
 PORT=11434
+PORT_SET=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) HOST_ONLY=1; shift ;;
-    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; shift 2 ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; PORT_SET=1; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
 done
+
+# --port only with --host-only (#959): the container check reaches the api's
+# own configured port, whatever --port says.
+[ "$PORT_SET" = 0 ] || [ "$HOST_ONLY" = 1 ] || usage
 
 case "$PORT" in ''|*[!0-9]*) usage ;; esac
 [ "${#PORT}" -le 5 ] || usage
@@ -42001,6 +42020,20 @@ class HelperTests(unittest.TestCase):
         self.assertIn('problem: nothing listens on port 11435', out.stdout)
         self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
         self.assertNotIn('11434', out.stdout)
+
+    # #959: --port only with --host-only, in either order.
+    def test_port_needs_host_only(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('--host-only --port N', out.stderr)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(calls, '')
+        for args in (['--port', '11435', '--host-only'], ['--host-only', '--port', '11435']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], *args, port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
 
     def test_a_bad_port_is_a_usage_error(self):
         for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
@@ -53509,8 +53542,15 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
 check "the package listing reads only up to each manifest (#383, #451)" $?
@@ -54357,6 +54397,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -54435,6 +54481,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the

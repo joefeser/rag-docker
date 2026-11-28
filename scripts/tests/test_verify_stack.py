@@ -947,6 +947,13 @@ class StackArgumentTests(unittest.TestCase):
             # Docker or curl call; `all` is the one suite name of run --external-ollama.
             *[(['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': value})
               for value in ('abc', '0', '70000', '+11435', '123456', '11 435')],
+            # #959: never 8080 or the verify port; `all` needs a test-only port, not 11434.
+            *[(['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': value})
+              for value in ('8080', '8081', '08081')],
+            (['up', '--external-ollama'], {'RAG_VERIFY_PORT': '9000', 'RAG_VERIFY_OLLAMA_PORT': '9000'}),
+            (['run', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8080'}),
+            (['run', '--external-ollama', 'all'], {}),
+            *[(['run', '--external-ollama', 'all'], {'RAG_VERIFY_OLLAMA_PORT': value}) for value in ('', '11434')],
             (['run', 'all'], {}),
             (['run', '--external-ollama', 'all', '02'], {}),
             (['run', '--external-ollama', '02', 'all'], {}),
@@ -964,6 +971,23 @@ class StackArgumentTests(unittest.TestCase):
 
 class ExternalOllamaPreflightTests(unittest.TestCase):
     """#673: --external-ollama checks the host's Ollama before any Docker command."""
+
+    # #959: the refusals of the Ollama port say which port it is.
+    def test_the_ollama_port_refusals_name_the_port(self):
+        for argv, env, needle in (
+                (['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8080'},
+                 "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."),
+                (['up', '--external-ollama'], {'RAG_VERIFY_OLLAMA_PORT': '8081'},
+                 "RAG_VERIFY_OLLAMA_PORT can't be 8081: that is the verify project's port (RAG_VERIFY_PORT)."),
+                (['run', '--external-ollama', 'all'], {},
+                 "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, "
+                 "not 11434")):
+            with self.subTest(argv=argv, env=env):
+                box = Sandbox(self)
+                result = box.run(['bash', str(STACK), *argv], **env)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertEqual(box.calls(), [])
 
     def sandbox(self, listening, curl_code, port='11434'):
         box = Sandbox(self)
@@ -1063,25 +1087,29 @@ class ExternalOllamaPreflightTests(unittest.TestCase):
 class ExternalOllamaSuiteSetTests(unittest.TestCase):
     """#954: run --external-ollama all runs every suite; no names, suite 26 only."""
 
-    def run_with(self, *names):
-        box = ExternalOllamaPreflightTests.sandbox(self, '127.0.0.1', '200')
+    def run_with(self, *names, port=None):
+        box = ExternalOllamaPreflightTests.sandbox(self, '127.0.0.1', '200', port=port or '11434')
         checkout = box.root / 'checkout'
         (checkout / 'scripts/verify').mkdir(parents=True)
         (checkout / 'docker-compose.yml').write_text('services: {}\n')
         (checkout / 'docker-compose.external-ollama.yml').write_text('services: {}\n')
         (checkout / 'scripts/verify/all.sh').write_text('echo "all.sh args=[$*] port=$RAG_VERIFY_OLLAMA_PORT"\n')
         (box.root / 'config.json').write_text(json.dumps(external_config(checkout, box.exports)))
-        result = box.run(['bash', str(STACK), 'run', '--external-ollama', '--checkout', str(checkout), *names],
-                         STUB_UP_OK='1')
+        env = {'STUB_UP_OK': '1'}
+        if port:
+            env['RAG_VERIFY_OLLAMA_PORT'] = port
+        result = box.run(['bash', str(STACK), 'run', '--external-ollama', '--checkout', str(checkout), *names], **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
     def test_all_no_names_and_named_suites(self):
-        for names, expected in ((['all'], 'all.sh args=[] port=11434'),
-                                ([], 'all.sh args=[26_external_ollama] port=11434'),
-                                (['02', '05'], 'all.sh args=[02 05] port=11434')):
-            with self.subTest(names=names):
-                self.assertIn(expected, self.run_with(*names))
+        # `all` needs a test-only port (#959); the others keep the 11434 default.
+        for names, port, expected in ((['all'], '11435', 'all.sh args=[] port=11435'),
+                                      ([], None, 'all.sh args=[26_external_ollama] port=11434'),
+                                      (['02', '05'], None, 'all.sh args=[02 05] port=11434'),
+                                      ([], '11434', 'all.sh args=[26_external_ollama] port=11434')):
+            with self.subTest(names=names, port=port):
+                self.assertIn(expected, self.run_with(*names, port=port))
 
 
 class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
@@ -1147,7 +1175,8 @@ class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
 class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
     """#954: in external-Ollama mode the checks that need the ollama container
     skip with a reason (01's exact inventory, 05's E30 mismatch exports and the
-    #452 install-then-report check); the rest of each suite runs."""
+    #452 install-then-report check, and since #959 05's model_integrity.py check
+    and its E26/E27 block, which need a model store); the rest of each suite runs."""
 
     GATE = 'if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then'
 
@@ -1175,6 +1204,19 @@ class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
             else:
                 self.assertIn('"external-Ollama mode:', then)
 
+    def ungated(self, suite, needle):
+        """Each line holding needle runs in every mode: the nearest external-Ollama
+        gate above it, if any, is closed by its fi before the line."""
+        lines = (VERIFY / suite).read_text().splitlines()
+        hits = [i for i, line in enumerate(lines) if needle in line]
+        self.assertTrue(hits, f'{needle!r} not found in {suite}')
+        for i in hits:
+            gate = max((j for j in range(i) if lines[j].strip() == self.GATE), default=None)
+            if gate is None:
+                continue
+            indent = lines[gate][:len(lines[gate]) - len(lines[gate].lstrip())]
+            self.assertIn(indent + 'fi', lines[gate + 1:i], f'{suite}:{i + 1} is inside an external-Ollama gate')
+
     def test_01_inventory_checks(self):
         lines = (VERIFY / '01_infrastructure.sh').read_text()
         self.assertIn('INVENTORY_SKIP="external-Ollama mode: there is no ollama service', lines)
@@ -1187,9 +1229,17 @@ class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
     def test_05_e30_and_452(self):
         self.gated('05_transfer.sh', '"include_models\\":true')
         self.gated('05_transfer.sh', 'alias_mounts=$(cd')
+        self.ungated('05_transfer.sh', 'E30: a matching collection records its stored model')
+
+    def test_05_model_store_blocks(self):
+        # #959: the api mounts no model store in external-Ollama mode.
+        for needle in ('scripts/verify/model_integrity.py',
+                       'live_manifest = models.manifest_path(model)',
+                       'check_eq "E26 a damaged installed embedding model fails the import"',
+                       'e27c=$(m e27_collection)'):
+            self.gated('05_transfer.sh', needle)
         text = (VERIFY / '05_transfer.sh').read_text()
-        self.assertIn('E30: a matching collection records its stored model', text.split(self.GATE)[0],
-                      "E30's matching-collection check runs in every mode")
+        self.assertEqual(text.count('"external-Ollama mode: the api mounts no model store (#673)'), 2)
 
 
 class StackDockerCallTests(unittest.TestCase):
