@@ -16737,6 +16737,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import logging
 from pathlib import Path
@@ -16751,6 +16752,9 @@ DEFAULT_TAG = "latest"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _READ_SIZE = 1024 * 1024
+# The name _publish() gives a blob's temporary copy: the blob's name, a dot,
+# mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
+_BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -16980,6 +16984,38 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
             os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the blob copies that installs killed before publishing left (#945).
+
+    A hard kill skips `_publish()`'s cleanup and leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder. Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only that exact
+    name, only a regular file, and never through a link; Ollama's own files,
+    the manifests and anything in a sub-folder are kept. Nothing is read or
+    removed with an external Ollama or an unmounted store, and a missing folder
+    is not created. A linked blobs folder is refused (ValueError).
+    """
+    removed: list[str] = []
+    if not store_available():
+        return removed
+    blobs = _contained(_root(), "blobs")
+    if not blobs.is_dir():
+        return removed
+    for entry in sorted(blobs.iterdir()):
+        if not _BLOB_PARTIAL.fullmatch(entry.name):
+            continue
+        try:
+            info = entry.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            entry.unlink()
+        except OSError:
+            _log.exception("Could not remove %s", entry)
+            continue
+        removed.append(f"{entry.name} ({info.st_size // (1024 * 1024)} MB)")
+    return removed
 
 
 def install_model(pkg: Path, model: str, package_manifest=None) -> None:
@@ -24881,6 +24917,15 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
+        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        try:
+            from services import model_bundle
+            copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
+            if copies:
+                log.warning("Removed %d copy(ies) left in the Ollama model store by an "
+                            "interrupted model install: %s", len(copies), ", ".join(copies))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted model installs failed")
         # Job records survive a restart (#23). After the sweeps, so a job interrupted
         # mid-import is reported failed and its half-built collection already swept.
         # No worker from the previous process is alive, so any job still queued or
