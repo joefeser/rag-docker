@@ -44,6 +44,10 @@ _READ_SIZE = 1024 * 1024
 # The name _publish() gives a blob's temporary copy: the blob's name, a dot,
 # mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
 _BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
+# The name _publish() gives a manifest's temporary copy, beside the manifest in
+# its model's folder: the tag (a _COMPONENT), a dot, the same 8 characters, then
+# ".partial" (#969).
+_MANIFEST_PARTIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -275,35 +279,58 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def sweep_interrupted_installs() -> list[str]:
-    """Remove the blob copies that installs killed before publishing left (#945).
+def _remove_partial(entry: Path, pattern: re.Pattern) -> int | None:
+    """Remove `entry` when its name is `pattern` and it is a regular file.
 
-    A hard kill skips `_publish()`'s cleanup and leaves a full-size
-    `<blob>.<random>.partial` in the live blobs folder. Startup only, before any
-    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only that exact
-    name, only a regular file, and never through a link; Ollama's own files,
-    the manifests and anything in a sub-folder are kept. Nothing is read or
-    removed with an external Ollama or an unmounted store, and a missing folder
-    is not created. A linked blobs folder is refused (ValueError).
+    Returns its size, or None when it was kept: another name, not a regular
+    file (a link is never followed), or a removal that failed (logged)."""
+    if not pattern.fullmatch(entry.name):
+        return None
+    try:
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        entry.unlink()
+    except OSError:
+        _log.exception("Could not remove %s", entry)
+        return None
+    return info.st_size
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the temporary copies that installs killed before publishing left.
+
+    A hard kill skips `_publish()`'s cleanup. It leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder (#945), or a small
+    `<tag>.<random>.partial` beside the manifest in a model's folder under
+    `manifests/registry.ollama.ai/library/` (#969). Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
+    names at the top of those folders, only regular files, and never through a
+    link; real blobs and manifests, Ollama's other files, other registries and
+    namespaces, and anything in a sub-folder are kept. A real tag spelled like a
+    temporary name would be removed too. Nothing is read or removed with an
+    external Ollama or an unmounted store, and a missing folder is not created.
+    A linked blobs or manifests folder is refused (ValueError) before anything
+    is removed, and a linked model folder is not entered.
     """
     removed: list[str] = []
     if not store_available():
         return removed
     blobs = _contained(_root(), "blobs")
-    if not blobs.is_dir():
-        return removed
-    for entry in sorted(blobs.iterdir()):
-        if not _BLOB_PARTIAL.fullmatch(entry.name):
-            continue
-        try:
-            info = entry.lstat()
-            if not stat.S_ISREG(info.st_mode):
+    library = _contained(_root(), "manifests", REGISTRY, NAMESPACE)
+    if blobs.is_dir():
+        for entry in sorted(blobs.iterdir()):
+            size = _remove_partial(entry, _BLOB_PARTIAL)
+            if size is not None:
+                removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
+    if library.is_dir():
+        for folder in sorted(library.iterdir()):
+            if not stat.S_ISDIR(folder.lstat().st_mode):
                 continue
-            entry.unlink()
-        except OSError:
-            _log.exception("Could not remove %s", entry)
-            continue
-        removed.append(f"{entry.name} ({info.st_size // (1024 * 1024)} MB)")
+            for entry in sorted(folder.iterdir()):
+                size = _remove_partial(entry, _MANIFEST_PARTIAL)
+                if size is not None:
+                    removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
     return removed
 
 
