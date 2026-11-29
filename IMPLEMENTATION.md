@@ -16815,6 +16815,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import logging
 from pathlib import Path
@@ -16829,6 +16830,9 @@ DEFAULT_TAG = "latest"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _READ_SIZE = 1024 * 1024
+# The name _publish() gives a blob's temporary copy: the blob's name, a dot,
+# mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
+_BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -17058,6 +17062,38 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
             os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the blob copies that installs killed before publishing left (#945).
+
+    A hard kill skips `_publish()`'s cleanup and leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder. Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only that exact
+    name, only a regular file, and never through a link; Ollama's own files,
+    the manifests and anything in a sub-folder are kept. Nothing is read or
+    removed with an external Ollama or an unmounted store, and a missing folder
+    is not created. A linked blobs folder is refused (ValueError).
+    """
+    removed: list[str] = []
+    if not store_available():
+        return removed
+    blobs = _contained(_root(), "blobs")
+    if not blobs.is_dir():
+        return removed
+    for entry in sorted(blobs.iterdir()):
+        if not _BLOB_PARTIAL.fullmatch(entry.name):
+            continue
+        try:
+            info = entry.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            entry.unlink()
+        except OSError:
+            _log.exception("Could not remove %s", entry)
+            continue
+        removed.append(f"{entry.name} ({info.st_size // (1024 * 1024)} MB)")
+    return removed
 
 
 def install_model(pkg: Path, model: str, package_manifest=None) -> None:
@@ -24959,6 +24995,15 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
+        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        try:
+            from services import model_bundle
+            copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
+            if copies:
+                log.warning("Removed %d copy(ies) left in the Ollama model store by an "
+                            "interrupted model install: %s", len(copies), ", ".join(copies))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted model installs failed")
         # Job records survive a restart (#23). After the sweeps, so a job interrupted
         # mid-import is reported failed and its half-built collection already swept.
         # No worker from the previous process is alive, so any job still queued or
@@ -31174,8 +31219,9 @@ and 4 min 10 s in a full run (the Prepare case about 25 s), most of it the large
 26.5 min, which is why it uses `fixed` with the merge.
 
 `23_llm_split.sh` checks that each task uses its own LLM (#671): preparation and gold standard
-generation the build model, query the answer model. It runs only in a full run (`RAG_SKIP_SLOW`
-unset); every other check stays on one model. It ingests the fixtures' `policies.txt` into
+generation the build model, query the answer model. Its host test runs in every run but an
+external-Ollama one (below), and its model checks only in a full run (`RAG_SKIP_SLOW` unset or
+`0`); every other check stays on one model. In a full run it ingests the fixtures' `policies.txt` into
 `VfyLlmSplit`, then runs `llm_split.py` in the api container with `BUILD_LLM_MODEL=qwen2.5:0.5b`
 set for that process only, the answer model left as compose sets it, so neither the API nor the
 compose settings change. `llm_split.py` pulls `qwen2.5:0.5b` into the verify project's Ollama, then
@@ -31417,19 +31463,22 @@ memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
 
-The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a
-port number from 1 to 65535, or the run stops before any Docker command. It reaches the listener check (`--port`), the
-`/api/version` probe and, through the harness overlay `docker-compose.external-ollama.verify.yml` loaded last, the
-api's `OLLAMA_PORT` and weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a
-port, so without the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native
-Ollama on its own port serve verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the
-setting with its other `export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all`
-runs every suite in external-Ollama mode. The checks that need the ollama container skip there, each with an
-"external-Ollama mode:" reason, and the before-release container run covers them: `01_infrastructure`'s exact service
-inventory (and its repeats after the opt-in restarts; suite 26 checks that no ollama service runs),
-`05_transfer`'s E30 mismatch exports (they ask for models, which external mode refuses first) and its #452
-install-then-report check (no ollama container mounts the model copy), and all of `23_llm_split`. The rest of each
-suite runs.
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a port
+number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY_PORT`, or the run stops before any
+Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
+Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
+listener check (`--port`), the `/api/version` probe and, through the harness overlay
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT` and weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT`: host-gateway maps the name `ollama` to the host, not a port, so without the overlay the
+containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
+`export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
+external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
+reason, and the before-release container run covers them: `01_infrastructure`'s exact service inventory (and its
+repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
+(they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
+mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
+store), and all of `23_llm_split`. The rest of each suite runs.
 
 ## Continuous integration
 
@@ -32256,7 +32305,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `browser/ui_ingest.js` | the browser side of suite 22: the Import and Prepare pages driven as a user does, the observations printed as one JSON line (#641) |
 | `ui_ingest_weaviate.py` | helper for suite 22, run in the API container: the `VfyUiIngest*` collections' documents and chunk text, read only (#641) |
 | `ui_ingest_check.py` | the checks of suite 22, one per subcommand, on the host, and its cleanup (#641) |
-| `23_llm_split.sh` | the build and answer models (#671), full runs only: with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
+| `23_llm_split.sh` | the build and answer models (#671): registers `../tests/test_llm_split.py`, run in every run but an external-Ollama one; in full runs only, with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
 | `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
@@ -33103,8 +33152,10 @@ exit "$overall"
 # --external-ollama (#673) runs the verify project in external-Ollama mode (the
 # checkout's docker-compose.external-ollama.yml): no ollama service, and api and
 # weaviate reach an Ollama installed natively on this host as `ollama`, through
-# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434;
-# #954), so a test-only Ollama on its own port can serve the verify project.
+# host-gateway. That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# but `run --external-ollama all` needs it set to another port; 8080 and
+# RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
+# port can serve the verify project.
 # Before anything else it checks that host the way the README's guide does:
 # scripts/check-external-ollama.sh --host-only --port <port> must pass with no
 # warning (Ollama listening only on loopback, or on Linux the docker0 address),
@@ -33267,6 +33318,15 @@ if [ "$EXTERNAL" = 1 ]; then
   OLLAMA_PORT=$((10#$OLLAMA_PORT))
   { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
     || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  [ "$OLLAMA_PORT" -ne 8080 ] || fail "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."
+  [ "$OLLAMA_PORT" -ne "$PORT" ] \
+    || fail "RAG_VERIFY_OLLAMA_PORT can't be $PORT: that is the verify project's port (RAG_VERIFY_PORT)."
+  # `run --external-ollama all` (#959) runs every suite, so it never falls back
+  # to 11434, the shared native Ollama: it needs a test-only Ollama's port.
+  if [ "$CMD" = run ] && [ "${#ARGS[@]}" -eq 1 ] && [ "${ARGS[0]}" = all ]; then
+    { [ -n "${RAG_VERIFY_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" -ne 11434 ]; } \
+      || fail "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, not 11434: that is the shared native Ollama, which verify runs must not use (#959)."
+  fi
   export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
 fi
 
@@ -37491,8 +37551,9 @@ finally:
 # Build and answer models (#671): preparation and gold standard generation use
 # the build model, query uses the answer model.
 #
-# Slow only (it pulls a small model and makes real LLM calls), so a run with
-# RAG_SKIP_SLOW=1 skips it; every other check stays on one model. It runs
+# Its model checks are slow (they pull a small model and make real LLM calls),
+# so a run with RAG_SKIP_SLOW=1 skips them; its host test (below) runs in every
+# run but an external-Ollama one. Every other check stays on one model. It runs
 # llm_split.py in the api container with BUILD_LLM_MODEL set to a small model
 # for that process only, leaving the answer model as compose sets it: the API
 # itself and the compose settings are not changed. Its collection is
@@ -41151,9 +41212,9 @@ exit $?
 #
 # Check an external Ollama for rag-docker (#673): README "External Ollama (native)".
 #
-#   bash scripts/check-external-ollama.sh              # on the host, from anywhere
-#   bash scripts/check-external-ollama.sh --host-only  # only the listener check
-#   bash scripts/check-external-ollama.sh --port N     # another port (default 11434)
+#   bash scripts/check-external-ollama.sh                        # on the host, from anywhere
+#   bash scripts/check-external-ollama.sh --host-only            # only the listener check
+#   bash scripts/check-external-ollama.sh --host-only --port N   # the listener check on another port (default 11434)
 #
 # 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
 #    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
@@ -41181,14 +41242,19 @@ usage() {
 
 HOST_ONLY=0
 PORT=11434
+PORT_SET=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host-only) HOST_ONLY=1; shift ;;
-    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; shift 2 ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; PORT_SET=1; shift 2 ;;
     -h|--help) usage ;;
     *) usage ;;
   esac
 done
+
+# --port only with --host-only (#959): the container check reaches the api's
+# own configured port, whatever --port says.
+[ "$PORT_SET" = 0 ] || [ "$HOST_ONLY" = 1 ] || usage
 
 case "$PORT" in ''|*[!0-9]*) usage ;; esac
 [ "${#PORT}" -le 5 ] || usage
@@ -42084,6 +42150,20 @@ class HelperTests(unittest.TestCase):
         self.assertIn('problem: nothing listens on port 11435', out.stdout)
         self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
         self.assertNotIn('11434', out.stdout)
+
+    # #959: --port only with --host-only, in either order.
+    def test_port_needs_host_only(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('--host-only --port N', out.stderr)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(calls, '')
+        for args in (['--port', '11435', '--host-only'], ['--host-only', '--port', '11435']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], *args, port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
 
     def test_a_bad_port_is_a_usage_error(self):
         for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
@@ -53592,8 +53672,15 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
 check "the package listing reads only up to each manifest (#383, #451)" $?
@@ -54440,6 +54527,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -54518,6 +54611,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the
@@ -54909,6 +55003,12 @@ print(d['status'] + ('-writing' if d['chunks_written'] > 0 else ''))" 2>/dev/nul
     # the restart kills it there.
     builds_during=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/export-* 2>/dev/null' | sort)
     killed=$(comm -13 <(printf '%s\n' "$builds_before") <(printf '%s\n' "$builds_during") | grep '^/app/uploads/export-' || true)
+    # Reviewer-added (#945): a killed model install's blob copy in the model
+    # store, and a look-alike the sweep must keep, for the restart to sweep.
+    mcopy=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945aa.partial
+    mlook=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945a.partial
+    (cd "$REPO_ROOT" && docker compose exec -T api sh -c 'test -d /ollama/models/blobs && printf x > "$1" && printf x > "$2"' sh "$mcopy" "$mlook")
+    mplanted=$?
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -54944,6 +55044,11 @@ ENDPY
       "$([ "$left" = checked ] && echo 0 || echo 1)" "still there: $left"
     check "the restart sweep keeps completed packages" "$([ -f "$EXPORTS/$PKG" ] && echo 0 || echo 1)" \
       "$EXPORTS/$PKG is gone"
+    mleft=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c \
+      'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "${p##*/}"; fi; done; rm -f "$@"' sh "$mcopy" "$mlook")
+    check "the restart removes an interrupted model install's blob copy and keeps a look-alike (#945)" \
+      "$([ "$mplanted" = 0 ] && [ "$mleft" = "${mlook##*/}" ] && echo 0 || echo 1)" \
+      "planted: $mplanted; still there: ${mleft:-nothing}"
   fi
 
   # An import killed part-way reads `failed` with INTERRUPTED (#309): the same
