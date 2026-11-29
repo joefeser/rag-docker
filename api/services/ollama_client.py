@@ -20,11 +20,13 @@ def keep_alive() -> int | str:
 
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
-    """The query vector for `text`: `/api/embed`, the endpoint and body Weaviate's
-    text2vec-ollama uses, so it is the unit-length vector Weaviate stores for the
-    same text (#936). `/api/embeddings` returns the model's raw vector, not unit
-    length, which put `dot` and `l2-squared` scores on another scale. An empty
-    `embeddings` (an empty text) gives `[]`."""
+    """The query vector for `text`: `/api/embed`, the endpoint and input Weaviate's
+    text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector), so it
+    is the unit-length vector Weaviate makes for the same string (#936): Weaviate
+    stores a document's vector for `content <text>` (the property name first) and
+    embeds a question bare, as its own `near_text` does. `/api/embeddings` returns
+    the model's raw vector, not unit length, which put `dot` and `l2-squared` scores
+    on another scale. An empty `embeddings` (an empty text) gives `[]`."""
     # keep_alive only: the embedding model keeps its own context (num_ctx), as
     # Weaviate's own embedding calls do (#673).
     async with httpx.AsyncClient(timeout=60.0) as client:
