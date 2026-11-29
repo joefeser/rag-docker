@@ -543,6 +543,67 @@ class OllamaCheckTests(unittest.TestCase):
         self.run_check(fake)
         self.assertEqual({(m, p) for m, p, _ in fake.requests}, {("GET", "/api/version"), ("GET", "/api/tags")})
 
+    @staticmethod
+    def resolving(*ips):
+        """socket.getaddrinfo answering `ips` (IPv4, one entry per socket type as glibc does), or failing when none."""
+        def fake_getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            if not ips:
+                raise OSError(-2, "Name or service not known")
+            return [(2, 1, 6, "", (ip, port)) for ip in ips for _ in range(2)]
+        return patch.object(ollama_check.socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+
+    def test_two_addresses_for_the_name_is_1_before_any_request(self):
+        # #966: a contained ollama container left running next to the relay.
+        fake = FakeOllama()
+        with self.resolving("172.21.0.3", "172.21.0.2"):
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertEqual(fake.requests, [])
+        problem = lines[-1]
+        self.assertTrue(problem.startswith(
+            f"ollama-check: problem: the name {settings.ollama_host} resolves to 2 addresses "
+            "(172.21.0.2, 172.21.0.3)"), problem)
+        self.assertIn("contained ollama container is still running", problem)
+        self.assertIn("docker compose down --remove-orphans", problem)
+        self.assertIn("without docker-compose.external-ollama.yml", problem)
+
+    def test_one_address_repeated_is_fine(self):
+        with self.resolving("172.21.0.2"):
+            status, lines = self.run_check(FakeOllama())
+        self.assertEqual(status, 0, lines)
+
+    def test_a_name_that_doesnt_resolve_is_left_to_the_request(self):
+        fake = FakeOllama(down=True)
+        with self.resolving():
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line for line in lines), lines)
+        self.assertFalse(any("resolves to" in line for line in lines), lines)
+
+    def test_it_resolves_ipv4_only(self):
+        with self.resolving("172.21.0.2") as gai:
+            self.run_check(FakeOllama())
+        gai.assert_called_once_with(settings.ollama_host, settings.ollama_port,
+                                    ollama_check.socket.AF_INET, ollama_check.socket.SOCK_STREAM)
+
+    def test_container_mode_doesnt_check_the_name(self):
+        with self.resolving("172.21.0.2", "172.21.0.3") as gai:
+            self.run_check(FakeOllama(), on=False)
+        gai.assert_not_called()
+
+
+class ReadmeSwitchTests(unittest.TestCase):
+    """README "External Ollama (native)" step 7 stops a running contained stack first (#966)."""
+
+    def test_step_7_says_down_before_up(self):
+        text = (ROOT / "README.md").read_text()
+        step = text[text.index("### 7. Turn it on and check"):text.index("### 8. Upgrading Ollama")]
+        down = step.index("docker compose down\n")
+        up = step.index("docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d")
+        self.assertLess(down, up)
+        self.assertIn("never add `-v`", step[:up])
+        self.assertIn("docker compose down --remove-orphans", step)
+
 
 def compose_yaml(path):
     """A compose file, with the `!override` and `!reset` tags read as plain values."""

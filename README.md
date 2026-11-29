@@ -808,6 +808,16 @@ Manager's GPU tab (Windows).
 
 ### 7. Turn it on and check
 
+If the contained stack is running, stop it first, with the files you started
+it with and without this overlay (your volumes are kept; never add `-v`):
+
+```bash
+docker compose down
+```
+
+Otherwise its `ollama` container keeps running next to the relay, the name
+`ollama` reaches both, and the helper below reports it (#966). Then:
+
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
 # with LAN mode or query-only mode, their files first and this one last:
@@ -817,8 +827,11 @@ bash scripts/check-external-ollama.sh
 
 The helper checks, on this host, that Ollama listens only on loopback (or
 `docker0` on Linux), and warns otherwise; then, from inside the api container,
-that it reaches Ollama, its version and each model, with the exact
-`ollama pull` line for a missing one. It exits 0 when all is well, 3 with
+that the name `ollama` resolves to the relay alone and that it reaches Ollama,
+its version and each model, with the exact `ollama pull` line for a missing
+one. If `ollama` resolves to more than one address, the contained `ollama`
+container is still running: run `docker compose down --remove-orphans` without
+this overlay (volumes kept), then this step's `up -d` again. It exits 0 when all is well, 3 with
 warnings and 1 with a problem. It only reads. Set `COMPOSE_FILE` if you started
 the stack with other files. `/api/health/details` reports the Ollama version,
 and the API logs one `Ollama model missing: <name:tag>. On the Ollama host,

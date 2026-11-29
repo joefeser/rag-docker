@@ -373,8 +373,9 @@ network alias only on the `ollama-relay` (#966), exactly as the overlay sets the
 `host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
 a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
 loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
-checks that no ollama service runs and the relay does, `python -m ollama_check` in the api container, `/health/details` (the version,
-memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
+checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
+(a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
+container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
 

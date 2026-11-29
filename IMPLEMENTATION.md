@@ -955,6 +955,41 @@ http {
 }
 ```
 
+### proxy/ollama-relay.conf.template
+
+```nginx
+# The ollama-relay of external-Ollama mode (#673, #966), used only by
+# docker-compose.external-ollama.yml. The image's template step writes it to
+# /etc/nginx/conf.d/default.conf with OLLAMA_RELAY_PORT filled in.
+#
+# Ollama on a loopback address (its default, and the README's setup with Docker
+# Desktop) answers 403 to a request whose Host header isn't a local name
+# (localhost, *.local, *.internal, ...), so `Host: ollama:11434` is refused.
+# The api and Weaviate keep reaching `http://ollama:<port>` (the relay's network
+# alias), the address every collection stores, and the relay forwards each
+# request to the host as host.docker.internal (host-gateway), which Ollama
+# accepts: nothing stored changes. It listens only on the compose network; no
+# port is published.
+server {
+    listen ${OLLAMA_RELAY_PORT};
+
+    location / {
+        # Host becomes host.docker.internal:<port> (nginx's $proxy_host).
+        proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # Streamed answers pass through as they come; large embedding batches
+        # aren't held or capped here.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        # Above the api's longest Ollama timeout (300 s, a chat request).
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
 ---
 
 ## 3. API Backend
@@ -1908,9 +1943,14 @@ per check on standard output, each starting "ollama-check: ok:" or
 "ollama-check: problem:", then exit status 0 when every check passed and 1
 otherwise. It only reads (GET /api/version and /api/tags): it never pulls,
 loads, unloads or changes a model, so it is safe on an Ollama other apps share.
+
+In external mode it first checks that the name it reaches (`ollama`) resolves to
+one IPv4 address (#966): it is the ollama-relay's network alias, and a contained
+`ollama` container left running on rag-internal would answer to the same name.
 """
 from __future__ import annotations
 
+import socket
 import sys
 
 import httpx
@@ -1919,6 +1959,15 @@ from config import settings
 from services.ollama_client import required_models, tagged
 
 PREFIX = "ollama-check: "
+
+
+def addresses(host: str, port: int) -> list[str]:
+    """The distinct IPv4 addresses `host` resolves to, sorted; [] when it doesn't resolve."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    return sorted({info[4][0] for info in infos})
 
 
 def run(client: httpx.Client, out=sys.stdout) -> int:
@@ -1935,6 +1984,16 @@ def run(client: httpx.Client, out=sys.stdout) -> int:
     else:
         say("problem", "external mode is off: start the stack with "
                        "docker-compose.external-ollama.yml (README \"External Ollama (native)\")")
+    if settings.rag_external_ollama:
+        found = addresses(settings.ollama_host, settings.ollama_port)
+        if len(found) > 1:
+            say("problem", f"the name {settings.ollama_host} resolves to {len(found)} addresses "
+                           f"({', '.join(found)}), so requests may reach another container: most likely "
+                           "the contained ollama container is still running. Stop the stack with "
+                           "docker compose down --remove-orphans, without docker-compose.external-ollama.yml "
+                           "(your volumes are kept; never add -v), then start it again with the overlay "
+                           "(README \"External Ollama (native)\" step 7)")
+            return 1
     try:
         resp = client.get(f"{base}/api/version")
         resp.raise_for_status()
@@ -31358,8 +31417,9 @@ network alias only on the `ollama-relay` (#966), exactly as the overlay sets the
 `host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
 a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
 loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
-checks that no ollama service runs and the relay does, `python -m ollama_check` in the api container, `/health/details` (the version,
-memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
+checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
+(a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
+container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
 
@@ -41821,6 +41881,67 @@ class OllamaCheckTests(unittest.TestCase):
         fake = FakeOllama()
         self.run_check(fake)
         self.assertEqual({(m, p) for m, p, _ in fake.requests}, {("GET", "/api/version"), ("GET", "/api/tags")})
+
+    @staticmethod
+    def resolving(*ips):
+        """socket.getaddrinfo answering `ips` (IPv4, one entry per socket type as glibc does), or failing when none."""
+        def fake_getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            if not ips:
+                raise OSError(-2, "Name or service not known")
+            return [(2, 1, 6, "", (ip, port)) for ip in ips for _ in range(2)]
+        return patch.object(ollama_check.socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+
+    def test_two_addresses_for_the_name_is_1_before_any_request(self):
+        # #966: a contained ollama container left running next to the relay.
+        fake = FakeOllama()
+        with self.resolving("172.21.0.3", "172.21.0.2"):
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertEqual(fake.requests, [])
+        problem = lines[-1]
+        self.assertTrue(problem.startswith(
+            f"ollama-check: problem: the name {settings.ollama_host} resolves to 2 addresses "
+            "(172.21.0.2, 172.21.0.3)"), problem)
+        self.assertIn("contained ollama container is still running", problem)
+        self.assertIn("docker compose down --remove-orphans", problem)
+        self.assertIn("without docker-compose.external-ollama.yml", problem)
+
+    def test_one_address_repeated_is_fine(self):
+        with self.resolving("172.21.0.2"):
+            status, lines = self.run_check(FakeOllama())
+        self.assertEqual(status, 0, lines)
+
+    def test_a_name_that_doesnt_resolve_is_left_to_the_request(self):
+        fake = FakeOllama(down=True)
+        with self.resolving():
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line for line in lines), lines)
+        self.assertFalse(any("resolves to" in line for line in lines), lines)
+
+    def test_it_resolves_ipv4_only(self):
+        with self.resolving("172.21.0.2") as gai:
+            self.run_check(FakeOllama())
+        gai.assert_called_once_with(settings.ollama_host, settings.ollama_port,
+                                    ollama_check.socket.AF_INET, ollama_check.socket.SOCK_STREAM)
+
+    def test_container_mode_doesnt_check_the_name(self):
+        with self.resolving("172.21.0.2", "172.21.0.3") as gai:
+            self.run_check(FakeOllama(), on=False)
+        gai.assert_not_called()
+
+
+class ReadmeSwitchTests(unittest.TestCase):
+    """README "External Ollama (native)" step 7 stops a running contained stack first (#966)."""
+
+    def test_step_7_says_down_before_up(self):
+        text = (ROOT / "README.md").read_text()
+        step = text[text.index("### 7. Turn it on and check"):text.index("### 8. Upgrading Ollama")]
+        down = step.index("docker compose down\n")
+        up = step.index("docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d")
+        self.assertLess(down, up)
+        self.assertIn("never add `-v`", step[:up])
+        self.assertIn("docker compose down --remove-orphans", step)
 
 
 def compose_yaml(path):

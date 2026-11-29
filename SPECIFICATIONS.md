@@ -453,7 +453,9 @@ supported.
   `Host` is `host.docker.internal:<port>`. `api` and `weaviate` set no `extra_hosts`: `OLLAMA_HOST` stays `ollama`,
   Weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`,
   nothing is migrated, reindex's endpoint check (§3.1, tuning) keeps passing, and moving between the modes needs
-  nothing;
+  nothing but a `down` first: Compose neither stops nor removes a running container of a profile-disabled service,
+  so a contained stack is stopped with `docker compose down` without the overlay (volumes kept) before external
+  mode starts, or its `ollama` container would answer to the relay's name too;
 - `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with `weaviate` healthy and `ollama-relay` started, and `volumes: !override`
   with the base file's api mounts except `ollama_models:/ollama`. A user's own override file comes before it in the
   `-f` list; api mounts it adds are dropped unless repeated in a later file.
@@ -502,8 +504,10 @@ check the embedding model and the answer model through `/api/tags` and never ins
 **Checking a setup.** `bash scripts/check-external-ollama.sh` checks on the host what listens on port 11434 (`lsof`
 on macOS, `ss` on Linux; loopback, and on Linux the `docker0` address, are fine, the `docker0` line saying it holds
 only with the firewall rule, which the helper can't see; a wildcard or any other address is a warning; nothing
-listening is a problem, on macOS with a note that `lsof` without root sees only this user's sockets), then runs `python -m ollama_check` in the api container (the mode, reaching Ollama and its version, each
-model tag-exact with its `ollama pull` line). Exit 0 all passed, 3 with warnings, 1 a problem, 2 usage;
+listening is a problem, on macOS with a note that `lsof` without root sees only this user's sockets), then runs `python -m ollama_check` in the api container (the mode; in external mode, that `ollama` resolves to
+one IPv4 address, more being a problem that names a leftover contained `ollama` container and the
+`docker compose down --remove-orphans` without the overlay, checked before any request; reaching Ollama and its
+version, each model tag-exact with its `ollama pull` line). Exit 0 all passed, 3 with warnings, 1 a problem, 2 usage;
 `--host-only` runs only the listener check. Both only read.
 
 **Verify.** `scripts/verify/stack.sh run --external-ollama` on a host whose native Ollama follows the guide, and the
@@ -5279,8 +5283,9 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       refused `400 MODELS_NOT_EXPORTABLE`; an export without models imports back.
       *Evidence: `test_external_ollama.py` `ImportTests` and `ExportTests`; suite 26.*
 - [ ] `scripts/check-external-ollama.sh` passes on loopback (and `docker0` on Linux), warns on a wildcard or a LAN
-      address, fails when nothing listens; `python -m ollama_check` reaches Ollama and names each missing model's
-      pull.
+      address, fails when nothing listens; `python -m ollama_check` fails when `ollama` resolves to more than one address,
+      reaches Ollama and names each missing model's pull; in suite 26 api and weaviate resolve `ollama` to the
+      relay alone.
       *Evidence: `test_check_external_ollama.py`, `test_external_ollama.py` `OllamaCheckTests`; suite 26.*
 - [ ] `stack.sh --external-ollama` refuses a host that doesn't follow the guide before any Docker command, uses no
       model copy, and its guard allows `extra_hosts` and a network alias only on the `ollama-relay`, exactly as the
