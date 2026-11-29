@@ -6991,7 +6991,7 @@ import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from services import batch_write, collection_writes, jobstore
 from config import settings
@@ -8263,23 +8263,42 @@ def _declared_ratio_member(members: list[tuple[zipfile.ZipInfo, str | None]]) ->
     return None
 
 
-# The end-of-central-directory record and the ZIP64 records before it (#928).
+# The end-of-central-directory record and the ZIP64 records before it (#928),
+# and one central directory file header (#947).
 _EOCD = struct.Struct("<4s4H2LH")          # 22 bytes, signature PK\x05\x06
 _ZIP64_LOCATOR = struct.Struct("<4sLQL")   # 20 bytes, signature PK\x06\x07
 _ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")  # 56 bytes, signature PK\x06\x06
+_CENTRAL_HEADER = struct.Struct("<4s24x3H12x")  # 46 bytes, signature PK\x01\x02
 _MAX_ZIP_COMMENT = 0xFFFF
 
 
-def _declared_entries(path: Path) -> int | None:
-    """The entry total a ZIP declares, read from its end only (#928), or None.
+class _ZipDirectory(NamedTuple):
+    """What a ZIP's end record says about its central directory (#928, #947)."""
+    entries: int  # the entry total it declares
+    start: int    # where zipfile reads the directory from (its start_dir)
+    size: int     # the directory's size in bytes
+
+
+class _BadDirectory(Exception):
+    """A ZIP's end record was found, but its ZIP64 records don't hold together."""
+
+
+def _zip_directory(path: Path) -> _ZipDirectory | None:
+    """Where a ZIP's central directory is and the entry total it declares,
+    read from the ZIP's end only (#928, #947), or None.
 
     Finds the end-of-central-directory record as zipfile does: the last 22
     bytes when the archive has no comment, otherwise the last occurrence of
     its signature in the last 22 + 65,535 bytes. When a ZIP64 locator comes
-    just before it, the ZIP64 record's total is the count, whatever the
-    record's 16-bit field says. The central directory itself is never read.
-    None when there is no such record or it doesn't hold together: zipfile
-    then decides, as before.
+    just before it, the ZIP64 record's total, size and offset are used,
+    whatever the end record's fields say. The directory starts where zipfile
+    starts reading it: its size before the end record, or before the ZIP64
+    record, so data prepended to the archive is allowed for. The central
+    directory itself is never read.
+
+    None when there is no such record or the file can't be read: zipfile then
+    decides, as before. _BadDirectory when the record is there but its ZIP64
+    locator or record doesn't hold together, which zipfile refuses too.
     """
     try:
         with open(path, "rb") as f:
@@ -8300,22 +8319,23 @@ def _declared_entries(path: Path) -> int | None:
                     return None
                 pos = start + found
                 record = tail[found:found + _EOCD.size]
-            total = _EOCD.unpack(record)[4]
+            _, _, _, _, total, dir_size, _, _ = _EOCD.unpack(record)
+            plain = _ZipDirectory(total, pos - dir_size, dir_size)
 
             if pos < _ZIP64_LOCATOR.size:
-                return total
+                return plain
             f.seek(pos - _ZIP64_LOCATOR.size)
             locator = f.read(_ZIP64_LOCATOR.size)
             if locator[:4] != b"PK\x06\x07":
-                return total
+                return plain
             _, disk, reloff, disks = _ZIP64_LOCATOR.unpack(locator)
             if disk != 0 or disks > 1:
-                return None
+                raise _BadDirectory
             # Where the ZIP64 record sits when nothing comes between it and
             # the locator.
             place = pos - _ZIP64_LOCATOR.size - _ZIP64_EOCD.size
             if reloff > place:
-                return None
+                raise _BadDirectory
             f.seek(reloff)
             data = f.read(_ZIP64_EOCD.size)
             extra = place - reloff
@@ -8325,15 +8345,61 @@ def _declared_entries(path: Path) -> int | None:
                 data = f.read(_ZIP64_EOCD.size)
                 extra = 0
             if len(data) != _ZIP64_EOCD.size or data[:4] != b"PK\x06\x06":
-                return None
+                raise _BadDirectory
             (_, record_size, _, _, _, _, _, entries, dir_size,
              dir_offset) = _ZIP64_EOCD.unpack(data)
             if (dir_offset + dir_size != reloff
                     or record_size + 12 != _ZIP64_EOCD.size + extra):
-                return None
-            return entries
+                raise _BadDirectory
+            # The ZIP64 record's own position: at reloff, or at its place
+            # when data is prepended.
+            return _ZipDirectory(entries, place - extra - dir_size, dir_size)
     except OSError:
         return None
+
+
+def _counted_entries(path: Path, directory: _ZipDirectory, limit: int) -> int:
+    """The central directory's entries, counted as zipfile would load them,
+    stopping at the first one past limit (#947).
+
+    Walks the file headers from the directory's start as zipfile's own loop
+    does, while the bytes used are fewer than the directory's size, holding
+    one 46-byte header at a time and skipping its name, extra field and
+    comment by their lengths. So at most limit + 1 headers are read, however
+    many the directory holds or its record declares. A header that doesn't
+    fit in what is left of the directory, or has the wrong signature, is
+    damage: the count so far is returned and zipfile decides, as it does
+    when the file can't be read.
+    """
+    count = used = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(directory.start)
+            while used < directory.size and count <= limit:
+                if directory.size - used < _CENTRAL_HEADER.size:
+                    break
+                header = f.read(_CENTRAL_HEADER.size)
+                if len(header) != _CENTRAL_HEADER.size:
+                    break
+                signature, name, extra, comment = _CENTRAL_HEADER.unpack(header)
+                if signature != b"PK\x01\x02":
+                    break
+                count += 1
+                skip = name + extra + comment
+                used += _CENTRAL_HEADER.size + skip
+                f.seek(skip, 1)
+    except OSError:
+        pass
+    return count
+
+
+def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
+    return _rejected(
+        "ARCHIVE_UNREADABLE",
+        f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
+        f"It may be truncated (for example an incomplete download or copy) or corrupt. "
+        f"{remedy}",
+        safe_name)
 
 
 def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
@@ -8351,10 +8417,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     in a worker thread: it can take seconds, and on the event loop it stalled
     every other request.
 
-    Before that, a ZIP with more than max_zip_members entries is refused (#28):
-    first on the total it declares, before zipfile opens it and loads its
-    central directory (#928), then on the entries zipfile loaded, since zipfile
-    reads every entry the directory holds whatever the total says.
+    Before that, a ZIP with more than max_zip_members entries is refused (#28),
+    three times. First on the total it declares, before zipfile opens it and
+    loads its central directory (#928). Then, still before zipfile opens it,
+    on the directory's own file headers, counted where zipfile would read them
+    and only until the count passes the cap, so a ZIP whose declared total
+    understates its entries is refused without the directory being loaded
+    either; a directory whose location doesn't fit the file is refused as
+    damaged (#947). Last, as a backstop, on the entries zipfile loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
@@ -8365,31 +8435,39 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     both reach it through stage_uploads (#928).
     """
     remedy = "Re-create the zip and upload it again."
-    # The total the ZIP declares, before zipfile loads its central directory
-    # (#928): an oversized list is refused without that memory. Unreadable
-    # (None): zipfile decides below, as before.
-    declared = _declared_entries(dest)
-    if declared is not None and declared > settings.max_zip_members:
-        raise _too_many_members(safe_name, declared)
+    # The entry count, before zipfile loads the central directory, so an
+    # oversized list is refused without that memory. No end record (None):
+    # zipfile decides below, as before.
+    try:
+        directory = _zip_directory(dest)
+    except _BadDirectory:
+        raise _unreadable(safe_name, remedy) from None
+    if directory is not None:
+        # The total the ZIP declares (#928).
+        if directory.entries > settings.max_zip_members:
+            raise _too_many_members(safe_name, directory.entries)
+        # A directory that would start before the file's first byte (#947).
+        if directory.start < 0:
+            raise _unreadable(safe_name, remedy)
+        # The directory's own headers, which the declared total may
+        # understate, counted only until they pass the cap (#947).
+        counted = _counted_entries(dest, directory, settings.max_zip_members)
+        if counted > settings.max_zip_members:
+            raise _too_many_members(safe_name, counted)
     try:
         archive = zipfile.ZipFile(dest, "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         # ValueError: a member name flagged UTF-8 that isn't valid UTF-8 raises
         # UnicodeDecodeError while the directory is read. The archive can't be
         # read, and the codec's text is not sent (#657).
-        raise _rejected(
-            "ARCHIVE_UNREADABLE",
-            f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
-            f"It may be truncated (for example an incomplete download or copy) or corrupt. "
-            f"{remedy}",
-            safe_name) from exc
+        raise _unreadable(safe_name, remedy) from exc
 
     with archive as z:
         entries = z.infolist()
         # Every entry counts, folders and members that are never extracted
-        # included, before anything is read (#28). Checked again here: zipfile
-        # loads every entry the central directory holds, so a declared total
-        # that understates them is caught now, once they are in memory (#928).
+        # included, before anything is read (#28). Checked again here, as a
+        # backstop: zipfile loads every entry the central directory holds, and
+        # the count above already stopped at the cap (#928, #947).
         if len(entries) > settings.max_zip_members:
             raise _too_many_members(safe_name, len(entries))
 
@@ -31795,20 +31873,25 @@ and 21 refused before any member is read, folders, unsupported files, macOS meta
 leaving the archive all counted, the count per ZIP and winning over damage, 5,001 entries
 refused at the default; the count the ZIP declares in its end-of-central-directory record (after
 an archive comment, or in the ZIP64 record) refused before zipfile opens it, and winning over a
-damaged central directory, a record that understates the count refused once loaded, a missing
-record still `ARCHIVE_UNREADABLE`, and the record reader's results, zipfile's own ZIP64 output
-and `stage_uploads` included (#928); the ratio rule (under 1 MiB exempt, exactly the ratio
-accepted), a declared ratio refused before anything is read, a stored member and gzip output not
-counted toward the ratio, a member refused while read within a block of passing the ratio, the
-expansion cap winning over the ratio and the ratio over an earlier unreadable member; the count
-winning over the declared total, and the total over the ratio while a member is read (#534);
-members whose path leaves the archive validated (a corrupt one refuses the ZIP, an encrypted one
-makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in `skipped`; and
-`detail.members` bounded to the ten members the message names, with `members_omitted` (0 at
-exactly ten). `02_ingest.sh` runs it in the API container, checks that the API takes
-`MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`, then sends
-`zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros, Deflate)
-through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
+damaged central directory, a missing record still `ARCHIVE_UNREADABLE`, and the record reader's
+results, zipfile's own ZIP64 output and `stage_uploads` included (#928); the central directory's
+own headers counted where zipfile reads them (after an archive comment, in the ZIP64 layout,
+with data prepended, folders, extra fields and member comments) and only until they pass the
+cap, so a record that understates the count is refused before zipfile opens it, 2,000 entries
+declaring one stopping at the 21st header and 20 declaring one accepted, a directory starting
+before the file and a broken ZIP64 record refused `ARCHIVE_UNREADABLE` before zipfile opens it,
+and a damaged header within the cap left to zipfile (#947); the ratio rule (under 1 MiB exempt,
+exactly the ratio accepted), a declared ratio refused before anything is read, a stored member
+and gzip output not counted toward the ratio, a member refused while read within a block of
+passing the ratio, the expansion cap winning over the ratio and the ratio over an earlier
+unreadable member; the count winning over the declared total, and the total over the ratio while
+a member is read (#534); members whose path leaves the archive validated (a corrupt one refuses
+the ZIP, an encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in
+`skipped`; and `detail.members` bounded to the ten members the message names, with
+`members_omitted` (0 at exactly ten). `02_ingest.sh` runs it in the API container, checks that
+the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`,
+then sends `zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros,
+Deflate) through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
 `ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
 
 `scripts/tests/test_json_ingest.py` (#295) checks that ordinary JSON becomes readable
