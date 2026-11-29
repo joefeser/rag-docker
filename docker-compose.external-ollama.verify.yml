@@ -4,10 +4,14 @@
 # from the harness checkout. Run any other way, it refuses to resolve.
 #
 # The native Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434, set by
-# stack.sh). host-gateway maps the name `ollama` to the host, not a port, so the
-# api and weaviate are given the port here: every Ollama URL and every
-# collection's stored endpoint is then http://ollama:<port>.
+# stack.sh). The api and weaviate are given the port here, so every Ollama URL
+# and every collection's stored endpoint is http://ollama:<port>, and the
+# ollama-relay (the name `ollama`, #966) listens on that port and forwards to
+# the same port on the host.
 services:
+  ollama-relay:
+    environment:
+      OLLAMA_RELAY_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
   api:
     environment:
       OLLAMA_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"

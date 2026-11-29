@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -543,6 +544,67 @@ class OllamaCheckTests(unittest.TestCase):
         self.run_check(fake)
         self.assertEqual({(m, p) for m, p, _ in fake.requests}, {("GET", "/api/version"), ("GET", "/api/tags")})
 
+    @staticmethod
+    def resolving(*ips):
+        """socket.getaddrinfo answering `ips` (IPv4, one entry per socket type as glibc does), or failing when none."""
+        def fake_getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            if not ips:
+                raise OSError(-2, "Name or service not known")
+            return [(2, 1, 6, "", (ip, port)) for ip in ips for _ in range(2)]
+        return patch.object(ollama_check.socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+
+    def test_two_addresses_for_the_name_is_1_before_any_request(self):
+        # #966: a contained ollama container left running next to the relay.
+        fake = FakeOllama()
+        with self.resolving("172.21.0.3", "172.21.0.2"):
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertEqual(fake.requests, [])
+        problem = lines[-1]
+        self.assertTrue(problem.startswith(
+            f"ollama-check: problem: the name {settings.ollama_host} resolves to 2 addresses "
+            "(172.21.0.2, 172.21.0.3)"), problem)
+        self.assertIn("contained ollama container is still running", problem)
+        self.assertIn("docker compose down --remove-orphans", problem)
+        self.assertIn("without docker-compose.external-ollama.yml", problem)
+
+    def test_one_address_repeated_is_fine(self):
+        with self.resolving("172.21.0.2"):
+            status, lines = self.run_check(FakeOllama())
+        self.assertEqual(status, 0, lines)
+
+    def test_a_name_that_doesnt_resolve_is_left_to_the_request(self):
+        fake = FakeOllama(down=True)
+        with self.resolving():
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line for line in lines), lines)
+        self.assertFalse(any("resolves to" in line for line in lines), lines)
+
+    def test_it_resolves_ipv4_only(self):
+        with self.resolving("172.21.0.2") as gai:
+            self.run_check(FakeOllama())
+        gai.assert_called_once_with(settings.ollama_host, settings.ollama_port,
+                                    ollama_check.socket.AF_INET, ollama_check.socket.SOCK_STREAM)
+
+    def test_container_mode_doesnt_check_the_name(self):
+        with self.resolving("172.21.0.2", "172.21.0.3") as gai:
+            self.run_check(FakeOllama(), on=False)
+        gai.assert_not_called()
+
+
+class ReadmeSwitchTests(unittest.TestCase):
+    """README "External Ollama (native)" step 7 stops a running contained stack first (#966)."""
+
+    def test_step_7_says_down_before_up(self):
+        text = (ROOT / "README.md").read_text()
+        step = text[text.index("### 7. Turn it on and check"):text.index("### 8. Upgrading Ollama")]
+        down = step.index("docker compose down\n")
+        up = step.index("docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d")
+        self.assertLess(down, up)
+        self.assertIn("never add `-v`", step[:up])
+        self.assertIn("docker compose down --remove-orphans", step)
+
 
 def compose_yaml(path):
     """A compose file, with the `!override` and `!reset` tags read as plain values."""
@@ -566,20 +628,54 @@ class ComposeFileTests(unittest.TestCase):
         text = (ROOT / "docker-compose.external-ollama.yml").read_text()
         services = overlay["services"]
         self.assertEqual(set(overlay), {"services"})
-        self.assertEqual(set(services), {"ollama", "weaviate", "api"})
+        self.assertEqual(set(services), {"ollama", "ollama-relay", "api"})
         self.assertEqual(services["ollama"], {"profiles": ["contained-ollama"]})
-        self.assertEqual(services["weaviate"], {"extra_hosts": ["ollama:host-gateway"]})
         api = services["api"]
-        self.assertEqual(api["extra_hosts"], ["ollama:host-gateway"])
+        self.assertNotIn("extra_hosts", api)
         self.assertEqual(api["environment"], {"RAG_EXTERNAL_OLLAMA": "true"})
-        self.assertEqual(api["depends_on"], {"weaviate": {"condition": "service_healthy"}})
+        self.assertEqual(api["depends_on"], {"weaviate": {"condition": "service_healthy"},
+                                             "ollama-relay": {"condition": "service_started"}})
+        # #966: Ollama on loopback refuses `Host: ollama`, so the name `ollama`
+        # is the relay, which reaches the host as host.docker.internal.
+        base = compose_yaml("docker-compose.yml")
+        self.assertEqual(services["ollama-relay"], {
+            "image": base["services"]["proxy"]["image"],
+            "extra_hosts": ["host.docker.internal:host-gateway"],
+            "environment": {"OLLAMA_RELAY_PORT": "11434"},
+            "volumes": ["./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro"],
+            "networks": {"rag-internal": {"aliases": ["ollama"]}},
+        })
+        self.assertEqual(base["services"]["proxy"]["image"], "nginx:1.29-alpine")
         self.assertIn("depends_on: !override", text)
         self.assertIn("volumes: !override", text)
-        base = compose_yaml("docker-compose.yml")
         self.assertEqual(api["volumes"], [m for m in base["services"]["api"]["volumes"] if m != "ollama_models:/ollama"])
         self.assertIn("ollama_models:/ollama", base["services"]["api"]["volumes"])
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("0.0.0.0", code)
+
+    def test_the_relay_config(self):
+        """#966: the relay listens on OLLAMA_RELAY_PORT and forwards every
+        request to the host's Ollama as host.docker.internal on that port,
+        streamed, with no body limit and timeouts above the api's 300 s."""
+        text = (ROOT / "proxy/ollama-relay.conf.template").read_text()
+        code = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(code, [
+            "server {",
+            "listen ${OLLAMA_RELAY_PORT};",
+            "location / {",
+            "proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};",
+            "proxy_http_version 1.1;",
+            'proxy_set_header Connection "";',
+            "proxy_buffering off;",
+            "proxy_request_buffering off;",
+            "client_max_body_size 0;",
+            "proxy_read_timeout 3600s;",
+            "proxy_send_timeout 3600s;",
+            "}",
+            "}",
+        ])
+        # Only the port is filled in by the image's template step.
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", "\n".join(code))), {"OLLAMA_RELAY_PORT"})
 
     def test_the_base_file_keeps_the_contained_default_and_sets_the_two_options(self):
         base = compose_yaml("docker-compose.yml")
@@ -648,13 +744,19 @@ class InstallOfflineTests(unittest.TestCase):
         return out, calls
 
     def test_external_skips_the_weights_and_prints_the_pulls(self):
-        out, calls = self.run_install("--external-ollama", models_tarball=False, running=4)
+        out, calls = self.run_install("--external-ollama", models_tarball=False, running=5)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("tar xzf", calls)
         self.assertIn("docker compose up -d --no-build", calls)
         self.assertIn("ollama pull llama3.1:8b", out.stdout)
         self.assertIn("ollama pull nomic-embed-text", out.stdout)
         self.assertIn("bash scripts/check-external-ollama.sh", out.stdout)
+
+    def test_external_waits_for_five_services(self):
+        # #966: the ollama-relay takes the ollama service's place.
+        out, _ = self.run_install("--external-ollama", models_tarball=False, running=4)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("only 4 of 5 services are running", out.stderr)
 
     def test_without_it_the_weights_are_still_required_and_restored(self):
         out, _ = self.run_install(models_tarball=False)

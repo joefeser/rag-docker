@@ -437,16 +437,26 @@ The stack uses an Ollama it doesn't run, usually one installed natively on the s
 its own `ollama` container. It is opt-in: only `docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml
 ...` turns it on, alone or listed last after LAN mode's and query-only mode's files; the contained stack stays the
 default. It applies to full and query-only instances. README "External Ollama (native)" is the setup guide for
-macOS, Linux and Windows (Windows not yet verified); tested with Ollama v0.40.18, and older than 0.3.14 isn't
+macOS, Linux and Windows (Windows not yet verified); tested with Ollama v0.40.18 (on Linux by the CI job; on macOS
+the relay below was checked against it, a full macOS verify run still to come), and older than 0.3.14 isn't
 supported.
 
 **File:** `docker-compose.external-ollama.yml`. Over the base file:
 - `ollama`: `profiles: [contained-ollama]`, never enabled, so it is neither created nor started;
-- `api` and `weaviate`: `extra_hosts: ["ollama:host-gateway"]`. The name `ollama` reaches the host (Docker Desktop:
-  the host's loopback; Linux: the `docker0` address), so `OLLAMA_HOST` stays `ollama`, Weaviate's
-  `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`, nothing is
-  migrated, and reindex's endpoint check (§3.1, tuning) keeps passing;
-- `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with only `weaviate` healthy, and `volumes: !override`
+- `ollama-relay` (#966): `nginx:1.29-alpine` (the `proxy` image), on `rag-internal` with the alias `ollama`,
+  `extra_hosts: ["host.docker.internal:host-gateway"]`, `OLLAMA_RELAY_PORT: "11434"`, and one read-only mount,
+  `proxy/ollama-relay.conf.template` at `/etc/nginx/templates/default.conf.template`; no published port. It listens
+  on `OLLAMA_RELAY_PORT` and forwards every request, unbuffered, with no body limit and 3600 s timeouts, to
+  `http://host.docker.internal:<port>`, which reaches the host (Docker Desktop: the host's loopback; Linux: the
+  `docker0` address). Ollama on loopback answers 403 to a request whose `Host` isn't a local name (`localhost`,
+  `*.local`, `*.internal`, a private address), so the name `ollama` can't go to the host directly; the relay's
+  `Host` is `host.docker.internal:<port>`. `api` and `weaviate` set no `extra_hosts`: `OLLAMA_HOST` stays `ollama`,
+  Weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`,
+  nothing is migrated, reindex's endpoint check (§3.1, tuning) keeps passing, and moving between the modes needs
+  nothing but a `down` first: Compose neither stops nor removes a running container of a profile-disabled service,
+  so a contained stack is stopped with `docker compose down` without the overlay (volumes kept) before external
+  mode starts, or its `ollama` container would answer to the relay's name too;
+- `api`: `RAG_EXTERNAL_OLLAMA: "true"`, `depends_on: !override` with `weaviate` healthy and `ollama-relay` started, and `volumes: !override`
   with the base file's api mounts except `ollama_models:/ollama`. A user's own override file comes before it in the
   `-f` list; api mounts it adds are dropped unless repeated in a later file.
 
@@ -494,8 +504,10 @@ check the embedding model and the answer model through `/api/tags` and never ins
 **Checking a setup.** `bash scripts/check-external-ollama.sh` checks on the host what listens on port 11434 (`lsof`
 on macOS, `ss` on Linux; loopback, and on Linux the `docker0` address, are fine, the `docker0` line saying it holds
 only with the firewall rule, which the helper can't see; a wildcard or any other address is a warning; nothing
-listening is a problem, on macOS with a note that `lsof` without root sees only this user's sockets), then runs `python -m ollama_check` in the api container (the mode, reaching Ollama and its version, each
-model tag-exact with its `ollama pull` line). Exit 0 all passed, 3 with warnings, 1 a problem, 2 usage;
+listening is a problem, on macOS with a note that `lsof` without root sees only this user's sockets), then runs `python -m ollama_check` in the api container (the mode; in external mode, that `ollama` resolves to
+one IPv4 address, more being a problem that names a leftover contained `ollama` container and the
+`docker compose down --remove-orphans` without the overlay, checked before any request; reaching Ollama and its
+version, each model tag-exact with its `ollama pull` line). Exit 0 all passed, 3 with warnings, 1 a problem, 2 usage;
 `--host-only` runs only the listener check. Both only read.
 
 **Verify.** `scripts/verify/stack.sh run --external-ollama` on a host whose native Ollama follows the guide, and the
@@ -4848,8 +4860,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
 - [x] Job records persist under `{UPLOAD_DIR}/jobs/{kind}/`: status changes and terminal records are written at once and atomically, progress at most once a second but never left unwritten, a failed write never fails the job, startup marks jobs left `queued` or `running` as interrupted, unreadable records are kept and logged, and the newest 200 per kind are kept, at startup and while the API runs, never removing an unfinished job (#23, #309). The first record is written off the event loop, and a start cancelled during it leaves no record or guard (#309).
   *Evidence: `test_jobstore.py` (42 cases in the API image, run by `02_ingest.sh`), including a real lifespan run over a stored running job, the four job starts and their cancellation, an export task cancelled, or failed, before its worker starts and an ingest ended by a cancellation (#529), retention ordered by real writes, an abandoned first write that fails, a second export start waiting for the first one's record (#326), and that wait's error paths and its bound with `EXPORT_STARTING` (#338); with `RAG_ALLOW_RESTART=1`, live restarts of ingest (`partial` and `failed`), export and import jobs.*
 
-- [x] At startup, before the first request, what a killed job left behind is removed (#377): an interrupted ingest's upload staging (`{UPLOAD_DIR}/ingest-*`), document preparation's temporary files (`{UPLOAD_DIR}/prepare-*.zip` and `prepare-*.json`, regular files only; #640), and an interrupted export's staging directory (`{UPLOAD_DIR}/export-*`, #549, or `.build-*` in `EXPORTS_DIR` left by earlier versions), and its `.<stem>.tar.gz.partial` archive (`.<stem>.tar.gz.age.partial` for an encrypted export, #27) in `EXPORTS_DIR`. Only those names at the top of each folder, and only a real directory or regular file as the name says, are removed: completed packages, look-alike names and anything in a sub-folder are kept, and a symlink is never followed. What is removed is logged by name and size; a removal that fails is logged and not reported as removed. An export sweep that fails is logged and startup carries on, with the ingest staging still swept (#423).
-  *Evidence: `test_startup_sweep.py` (16 cases in the API image, run by `02_ingest.sh`), including an export's staging created as `export-*` in `UPLOAD_DIR` and removed there, and an encrypted export's `.tar.gz.age.partial` archive removed while look-alikes are kept (#549), preparation's `prepare-*.zip` and `prepare-*.json` files removed while other suffixes, links and sub-folders are kept (#640), a real lifespan run that removes both kinds and logs them, and one whose export sweep raises: the error is logged, the API still starts and the ingest staging is removed (#423). With `RAG_ALLOW_RESTART=1`, `02_ingest.sh` checks that its two killed ingests' `ingest-*` staging existed before the restart and is gone after it (#423), and `05_transfer.sh` that the killed export's staging directory and temporary archive are gone after its restart, with the completed package kept. `test_export_encryption.py` (suite 05) also checks that the sweep removes an encrypted export's partial archive and keeps packages (`test_the_startup_sweep_removes_encrypted_partials_only`).*
+- [x] At startup, before the first request, what a killed job left behind is removed (#377): an interrupted ingest's upload staging (`{UPLOAD_DIR}/ingest-*`), document preparation's temporary files (`{UPLOAD_DIR}/prepare-*.zip` and `prepare-*.json`, regular files only; #640), and an interrupted export's staging directory (`{UPLOAD_DIR}/export-*`, #549, or `.build-*` in `EXPORTS_DIR` left by earlier versions), and its `.<stem>.tar.gz.partial` archive (`.<stem>.tar.gz.age.partial` for an encrypted export, #27) in `EXPORTS_DIR`. Only those names at the top of each folder, and only a real directory or regular file as the name says, are removed: completed packages, look-alike names and anything in a sub-folder are kept, and a symlink is never followed. What is removed is logged by name and size; a removal that fails is logged and not reported as removed. An export sweep that fails is logged and startup carries on, with the ingest staging still swept (#423). An interrupted bundled-model install's temporary blob copies (`sha256-<64 hex>.<8 characters>.partial` at the top of the model store's `models/blobs/`, regular files only) are removed the same way, only when rag-docker runs that store's Ollama (not with an external Ollama) and the store is mounted; Ollama's other files and the manifests are kept, and a model-install sweep that fails is logged and startup carries on (#945).
+  *Evidence: `test_startup_sweep.py` (19 cases in the API image, run by `02_ingest.sh`), including a real lifespan run that removes an interrupted model install's blob copy and one whose model-install sweep raises (#945), an export's staging created as `export-*` in `UPLOAD_DIR` and removed there, and an encrypted export's `.tar.gz.age.partial` archive removed while look-alikes are kept (#549), preparation's `prepare-*.zip` and `prepare-*.json` files removed while other suffixes, links and sub-folders are kept (#640), a real lifespan run that removes both kinds and logs them, and one whose export sweep raises: the error is logged, the API still starts and the ingest staging is removed (#423). With `RAG_ALLOW_RESTART=1`, `02_ingest.sh` checks that its two killed ingests' `ingest-*` staging existed before the restart and is gone after it (#423), and `05_transfer.sh` that the killed export's staging directory and temporary archive are gone after its restart, with the completed package kept. `test_export_encryption.py` (suite 05) also checks that the sweep removes an encrypted export's partial archive and keeps packages (`test_the_startup_sweep_removes_encrypted_partials_only`). `test_model_bundle.py` (suite 05) checks the model-install sweep's own rules (`InterruptedInstallSweepTests`) and that a retry after two killed installs and a restart leaves no copy (`test_retry_after_killed_install_leaves_no_partial_copies`, #945).*
 
 
 - [x] Weaviate cold startup has a 180-second healthcheck start period; restart limits reject invalid or overlong values before arithmetic.
@@ -5252,10 +5264,11 @@ The stack uses a native Ollama on the host instead of its own container (§2.7).
 reviewer's full `stack.sh run` and `stack.sh run --external-ollama` (on the maintainer's Mac, with native Ollama
 v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 
-- [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, gives api and weaviate exactly
-      `ollama:host-gateway`, makes the api wait only for weaviate, drops only its model-store mount and sets
-      `RAG_EXTERNAL_OLLAMA=true`, alone and after the LAN and query-only files; the base file keeps the contained
-      default.
+- [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, adds the `ollama-relay` (the alias
+      `ollama`, `host.docker.internal:host-gateway`, its template; #966) and its config forwards to
+      `host.docker.internal` on its port, gives api and weaviate no `extra_hosts`, makes the api wait for weaviate
+      and the relay, drops only its model-store mount and sets `RAG_EXTERNAL_OLLAMA=true`, alone and after the LAN
+      and query-only files; the base file keeps the contained default.
       *Evidence: `test_external_ollama.py` `ComposeFileTests` (suite 26, every run); `docker compose config` in
       `stack.sh --external-ollama`'s guard.*
 - [ ] The three settings are validated; `/api/chat` carries `num_ctx` and `keep_alive`, embedding requests go to
@@ -5273,11 +5286,13 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       refused `400 MODELS_NOT_EXPORTABLE`; an export without models imports back.
       *Evidence: `test_external_ollama.py` `ImportTests` and `ExportTests`; suite 26.*
 - [ ] `scripts/check-external-ollama.sh` passes on loopback (and `docker0` on Linux), warns on a wildcard or a LAN
-      address, fails when nothing listens; `python -m ollama_check` reaches Ollama and names each missing model's
-      pull.
+      address, fails when nothing listens; `python -m ollama_check` fails when `ollama` resolves to more than one address,
+      reaches Ollama and names each missing model's pull; in suite 26 api and weaviate resolve `ollama` to the
+      relay alone.
       *Evidence: `test_check_external_ollama.py`, `test_external_ollama.py` `OllamaCheckTests`; suite 26.*
 - [ ] `stack.sh --external-ollama` refuses a host that doesn't follow the guide before any Docker command, uses no
-      model copy, and its guard allows exactly `ollama:host-gateway` on api and weaviate and no ollama service.
+      model copy, and its guard allows `extra_hosts` and a network alias only on the `ollama-relay`, exactly as the
+      overlay sets them, none on api and weaviate, and no ollama service.
       *Evidence: `test_verify_stack.py` `ExternalOllamaGuardTests` and `ExternalOllamaPreflightTests`.*
 - [ ] In external-Ollama mode no verify suite pulls, deletes, creates, copies or pushes a model: `23_llm_split`
       skips before it touches the stack, and `llm_split.py` refuses before any request.

@@ -85,6 +85,15 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
+        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        try:
+            from services import model_bundle
+            copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
+            if copies:
+                log.warning("Removed %d copy(ies) left in the Ollama model store by an "
+                            "interrupted model install: %s", len(copies), ", ".join(copies))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted model installs failed")
         # Job records survive a restart (#23). After the sweeps, so a job interrupted
         # mid-import is reported failed and its half-built collection already swept.
         # No worker from the previous process is alive, so any job still queued or

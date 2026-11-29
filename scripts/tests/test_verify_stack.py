@@ -177,15 +177,23 @@ def lan_config(checkout, exports, port='8081'):
 
 def external_config(checkout, exports, port='8081'):
     """passing_config as stack.sh --external-ollama resolves it (#673): no ollama
-    service, api and weaviate with extra_hosts ollama=host-gateway (as Compose
-    renders it), the api waiting only for weaviate and mounting no model store."""
+    service, the ollama-relay (#966) as Compose renders it (the alias `ollama`,
+    extra_hosts host.docker.internal=host-gateway, its read-only template), the
+    api waiting for weaviate and the relay and mounting no model store, and no
+    extra_hosts on api or weaviate."""
     config = passing_config(checkout, exports, port)
     services = config['services']
     del services['ollama']
-    services['api']['depends_on'] = {'weaviate': {'condition': 'service_healthy', 'required': True}}
+    services['api']['depends_on'] = {'ollama-relay': {'condition': 'service_started', 'required': True},
+                                     'weaviate': {'condition': 'service_healthy', 'required': True}}
     services['api']['volumes'] = [m for m in services['api']['volumes'] if m['target'] != '/ollama']
-    for svc in ('api', 'weaviate'):
-        services[svc]['extra_hosts'] = ['ollama=host-gateway']
+    services['ollama-relay'] = {
+        'image': 'nginx:1.29-alpine', 'command': None, 'entrypoint': None,
+        'environment': {'OLLAMA_RELAY_PORT': '11434'},
+        'extra_hosts': ['host.docker.internal=host-gateway'],
+        'networks': {'rag-internal': {'aliases': ['ollama']}},
+        'volumes': [{'type': 'bind', 'source': str(checkout) + '/proxy/ollama-relay.conf.template',
+                     'target': '/etc/nginx/templates/default.conf.template', 'read_only': True, 'bind': {}}]}
     del config['volumes']['ollama_models']
     return config
 
@@ -754,8 +762,9 @@ class RestartTimingTests(unittest.TestCase):
 
 
 class ExternalOllamaGuardTests(ConfigGuardTests):
-    """#673: in external-Ollama mode the guard allows exactly
-    extra_hosts ollama:host-gateway on api and weaviate, and no ollama service."""
+    """#673, #966: in external-Ollama mode the guard allows extra_hosts and a
+    network alias only on the ollama-relay, exactly as the overlay sets them,
+    none on api and weaviate, and no ollama service."""
 
     def guard_external(self, config, port='8081'):
         path = self.dir / 'config.json'
@@ -764,17 +773,23 @@ class ExternalOllamaGuardTests(ConfigGuardTests):
                                str(self.checkout), 'external-ollama'], capture_output=True, text=True)
 
     def test_the_external_configuration_passes_only_in_its_mode(self):
-        for hosts in (['ollama=host-gateway'], ['ollama:host-gateway']):
+        for hosts in (['host.docker.internal=host-gateway'], ['host.docker.internal:host-gateway'],
+                      {'host.docker.internal': 'host-gateway'}):
             with self.subTest(hosts=hosts):
                 config = external_config(self.checkout, self.exports)
-                for svc in ('api', 'weaviate'):
-                    config['services'][svc]['extra_hosts'] = hosts
+                config['services']['ollama-relay']['extra_hosts'] = hosts
+                result = self.guard_external(config)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for image in ('docker.io/library/nginx:1.29-alpine', 'nginx:1.29-alpine'):
+            with self.subTest(image=image):
+                config = external_config(self.checkout, self.exports)
+                config['services']['ollama-relay']['image'] = image
                 result = self.guard_external(config)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.guard(external_config(self.checkout, self.exports))
-        self.assertEqual(result.returncode, 2, 'the default mode must refuse extra_hosts')
-        self.assertIn('(h)', result.stdout)
-        self.assertIn('extra_hosts', result.stdout)
+        self.assertEqual(result.returncode, 2, 'the default mode must refuse the relay\'s extra_hosts and alias')
+        self.assertIn("(h) service 'ollama-relay' uses keys not allowed: extra_hosts", result.stdout)
+        self.assertIn("(j) service 'ollama-relay' sets options on network 'rag-internal'", result.stdout)
 
     def test_its_adverse_variants_are_refused(self):
         def mutate(change):
@@ -782,11 +797,31 @@ class ExternalOllamaGuardTests(ConfigGuardTests):
             change(config)
             return config
         S = lambda c: c['services']
+        R = lambda c: c['services']['ollama-relay']
         variants = [
-            ('k', 'another host name', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=192.168.1.5']))),
-            ('k', 'the live stack by name', mutate(lambda c: S(c)['weaviate'].update(extra_hosts=['rag-docker-api-1=host-gateway']))),
-            ('k', 'a second entry', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=host-gateway', 'x=host-gateway']))),
-            ('k', 'a mapping of another name', mutate(lambda c: S(c)['api'].update(extra_hosts={'other': 'host-gateway'}))),
+            ('k', 'the old extra_hosts on the api', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=host-gateway']))),
+            ('k', 'the old extra_hosts on weaviate', mutate(lambda c: S(c)['weaviate'].update(extra_hosts=['ollama=host-gateway']))),
+            ('h', 'extra_hosts on the api', mutate(lambda c: S(c)['api'].update(extra_hosts=['ollama=host-gateway']))),
+            ('k', 'the relay at another address', mutate(lambda c: R(c).update(extra_hosts=['host.docker.internal=192.168.1.5']))),
+            ('k', 'the relay naming the live stack', mutate(lambda c: R(c).update(extra_hosts=['rag-docker-api-1=host-gateway']))),
+            ('k', 'the relay with a second entry', mutate(lambda c: R(c).update(
+                extra_hosts=['host.docker.internal=host-gateway', 'x=host-gateway']))),
+            ('k', 'the relay with a mapping of another name', mutate(lambda c: R(c).update(extra_hosts={'other': 'host-gateway'}))),
+            ('k', 'the relay with no extra_hosts', mutate(lambda c: R(c).pop('extra_hosts'))),
+            ('k', 'the relay on another image', mutate(lambda c: R(c).update(image='nginx:latest'))),
+            ('k', 'the relay on the live image', mutate(lambda c: R(c).update(image='rag-docker-api:latest'))),
+            ('k', 'the relay under another alias', mutate(lambda c: R(c).update(networks={'rag-internal': {'aliases': ['weaviate']}}))),
+            ('k', 'the relay with a second alias', mutate(lambda c: R(c).update(
+                networks={'rag-internal': {'aliases': ['ollama', 'api']}}))),
+            ('j', 'the relay with other network options', mutate(lambda c: R(c).update(
+                networks={'rag-internal': {'aliases': ['ollama'], 'ipv4_address': '172.30.0.9'}}))),
+            ('k', 'the relay without its alias', mutate(lambda c: R(c).update(networks={'rag-internal': None}))),
+            ('j', 'the alias on another service', mutate(lambda c: S(c)['api'].update(
+                networks={'rag-internal': {'aliases': ['ollama']}}))),
+            ('c', 'a published relay port', mutate(lambda c: R(c).update(
+                ports=[{'host_ip': '127.0.0.1', 'target': 11434, 'published': '11434', 'protocol': 'tcp'}]))),
+            ('d', 'a read-write relay bind', mutate(lambda c: R(c)['volumes'][0].update(read_only=False))),
+            ('h', 'network_mode on the relay', mutate(lambda c: R(c).update(network_mode='host'))),
             ('h', 'extra_hosts on the ui', mutate(lambda c: S(c)['ui'].update(extra_hosts=['ollama=host-gateway']))),
             ('h', 'extra_hosts on the proxy', mutate(lambda c: S(c)['proxy'].update(extra_hosts=['ollama=host-gateway']))),
             ('h', 'network_mode host', mutate(lambda c: S(c)['api'].update(network_mode='host'))),
@@ -1119,14 +1154,16 @@ class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
     PATH = ROOT / 'docker-compose.external-ollama.verify.yml'
     VALUE = '${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}'
 
-    def test_it_sets_only_the_two_port_values(self):
+    def test_it_sets_only_the_three_port_values(self):
         text = self.PATH.read_text()
         if yaml is None:
             self.assertIn('OLLAMA_PORT: "%s"' % self.VALUE, text)
             self.assertIn('TEXT2VEC_OLLAMA_APIENDPOINT: "http://ollama:%s"' % self.VALUE, text)
+            self.assertIn('OLLAMA_RELAY_PORT: "%s"' % self.VALUE, text)
             return
         data = yaml.safe_load(text)
         self.assertEqual(data, {'services': {
+            'ollama-relay': {'environment': {'OLLAMA_RELAY_PORT': self.VALUE}},
             'api': {'environment': {'OLLAMA_PORT': self.VALUE}},
             'weaviate': {'environment': {'TEXT2VEC_OLLAMA_APIENDPOINT': 'http://ollama:' + self.VALUE}}}})
 
@@ -1157,6 +1194,13 @@ class ExternalOllamaVerifyOverlayTests(unittest.TestCase):
         self.assertEqual(config['services']['api']['environment'].get('OLLAMA_HOST'), 'ollama')
         self.assertEqual(config['services']['weaviate']['environment'].get('TEXT2VEC_OLLAMA_APIENDPOINT'),
                          'http://ollama:11435')
+        # #966: the name `ollama` is the relay, on the same port.
+        relay = config['services']['ollama-relay']
+        self.assertEqual(relay['environment'], {'OLLAMA_RELAY_PORT': '11435'})
+        self.assertEqual(relay['networks'], {'rag-internal': {'aliases': ['ollama']}})
+        self.assertEqual(relay['extra_hosts'], ['host.docker.internal=host-gateway'])
+        for svc in ('api', 'weaviate'):
+            self.assertNotIn('extra_hosts', config['services'][svc])
         # The guard in stack.sh accepts that real configuration, and it is built.
         (box.root / 'config.json').write_text(json.dumps(config))
         run = box.run(['bash', str(STACK), 'up', '--external-ollama'], RAG_VERIFY_OLLAMA_PORT='11435',
