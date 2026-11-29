@@ -5,11 +5,11 @@
 # test_check_external_ollama.py on the host (the helper, with stub tools). The
 # external-mode checks need `stack.sh run --external-ollama`, on a host with a
 # native Ollama set up as README "External Ollama (native)" says (its models
-# pulled): no ollama service runs, the api container's check passes,
-# /api/health/details reports the version and what the shared Ollama has
-# loaded, ingest proves Weaviate reaches the host's Ollama through
-# host-gateway, export with models is refused and one without them imports
-# back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
+# pulled): no ollama service runs and the ollama-relay does, the api
+# container's check passes, /api/health/details reports the version and what
+# the shared Ollama has loaded, ingest proves Weaviate reaches the host's
+# Ollama through the ollama-relay (#966), export with models is refused and
+# one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
 # questions return the fixture. Anywhere else they are skipped. Nothing here
 # pulls, loads or unloads a model in the host's Ollama.
 cd "$(dirname "$0")" && . ./lib.sh
@@ -43,11 +43,28 @@ case " $services " in
   *) true ;;
 esac
 check "no ollama service runs in the project" $? "services: $services"
+running=$(cd "$REPO_ROOT" && docker compose ps --services --filter status=running 2>/dev/null | tr '\n' ' ')
+case " $running " in
+  *" ollama-relay "*) true ;;
+  *) false ;;
+esac
+check "the ollama-relay runs (the name ollama, forwarding to the host's Ollama, #966)" $? "running: $running"
+# #966: the name `ollama` is only the relay's network alias, so the api and
+# Weaviate must resolve it to the relay's address and nothing else (a leftover
+# ollama container on rag-internal would answer to the same name).
+relay_ip=$(cd "$REPO_ROOT" && docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
+  "$(docker compose ps -q ollama-relay)" 2>/dev/null | tr -s ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+for svc in api weaviate; do
+  resolved=$(cd "$REPO_ROOT" && docker compose exec -T "$svc" getent ahostsv4 ollama </dev/null 2>/dev/null \
+    | awk '{print $1}' | sort -u | tr '\n' ' ')
+  [ -n "$relay_ip" ] && [ "$resolved" = "$relay_ip" ]
+  check "$svc resolves ollama to the ollama-relay alone" $? "ollama: ${resolved:-nothing}; relay: ${relay_ip:-not found}"
+done
 _rag_require_lock_owner
 (cd "$REPO_ROOT" && docker compose exec -T api python -m ollama_check </dev/null) > "$OUT" 2>&1
 check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
 grep -q "^ollama-check: ok: reached Ollama " "$OUT"
-check "... and it reached the host's Ollama through ollama:host-gateway" $? "$(head -3 "$OUT")"
+check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
 
 section "Health in external mode"
 check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"
