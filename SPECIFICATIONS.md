@@ -907,18 +907,23 @@ files, folders, unsupported files, macOS metadata and members whose path leaves 
 count equal to the cap is accepted. Over it: 400 `ARCHIVE_TOO_MANY_MEMBERS`, `'<zip>' holds 5,001
 entries, more than 5,000, the most one zip may hold, so nothing from it was imported. Split it into
 smaller zips and upload them in separate imports.`, `detail` `{"file": "<zip>", "members": [],
-"members_omitted": 0}`. The count is checked twice, both times before any member is read and
-before the declared total and the ratio (#928). First, before zipfile opens the ZIP, on the total
+"members_omitted": 0}`. The count is checked three times, all before any member is read and before
+the declared total and the ratio (#928, #947). First, before zipfile opens the ZIP, on the total
 the ZIP declares in its end-of-central-directory record (the ZIP64 record's total, for a ZIP64
 archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a ZIP that
-declares more than the cap is refused without its central directory being loaded. A record that
-is missing or can't be read refuses nothing there, and zipfile decides as before: a ZIP it can't
-open is refused as `ARCHIVE_UNREADABLE`, and one it opens is counted next. Then, once zipfile has
-opened the ZIP, on the entries it loaded, since zipfile reads every entry the central directory
-holds whatever the record declares. So a ZIP whose record declares the cap or fewer but whose
-directory holds more is refused only after that directory is in memory: about 500 bytes per entry
-(measured on Python 3.12), about 10 times the directory's size on disk, so a 512 MB upload of tiny
-entries can take several GB in the API before it is refused.
+declares more than the cap is refused without its central directory being loaded. Second, still
+before zipfile opens it, on the central directory's own file headers, counted one at a time from
+where zipfile would read the directory (data prepended to the archive allowed for) and only until
+the count passes the cap, since zipfile reads every entry the directory holds whatever the record
+declares: a ZIP whose record declares the cap or fewer but whose directory holds more is refused
+without its directory being loaded too, and the message then names the cap + 1 (5,001 by default,
+#947). A record whose central directory would start before the file's first byte, or whose ZIP64
+locator or record doesn't hold together, is refused as `ARCHIVE_UNREADABLE` there (#947). A missing
+record refuses nothing there, and zipfile decides as before: a ZIP it can't open is refused as
+`ARCHIVE_UNREADABLE`, and one it opens is counted next. A damaged directory header before the cap
+is passed refuses nothing there either: zipfile then refuses the ZIP as `ARCHIVE_UNREADABLE`,
+having loaded at most the entries before it. Third, once zipfile has opened the ZIP, on the entries
+it loaded, as a backstop.
 
 A member of 1 MiB (1,048,576 bytes) or more, uncompressed, may expand to at most
 `max_zip_member_ratio` (env `MAX_ZIP_MEMBER_RATIO`, default 200) times its compressed size;
@@ -5432,7 +5437,7 @@ A rebuild from these documents is correct when:
       *Registered `14_reindex.sh`: 24 runtime cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling cases and 44 real backend/ASGI/restart checks pass on Python3.11 (4 shell groups, 0 failures). The actual API upload remains queued through cutover; its later supplied-vector write and original exact records both survive. A refused vectorizer mismatch leaves records/config/session bytes intact, and a forced final-create failure preserves recovery through an independent API lifespan.*
 
 - [x] A tuning or ingest replacement makes each pre-replacement stale marker durable, in the session file or a pending marker. If both writes fail for a session, the replacement aborts before the target is touched, and the markers that call already wrote, under both first-character spellings, are rolled back: each session's `stale`, `stale_reason` and `stale_at` and its pending marker return to their earlier state. A marker that can't be rolled back stays, so its session stays historical; this is logged and reported as a `SESSION_WRITE_FAILED` diagnostic. If a session's earlier pending marker can't be read and both its writes failed, its marker reached no disk and stays in memory only: the session is historical only until restart, and the diagnostic says so (#571). Stale marking after cutover stays best-effort: if both writes fail there, the session is historical only until restart (#93, #275).
-      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers`, `test_unrollbackable_marker_stays_and_is_reported`, `test_uncertain_durability_marking_is_rolled_back_by_a_session_write`, `test_unreadable_earlier_marker_keeps_session_historical` and `test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart`.*
+      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers`, `test_unrollbackable_marker_stays_and_is_reported`, `test_uncertain_durability_marking_is_rolled_back_by_a_session_write`, `test_unreadable_earlier_marker_keeps_session_historical`, `test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart` and `test_changed_diagnostic_keeps_an_uncertain_marking_historical`.*
 
 Overlap retains internal whitespace-only windows to preserve exact character coverage and overlap; wholly blank input yields no chunks. Hard character boundaries and fixed per-file limits remain the existing contract, rather than changing retrieval behavior in this follow-up.
 
