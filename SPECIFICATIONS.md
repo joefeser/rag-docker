@@ -5199,7 +5199,8 @@ are ticked once the tests reviewer's full `stack.sh run` on the change passes.
       with `BUILD_LLM_MODEL=qwen2.5:0.5b` and the answer model as compose sets it, Ollama reports only
       `qwen2.5:0.5b` answering preparation's and gold standard's calls and only the answer model answering
       query's. Every other check runs on one model.
-      *Evidence: `scripts/verify/23_llm_split.sh` (full runs only); `test_prepare.py` (suite 21),
+      *Evidence: `scripts/verify/23_llm_split.sh` (its model checks in full runs only, its host test
+      `test_llm_split.py` in every run but an external-Ollama one); `test_prepare.py` (suite 21),
       `test_goldstandard_api_paths.py` (suite 09, through 04) and `test_retrieval_controls.py` (suite 11).*
 - [ ] `/api/health/details` (a Developer or AI Engineer session) reports `llm` (the answer model), `build_llm` and `same_model`, and the public `/api/health` answers only `{"status": ...}`; a missing build or answer
       model answers 503 `degraded` on both; `same_model` never affects the status. The Health page shows one LLM card
