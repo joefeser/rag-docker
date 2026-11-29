@@ -476,8 +476,8 @@ embedding calls (ingest of records without a vector, `semantic` and `hybrid` que
 the Ollama server's settings in either mode.
 
 **Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
-first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and body Weaviate 1.40.2's
-text2vec-ollama uses for documents and for `semantic` and `hybrid` questions, so the API's `hnsw` and `flat` query
+first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
+text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector) for documents and for `semantic` and `hybrid` questions, so the API's `hnsw` and `flat` query
 vectors are the vectors Weaviate makes for the same text. Any error status (a missing model's 404 included) is an
 error. The older `/api/embeddings` isn't called. It returns another vector: for `nomic-embed-text` on Ollama 0.3.14 and
 v0.40.18, `/api/embeddings` returns the model's raw vector and `/api/embed` the same vector at unit length (Ollama's
@@ -4573,9 +4573,10 @@ now lives once, in `api/services/ingest_config.py`.
 - [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an
       `l2-squared` collection each return their own fixture first, with the `semantic` mode's scores.
       *Evidence: `query_embedding.py` in suite 03, every run: Ollama's `/api/embeddings` and `/api/embed` norms for
-      one text (reported), `/api/embed` unit length, the API's vector equal to the one Weaviate stored for the same
-      text, and in each collection the expected first citation and the `semantic` scores in the `hnsw` and `flat`
-      modes.*
+      one text (reported), `/api/embed` unit length, the API's vector for a fixture's document string
+      (`content <text>`, the string Weaviate embeds, property name first) equal to the one Weaviate stored for it (a
+      question is embedded bare, as Weaviate's own `near_text` does), and in each collection the expected first
+      citation and the `semantic` scores in the `hnsw` and `flat` modes.*
 - [x] `response_format: "end_user"` produces shorter, plainer answers than `"engineer"` for the same question.
       *Four paired trials: end_user shorter in 4/4, mean 652 vs 907 chars. Brevity
       was originally not instructed, so the margin was only a tendency, and
@@ -5289,8 +5290,10 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 - [ ] The three settings are validated; `/api/chat` carries `num_ctx` and `keep_alive`, embedding requests go to
       `/api/embed` only and carry `keep_alive` only, in both modes (#936); the API calls no endpoint that writes to
       Ollama.
-      *Evidence: `test_external_ollama.py` `SettingsTests` and `RequestBodyTests`; in a `stack.sh run
-      --external-ollama`, the `hnsw` question embedded through the native Ollama's `/api/embed` (suite 26).*
+      *Evidence: `test_external_ollama.py` `SettingsTests` and `RequestBodyTests`; `query_embedding.py` in suite 03
+      against the native Ollama's `/api/embed`, in a `stack.sh run --external-ollama all` with `RAG_VERIFY_OLLAMA_PORT`
+      on a test-only native Ollama's port (#954, #959); and outside `RAG_SKIP_SLOW`, in a `stack.sh run
+      --external-ollama`, the `hnsw` question answered with a citation (suite 26).*
 - [ ] The model check is tag-exact; `/health/details` reports the version, and in external mode the memory status
       `external` with no advice and `ollama_loaded`; a missing model is 503 and one start-up line with its
       `ollama pull`.
@@ -5448,7 +5451,7 @@ A rebuild from these documents is correct when:
       *Registered `14_reindex.sh`: 24 runtime cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling cases and 44 real backend/ASGI/restart checks pass on Python3.11 (4 shell groups, 0 failures). The actual API upload remains queued through cutover; its later supplied-vector write and original exact records both survive. A refused vectorizer mismatch leaves records/config/session bytes intact, and a forced final-create failure preserves recovery through an independent API lifespan.*
 
 - [x] A tuning or ingest replacement makes each pre-replacement stale marker durable, in the session file or a pending marker. If both writes fail for a session, the replacement aborts before the target is touched, and the markers that call already wrote, under both first-character spellings, are rolled back: each session's `stale`, `stale_reason` and `stale_at` and its pending marker return to their earlier state. A marker that can't be rolled back stays, so its session stays historical; this is logged and reported as a `SESSION_WRITE_FAILED` diagnostic. If a session's earlier pending marker can't be read and both its writes failed, its marker reached no disk and stays in memory only: the session is historical only until restart, and the diagnostic says so (#571). Stale marking after cutover stays best-effort: if both writes fail there, the session is historical only until restart (#93, #275).
-      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers`, `test_unrollbackable_marker_stays_and_is_reported`, `test_uncertain_durability_marking_is_rolled_back_by_a_session_write`, `test_unreadable_earlier_marker_keeps_session_historical` and `test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart`.*
+      *Registered by `10_validity.sh`, which runs `scripts/tests/test_session_validity.py` in the API container: `test_cutover_requires_a_durable_session_or_pending_marker`, `test_unpersistable_marker_aborts_real_rebuild_before_live_delete`, `test_pending_marker_alone_lets_real_rebuild_replace_and_survives_restart`, `test_post_cutover_marking_stays_best_effort`, `test_aborted_marking_rolls_back_written_sessions_across_spellings`, `test_aborted_marking_restores_pending_markers`, `test_unrollbackable_marker_stays_and_is_reported`, `test_uncertain_durability_marking_is_rolled_back_by_a_session_write`, `test_unreadable_earlier_marker_keeps_session_historical`, `test_unreadable_earlier_marker_on_an_unsaved_session_is_historical_until_restart` and `test_changed_diagnostic_keeps_an_uncertain_marking_historical`.*
 
 Overlap retains internal whitespace-only windows to preserve exact character coverage and overlap; wholly blank input yields no chunks. Hard character boundaries and fixed per-file limits remain the existing contract, rather than changing retrieval behavior in this follow-up.
 
