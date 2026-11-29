@@ -117,7 +117,8 @@ def stored_vector_matches(coll, metric, text):
     its name (the collection's properties have vectorize_property_name on), so the
     probe has only `content` and its stored vector is Ollama's /api/embed vector of
     `content <text>`. The API's vector for that same string must match it: the same
-    endpoint, body and normalisation. (The bare text differs, cosine about 0.97, by
+    endpoint, input and normalisation (the API also sends `keep_alive`, which doesn't
+    change the vector). (The bare text differs, cosine about 0.97, by
     design: a question is embedded without a property name, as Weaviate's own
     near_text does; the score checks below cover that.) The probe is deleted before
     any question is asked."""
