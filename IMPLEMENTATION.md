@@ -8418,13 +8418,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     every other request.
 
     Before that, a ZIP with more than max_zip_members entries is refused (#28),
-    three times. First on the total it declares, before zipfile opens it and
-    loads its central directory (#928). Then, still before zipfile opens it,
-    on the directory's own file headers, counted where zipfile would read them
-    and only until the count passes the cap, so a ZIP whose declared total
-    understates its entries is refused without the directory being loaded
-    either; a directory whose location doesn't fit the file is refused as
-    damaged (#947). Last, as a backstop, on the entries zipfile loaded.
+    three times. First on its declared entry count, before zipfile opens it
+    and loads its central directory (#928). Then, still before zipfile opens
+    it, on the directory's own file headers, counted where zipfile would read
+    them and only until the count passes the cap, so a ZIP whose declared
+    entry count understates its entries is refused without the directory
+    being loaded either; a directory whose location doesn't fit the file is
+    refused as damaged (#947). Last, as a backstop, on the entries zipfile
+    loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
@@ -8443,13 +8444,13 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     except _BadDirectory:
         raise _unreadable(safe_name, remedy) from None
     if directory is not None:
-        # The total the ZIP declares (#928).
+        # The declared entry count (#928).
         if directory.entries > settings.max_zip_members:
             raise _too_many_members(safe_name, directory.entries)
         # A directory that would start before the file's first byte (#947).
         if directory.start < 0:
             raise _unreadable(safe_name, remedy)
-        # The directory's own headers, which the declared total may
+        # The directory's own headers, which the declared entry count may
         # understate, counted only until they pass the cap (#947).
         counted = _counted_entries(dest, directory, settings.max_zip_members)
         if counted > settings.max_zip_members:

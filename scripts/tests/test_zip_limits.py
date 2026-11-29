@@ -105,6 +105,19 @@ def zip64(data):
     return data[:pos] + record + locator + end
 
 
+# The ZIP64 record's fields that must agree with its locator and its own size
+# (#953), by their offset in the record (<4sQ2H2L4Q).
+ZIP64_FIELDS = {"record_size": 4, "dir_size": 40, "dir_offset": 48}
+ZIP64_MISMATCHES = ("dir_offset", "dir_size", "record_size")
+
+
+def zip64_record(data, field, delta):
+    """Add delta to one field of the ZIP64 record of a zip64() archive (#953)."""
+    at = len(data) - EOCD.size - 20 - 56 + ZIP64_FIELDS[field]
+    value, = struct.unpack_from("<Q", data, at)
+    return data[:at] + struct.pack("<Q", value + delta) + data[at + 8:]
+
+
 def set_declared(data, count):
     """Set both of the end record's 16-bit counts, leaving the directory as it is."""
     pos = len(data) - EOCD.size
@@ -588,6 +601,15 @@ class DeclaredCountTests(unittest.TestCase):
         with self.assertRaises(ingest_pipeline._BadDirectory):
             self.declared(bytes(data))
 
+    def test_a_zip64_record_that_doesnt_match_is_bad(self):
+        # Its directory offset and size must end where the locator says the
+        # record is, and its size field must match the record (#953).
+        data = zip64(zip_bytes(entries(5)))
+        self.assertEqual(self.declared(data), 5)
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field), self.assertRaises(ingest_pipeline._BadDirectory):
+                self.declared(zip64_record(data, field, 1))
+
     def test_the_directory_is_where_zipfile_reads_it(self):
         # Its start is zipfile's start_dir, and its size the one zipfile reads (#947).
         for name, data in [("plain", zip_bytes(entries(5))),
@@ -781,6 +803,14 @@ class DeclaredCountRefusalTests(Harness):
         with self.assertRaises(zipfile.BadZipFile):
             zipfile.ZipFile(io.BytesIO(bytes(data)))
         self.assert_unreadable("broken64.zip", bytes(data)).assert_not_called()
+
+    def test_a_zip64_record_that_doesnt_match_is_unreadable(self):
+        # Refused before zipfile opens it (#953).
+        data = zip64(zip_bytes(entries(3)))
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field):
+                self.assert_unreadable(f"zip64-{field}.zip",
+                                       zip64_record(data, field, 1)).assert_not_called()
 
     def test_a_damaged_header_within_the_cap_is_left_to_zipfile(self):
         data = damage_header(zip_bytes(entries(3)), 1)
