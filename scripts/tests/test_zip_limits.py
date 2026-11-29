@@ -593,7 +593,10 @@ class DeclaredCountTests(unittest.TestCase):
         for name, data in [("plain", zip_bytes(entries(5))),
                            ("comment", with_comment(entries(5), b"note " * 50)),
                            ("zip64", zip64(zip_bytes(entries(5)))),
-                           ("prepended", prepended(zip_bytes(entries(5))))]:
+                           ("prepended", prepended(zip_bytes(entries(5)))),
+                           # Reviewer case: the ZIP64 record found at its place,
+                           # not at the locator's offset (#947).
+                           ("zip64 prepended", prepended(zip64(zip_bytes(entries(5)))))]:
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 path = written(tmp, data)
                 directory = ingest_pipeline._zip_directory(path)
@@ -620,6 +623,7 @@ class CountedEntriesTests(unittest.TestCase):
                            ("comment", with_comment(entries(7), b"note " * 50)),
                            ("zip64", zip64(zip_bytes(entries(7)))),
                            ("prepended", prepended(zip_bytes(entries(7)))),
+                           ("zip64 prepended", prepended(zip64(zip_bytes(entries(7))))),
                            ("extras", with_member_extras())]:
             with self.subTest(name):
                 with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -684,7 +688,8 @@ class DeclaredCountRefusalTests(Harness):
     def test_an_understated_count_is_refused_before_zipfile_opens_it(self):
         data = set_declared(zip_bytes(entries(MEMBERS + 1)), 1)
         for name, forged in [("forged.zip", data), ("forged64.zip", zip64(data)),
-                             ("prepended.zip", prepended(data))]:
+                             ("prepended.zip", prepended(data)),
+                             ("prepended64.zip", prepended(zip64(data)))]:
             with self.subTest(name):
                 self.assert_too_many(name, forged).assert_not_called()
 
@@ -705,6 +710,46 @@ class DeclaredCountRefusalTests(Harness):
             self.assert_too_many("many.zip", data).assert_not_called()
         # Only the headers up to the first one past the cap are read.
         self.assertEqual(len(unpacked), MEMBERS + 1)
+
+    def test_an_understated_count_is_refused_at_the_default_cap(self):
+        # Reviewer test: at the real cap of 5,000, a ZIP of 5,001 entries that
+        # declares one is refused naming 5,001, before zipfile opens it (#947).
+        data = set_declared(zip_bytes([(f"m{i:04}.txt", "") for i in range(5001)]), 1)
+        with patch.object(settings, "max_zip_members", 5000), self.opening() as opened:
+            status, body = self.post(upload("forged.zip", data))
+        self.assert_refused(status, body, "ARCHIVE_TOO_MANY_MEMBERS",
+                            too_many("forged.zip", 5001, 5000),
+                            {"file": "forged.zip", "members": [], "members_omitted": 0})
+        opened.assert_not_called()
+
+    def with_offset(self, data, delta):
+        """Move the end record's directory offset by delta, leaving its size."""
+        pos = len(data) - EOCD.size
+        fields = list(EOCD.unpack(data[pos:]))
+        fields[6] += delta
+        return data[:pos] + EOCD.pack(*fields)
+
+    def test_a_directory_offset_that_doesnt_match_the_file_is_unreadable(self):
+        # Reviewer test: an offset past the directory's real start (zipfile
+        # reads the directory from its size, so it still opens) is refused as
+        # ARCHIVE_UNREADABLE, and nothing is queued (#947).
+        for name, delta in [("near.zip", 50), ("far.zip", 10 ** 6)]:
+            with self.subTest(name):
+                status, body = self.post(upload(name, self.with_offset(zip_bytes(entries(3)), delta)))
+                self.assertEqual(status, 400, body)
+                self.assertEqual(body["error"]["code"], "ARCHIVE_UNREADABLE", body)
+                self.assertEqual(body["error"]["detail"]["file"], name)
+                self.assertEqual(set(ingest_pipeline._jobs), self.jobs_before)
+                self.assertEqual(set(self.uploads.iterdir()), self.uploads_before)
+                self.assertEqual(len(self.started), self.started_before)
+
+    def test_a_wrong_offset_doesnt_hide_an_understated_count(self):
+        # Reviewer test: the walk starts where zipfile reads the directory,
+        # whatever the offset field says, so the count still wins (#947).
+        data = set_declared(zip_bytes(entries(MEMBERS + 1)), 1)
+        for name, delta in [("ahead.zip", 50), ("far.zip", 10 ** 6)]:
+            with self.subTest(name):
+                self.assert_too_many(name, self.with_offset(data, delta)).assert_not_called()
 
     def test_an_understated_count_at_the_cap_is_accepted(self):
         data = set_declared(zip_bytes(entries(MEMBERS)), 1)
