@@ -41038,6 +41038,17 @@ case " $running " in
   *) false ;;
 esac
 check "the ollama-relay runs (the name ollama, forwarding to the host's Ollama, #966)" $? "running: $running"
+# #966: the name `ollama` is only the relay's network alias, so the api and
+# Weaviate must resolve it to the relay's address and nothing else (a leftover
+# ollama container on rag-internal would answer to the same name).
+relay_ip=$(cd "$REPO_ROOT" && docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
+  "$(docker compose ps -q ollama-relay)" 2>/dev/null | tr -s ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+for svc in api weaviate; do
+  resolved=$(cd "$REPO_ROOT" && docker compose exec -T "$svc" getent ahostsv4 ollama </dev/null 2>/dev/null \
+    | awk '{print $1}' | sort -u | tr '\n' ' ')
+  [ -n "$relay_ip" ] && [ "$resolved" = "$relay_ip" ]
+  check "$svc resolves ollama to the ollama-relay alone" $? "ollama: ${resolved:-nothing}; relay: ${relay_ip:-not found}"
+done
 _rag_require_lock_owner
 (cd "$REPO_ROOT" && docker compose exec -T api python -m ollama_check </dev/null) > "$OUT" 2>&1
 check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
