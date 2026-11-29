@@ -422,17 +422,126 @@ class InterruptedPublicationTests(BundleFixture):
         self.assertFalse(models.manifest_path(self.model).exists())
         self.assertFalse(models.is_installed(self.model))
 
-    # Security review Medium: each interrupted attempt leaves a uniquely named,
-    # full-size '<blob>.<random>.partial' in the live blobs folder, and nothing
-    # sweeps it. On develop a retry reused and replaced the one fixed-name
-    # '.partial'. Remove the decorator once stale partials are swept.
-    @unittest.expectedFailure
     def test_retry_after_killed_install_leaves_no_partial_copies(self):
         self.install_and_kill_before_link()
         self.install_and_kill_before_link()
+        # Each kill skips _publish()'s cleanup and leaves a uniquely named copy;
+        # the API's next start sweeps them before any install can run (#945).
+        with patch.object(settings, 'rag_external_ollama', False):
+            self.assertEqual(len(models.sweep_interrupted_installs()), 2)
         models.install_model(self.pkg, self.model)
         self.assertTrue(models.is_installed(self.model))
         self.assertEqual([p.name for p in self.store.rglob('*.partial')], [])
+
+
+class InterruptedInstallSweepTests(BundleFixture):
+    """The startup sweep of killed installs' blob copies (#945), with inert bytes."""
+
+    def setUp(self):
+        super().setUp()
+        change = patch.object(settings, 'rag_external_ollama', False)
+        change.start()
+        self.addCleanup(change.stop)
+        self.blob_name = self.digests[1].replace(':', '-')
+        self.outside = self.root / 'outside'
+        self.outside.mkdir()
+
+    def blobs(self):
+        folder = self.store / 'models' / 'blobs'
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def copy_name(self, random='k2x_9q0a'):
+        return f'{self.blob_name}.{random}.partial'
+
+    def write(self, path, data=b'inert partial bytes', size=None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'wb') as output:
+            output.write(data)
+            if size is not None:
+                output.truncate(size)
+        return path
+
+    def test_blob_copies_are_removed_and_reported(self):
+        blobs = self.blobs()
+        small = self.write(blobs / self.copy_name('aaaaaaaa'))
+        large = self.write(blobs / self.copy_name('bbbbbbbb'), size=2 * 1024 * 1024)
+        real = self.write(blobs / self.blob_name, self.contents[1])
+        self.assertEqual(models.sweep_interrupted_installs(),
+                         [f'{small.name} (0 MB)', f'{large.name} (2 MB)'])
+        self.assertFalse(small.exists())
+        self.assertFalse(large.exists())
+        self.assertEqual(real.read_bytes(), self.contents[1])
+
+    def test_other_names_are_kept(self):
+        blobs = self.blobs()
+        hexpart = self.blob_name.split('-', 1)[1]
+        kept = [self.write(blobs / name) for name in (
+            self.blob_name,                                  # a real blob
+            f'{self.blob_name}-partial',                     # other partial spellings
+            f'{self.blob_name}-partial-0',
+            f'{self.blob_name}.partial',
+            f'{self.blob_name}.abcdefg.partial',             # 7 random characters
+            f'{self.blob_name}.abcdefghi.partial',           # 9 random characters
+            f'sha256-{hexpart.upper()}.abcdefgh.partial',    # upper-case hex
+            f'{self.copy_name()}.tmp',
+            'sha256-abc123.abcdefgh.partial',                # a short digest
+        )]
+        directory = blobs / self.copy_name('dddddddd')
+        directory.mkdir()
+        kept.append(directory)
+        kept.append(self.write(blobs / 'sub' / self.copy_name()))
+        kept.append(self.write(self.store / 'models' / 'manifests' / models.REGISTRY / models.NAMESPACE
+                               / 'm' / 'latest.abcdefgh.partial'))
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        for path in kept:
+            self.assertTrue(path.exists(), path.name)
+
+    def test_a_link_with_a_matching_name_is_kept(self):
+        target = self.write(self.outside / 'target.bin', b'keep')
+        link = self.blobs() / self.copy_name()
+        link.symlink_to(target)
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_a_linked_blobs_folder_is_refused(self):
+        held = self.write(self.outside / self.copy_name())
+        (self.store / 'models').mkdir(parents=True)
+        (self.store / 'models' / 'blobs').symlink_to(self.outside, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            models.sweep_interrupted_installs()
+        self.assertTrue(held.exists())
+
+    def test_missing_folders_are_not_created(self):
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertFalse(self.store.exists())
+        (self.store / 'models').mkdir(parents=True)
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertFalse((self.store / 'models' / 'blobs').exists())
+
+    def test_an_external_ollama_store_is_not_swept(self):
+        copy = self.write(self.blobs() / self.copy_name())
+        with patch.object(settings, 'rag_external_ollama', True):
+            self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertTrue(copy.exists())
+
+    def test_a_failed_removal_is_logged_and_the_others_are_still_removed(self):
+        blobs = self.blobs()
+        stuck = self.write(blobs / self.copy_name('aaaaaaaa'))
+        other = self.write(blobs / self.copy_name('bbbbbbbb'))
+        unlink = Path.unlink
+        def refuse(path, *args, **kwargs):
+            if path.name == stuck.name:
+                raise PermissionError('read-only store')
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', refuse), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'{other.name} (0 MB)'])
+        self.assertIn('Could not remove', '\n'.join(logged.output))
+        self.assertTrue(stuck.exists())
+        self.assertFalse(other.exists())
 
 
 class InstallCheckGuardTests(unittest.TestCase):
