@@ -168,6 +168,11 @@ class PostInstallTests(unittest.TestCase):
         patcher = patch.object(settings, 'ollama_models_dir', str(self.store))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Contained-mode install: suite 05 runs this file in the API container, which
+        # has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        patcher = patch.object(settings, 'rag_external_ollama', False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def ensure(self, list_models, embed=None, llm=None):
         embed = embed or self.model

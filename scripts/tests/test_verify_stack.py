@@ -1220,7 +1220,8 @@ class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
     """#954: in external-Ollama mode the checks that need the ollama container
     skip with a reason (01's exact inventory, 05's E30 mismatch exports and the
     #452 install-then-report check, and since #959 05's model_integrity.py check
-    and its E26/E27 block, which need a model store); the rest of each suite runs."""
+    and its E26/E27 block, which need a model store, and since #981 01's two
+    checks of the default-mode memory report); the rest of each suite runs."""
 
     GATE = 'if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then'
 
@@ -1269,6 +1270,19 @@ class ExternalOllamaContainerOnlySkipTests(unittest.TestCase):
         self.gated('01_infrastructure.sh', 'check "exact service inventory survives')
         self.gated('01_infrastructure.sh', '  verify_service_inventory')
         self.assertIn('test_service_inventory.py', lines.split(self.GATE)[0], 'the policy unit check still runs')
+
+    def test_01_memory_checks(self):
+        # #981: /health/details has no allocation or recommendation in external mode.
+        self.gated('01_infrastructure.sh', 'check_eq "the recommended minimum defaults to 12.0 GB"')
+        self.gated('01_infrastructure.sh', 'check "the memory status agrees with the reported allocation"')
+        # The external report is checked in their place, and the override checks run in both modes.
+        text = (VERIFY / '01_infrastructure.sh').read_text()
+        self.assertIn('check "in external-Ollama mode the memory report is \'external\'', text)
+        self.assertIn('scripts/verify/memory_override.py" "$mem_alloc")', text)
+        for needle in ('scripts/verify/memory_override.py"',
+                       'check_eq "a recommendation above the allocation reports below_recommended"',
+                       'check "the below-recommended report includes an explanatory note"'):
+            self.ungated('01_infrastructure.sh', needle)
 
     def test_05_e30_and_452(self):
         self.gated('05_transfer.sh', '"include_models\\":true')
