@@ -727,8 +727,11 @@ on `0.0.0.0`.
   request whose host name isn't a local one (`localhost`, `*.local`,
   `*.internal`), and the containers call it `ollama`. So the overlay runs a
   small relay, `ollama-relay` (nginx, the proxy's image): it answers as
-  `ollama` inside the stack and passes each request on to the host as
-  `host.docker.internal`, which Ollama accepts (#966). It publishes no port.
+  `ollama` inside the stack and passes the requests rag-docker makes
+  (`/api/chat`, `/api/embed`, `/api/tags`, `/api/version`, `/api/ps`) on to
+  the host as `host.docker.internal`, which Ollama accepts (#966), and refuses
+  any other path, such as pulling or deleting a model, with 403 (#972). It
+  publishes no port.
 - **Linux:** a container can't reach the host's `127.0.0.1`. Bind Ollama to the
   `docker0` bridge address, which is what `host-gateway` resolves to (find it
   with `ip -4 addr show docker0`; by default `172.17.0.1`):

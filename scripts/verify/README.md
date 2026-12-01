@@ -372,7 +372,9 @@ it never installs Ollama or pulls a model, and the model copy isn't used. The gu
 network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
 `host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
 a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
-loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
+loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`, `/api/embed`, `/api/tags`,
+`/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
+included, with 403 (#972). The suite
 checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
 (a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
 container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with

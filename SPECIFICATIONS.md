@@ -446,9 +446,10 @@ supported.
 - `ollama-relay` (#966): `nginx:1.29-alpine` (the `proxy` image), on `rag-internal` with the alias `ollama`,
   `extra_hosts: ["host.docker.internal:host-gateway"]`, `OLLAMA_RELAY_PORT: "11434"`, and one read-only mount,
   `proxy/ollama-relay.conf.template` at `/etc/nginx/templates/default.conf.template`; no published port. It listens
-  on `OLLAMA_RELAY_PORT` and forwards every request, unbuffered, with no body limit and 3600 s timeouts, to
-  `http://host.docker.internal:<port>`, which reaches the host (Docker Desktop: the host's loopback; Linux: the
-  `docker0` address). Ollama on loopback answers 403 to a request whose `Host` isn't a local name (`localhost`,
+  on `OLLAMA_RELAY_PORT` and forwards only `/api/chat`, `/api/embed`, `/api/tags`, `/api/version` and `/api/ps` (the
+  calls listed below), unbuffered, with no body limit and 3600 s timeouts, to `http://host.docker.internal:<port>`,
+  which reaches the host (Docker Desktop: the host's loopback; Linux: the `docker0` address); it answers any other
+  path, model management included, with 403 itself (#972). Ollama on loopback answers 403 to a request whose `Host` isn't a local name (`localhost`,
   `*.local`, `*.internal`, a private address), so the name `ollama` can't go to the host directly; the relay's
   `Host` is `host.docker.internal:<port>`. `api` and `weaviate` set no `extra_hosts`: `OLLAMA_HOST` stays `ollama`,
   Weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and every collection's stored endpoint stay `http://ollama:11434`,
@@ -5270,10 +5271,11 @@ reviewer's full `stack.sh run` and `stack.sh run --external-ollama` (on the main
 v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 
 - [ ] `docker-compose.external-ollama.yml` leaves out the `ollama` service, adds the `ollama-relay` (the alias
-      `ollama`, `host.docker.internal:host-gateway`, its template; #966) and its config forwards to
-      `host.docker.internal` on its port, gives api and weaviate no `extra_hosts`, makes the api wait for weaviate
-      and the relay, drops only its model-store mount and sets `RAG_EXTERNAL_OLLAMA=true`, alone and after the LAN
-      and query-only files; the base file keeps the contained default.
+      `ollama`, `host.docker.internal:host-gateway`, its template; #966) and its config forwards only `/api/chat`,
+      `/api/embed`, `/api/tags`, `/api/version` and `/api/ps` to `host.docker.internal` on its port and refuses every
+      other path, model management included, with 403 (#972), gives api and weaviate no `extra_hosts`, makes the api
+      wait for weaviate and the relay, drops only its model-store mount and sets `RAG_EXTERNAL_OLLAMA=true`, alone
+      and after the LAN and query-only files; the base file keeps the contained default.
       *Evidence: `test_external_ollama.py` `ComposeFileTests` (suite 26, every run); `docker compose config` in
       `stack.sh --external-ollama`'s guard.*
 - [ ] The three settings are validated; `/api/chat` carries `num_ctx` and `keep_alive`, embedding requests go to

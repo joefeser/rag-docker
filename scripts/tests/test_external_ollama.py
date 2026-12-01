@@ -654,15 +654,18 @@ class ComposeFileTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0", code)
 
     def test_the_relay_config(self):
-        """#966: the relay listens on OLLAMA_RELAY_PORT and forwards every
-        request to the host's Ollama as host.docker.internal on that port,
-        streamed, with no body limit and timeouts above the api's 300 s."""
+        """#966, #972: the relay listens on OLLAMA_RELAY_PORT and forwards only
+        the endpoints SPECIFICATIONS.md §2.7 lists (/api/chat, /api/embed,
+        /api/tags, /api/version, /api/ps) to the host's Ollama as
+        host.docker.internal on that port, streamed, with no body limit and
+        timeouts above the api's 300 s; every other path, model management
+        included, gets 403 from the relay itself."""
         text = (ROOT / "proxy/ollama-relay.conf.template").read_text()
         code = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(code, [
             "server {",
             "listen ${OLLAMA_RELAY_PORT};",
-            "location / {",
+            "location ~ ^/api/(chat|embed|tags|version|ps)$ {",
             "proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};",
             "proxy_http_version 1.1;",
             'proxy_set_header Connection "";',
@@ -672,10 +675,22 @@ class ComposeFileTests(unittest.TestCase):
             "proxy_read_timeout 3600s;",
             "proxy_send_timeout 3600s;",
             "}",
+            "location / {",
+            "return 403;",
+            "}",
             "}",
         ])
         # Only the port is filled in by the image's template step.
         self.assertEqual(set(re.findall(r"\$\{(\w+)\}", "\n".join(code))), {"OLLAMA_RELAY_PORT"})
+        # #972: the forwarded location's pattern takes the §2.7 calls and
+        # nothing else (Python's re and nginx's PCRE agree on this pattern).
+        pattern = re.compile(next(re.fullmatch(r"location ~ (\S+) \{", line).group(1)
+                                  for line in code if line.startswith("location ~ ")))
+        for path in ("/api/chat", "/api/embed", "/api/tags", "/api/version", "/api/ps"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("/", "/api/pull", "/api/delete", "/api/create", "/api/copy", "/api/push",
+                     "/api/embeddings", "/api/generate", "/api/show", "/api/chat/x"):
+            self.assertIsNone(pattern.search(path), path)
 
     def test_the_base_file_keeps_the_contained_default_and_sets_the_two_options(self):
         base = compose_yaml("docker-compose.yml")

@@ -13,13 +13,16 @@
 # - the ollama service is left out (profile contained-ollama, never enabled);
 # - api and weaviate reach the host's Ollama under the same name, ollama, which
 #   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
-#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated,
-#   reindex keeps working and moving between the modes needs nothing;
+#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
+#   reindex keeps working; moving between the modes needs only a
+#   `docker compose down` without this file first (volumes kept; README step 7);
 # - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
-#   network and forwards each request to the host as host.docker.internal,
-#   through host-gateway (#966). Ollama on loopback refuses a request whose Host
-#   isn't a local name (localhost, *.local, *.internal, ...), so `ollama`
-#   straight to the host gets 403; the relay's Host is host.docker.internal:11434.
+#   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
+#   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
+#   other path, model management included, gets 403 (#972). Ollama on loopback
+#   refuses a request whose Host isn't a local name (localhost, *.local,
+#   *.internal, ...), so `ollama` straight to the host gets 403; the relay's
+#   Host is host.docker.internal:11434.
 #   It publishes no port. Its config: proxy/ollama-relay.conf.template;
 # - the api no longer waits for, or mounts the model store of, an ollama
 #   service, and runs with RAG_EXTERNAL_OLLAMA=true: it checks the models through
