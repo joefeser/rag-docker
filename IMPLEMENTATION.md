@@ -16944,6 +16944,11 @@ def split_ref(model: str) -> tuple[str, str]:
     tag = tag or DEFAULT_TAG
     if not _COMPONENT.fullmatch(name) or not _COMPONENT.fullmatch(tag):
         raise ValueError("Model name and tag must be simple path components")
+    # The startup sweep removes a manifest with such a name as a killed install's
+    # temporary copy, so a model under that tag would be uninstalled (#982).
+    if _MANIFEST_PARTIAL.fullmatch(tag):
+        raise ValueError("Model tag has the shape of an interrupted install's temporary "
+                         "copy (<tag>.<8 characters>.partial)")
     return name, tag
 
 
@@ -17191,11 +17196,14 @@ def sweep_interrupted_installs() -> list[str]:
     import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
     names at the top of those folders, only regular files, and never through a
     link; real blobs and manifests, Ollama's other files, other registries and
-    namespaces, and anything in a sub-folder are kept. A real tag spelled like a
-    temporary name would be removed too. Nothing is read or removed with an
-    external Ollama or an unmounted store, and a missing folder is not created.
-    A linked blobs or manifests folder is refused (ValueError) before anything
-    is removed, and a linked model folder is not entered.
+    namespaces, and anything in a sub-folder are kept. rag-docker refuses a tag
+    spelled like a temporary name (split_ref, #982), so it never installs a
+    manifest this would remove; one Ollama itself wrote under such a tag would
+    still be removed. Nothing is read or removed with an external Ollama or an
+    unmounted store, and a missing folder is not created. A linked blobs or
+    manifests folder is refused (ValueError) before anything is removed, and a
+    linked model folder is not entered. A model folder that can't be read is
+    logged and skipped, and the others are still swept (#982).
     """
     removed: list[str] = []
     if not store_available():
@@ -17208,10 +17216,20 @@ def sweep_interrupted_installs() -> list[str]:
             if size is not None:
                 removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
     if library.is_dir():
-        for folder in sorted(library.iterdir()):
-            if not stat.S_ISDIR(folder.lstat().st_mode):
+        try:
+            folders = sorted(library.iterdir())
+        except OSError:
+            _log.exception("Could not list %s", library)
+            folders = []
+        for folder in folders:
+            try:
+                if not stat.S_ISDIR(folder.lstat().st_mode):
+                    continue
+                entries = sorted(folder.iterdir())
+            except OSError:
+                _log.exception("Could not list %s", folder)
                 continue
-            for entry in sorted(folder.iterdir()):
+            for entry in entries:
                 size = _remove_partial(entry, _MANIFEST_PARTIAL)
                 if size is not None:
                     removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
@@ -25117,7 +25135,8 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
-        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        # A killed bundled-model install's blob copies and manifest copy, in the
+        # Ollama store (#945, #969).
         try:
             from services import model_bundle
             copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)

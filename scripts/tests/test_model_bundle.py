@@ -457,7 +457,8 @@ class InterruptedPublicationTests(BundleFixture):
 
 
 class InterruptedInstallSweepTests(BundleFixture):
-    """The startup sweep of killed installs' blob copies (#945), with inert bytes."""
+    """The startup sweep of killed installs' blob copies (#945) and manifest copies (#969),
+    with inert bytes."""
 
     def setUp(self):
         super().setUp()
@@ -581,7 +582,6 @@ class InterruptedInstallSweepTests(BundleFixture):
         self.assertTrue(stuck.exists())
         self.assertFalse(other.exists())
 
-
     def test_manifest_copies_are_removed_and_reported(self):
         # #969: a kill as the manifest is published leaves its copy beside it.
         blob_copy = self.write(self.blobs() / self.copy_name())
@@ -689,6 +689,55 @@ class InterruptedInstallSweepTests(BundleFixture):
         self.assertIn('Could not remove', '\n'.join(logged.output))
         self.assertTrue(stuck.exists())
         self.assertFalse(other.exists())
+
+    def refuse_listing(self, folder):
+        """Patch Path.iterdir to raise for `folder` only (#982)."""
+        iterdir = Path.iterdir
+        def refuse(path):
+            if path.resolve() == folder.resolve():
+                raise PermissionError('unreadable folder')
+            return iterdir(path)
+        return patch.object(Path, 'iterdir', refuse)
+
+    def test_an_unreadable_model_folder_is_logged_and_the_others_are_swept(self):
+        # #982: an error listing one model folder no longer stops the sweep.
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        library = self.library()
+        held = self.write(library / 'a' / self.manifest_copy_name('aaaaaaaa'))
+        other = self.write(library / 'b' / self.manifest_copy_name('bbbbbbbb'))
+        with self.refuse_listing(library / 'a'), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'{blob_copy.name} (0 MB)', f'b/{other.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue(held.exists())
+        self.assertFalse(other.exists())
+        self.assertFalse(blob_copy.exists())
+
+    def test_an_unreadable_library_folder_is_logged_and_blob_copies_are_reported(self):
+        # #982: the blob copies already removed are still returned, so startup logs them.
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        library = self.library()
+        held = self.write(library / 'm' / self.manifest_copy_name())
+        with self.refuse_listing(library), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'{blob_copy.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue(held.exists())
+        self.assertFalse(blob_copy.exists())
+
+    def test_a_tag_shaped_like_a_temporary_copy_is_refused(self):
+        # #982: the sweep would remove such a manifest, so no model may use the tag.
+        for model in ('m:latest.k2x_9q0a.partial', 'phi3.5:3.8b.b_c9d0e1.partial'):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(ValueError, 'temporary copy'):
+                    models.split_ref(model)
+                self.assertFalse(models.supports_name(model))
+        for tag in ('latest', '3.8b', 'x.partial', 'x.abcdefg.partial', 'x.abcdefghi.partial'):
+            with self.subTest(tag=tag):
+                self.assertEqual(models.split_ref(f'm:{tag}'), ('m', tag))
+                self.assertTrue(models.supports_name(f'm:{tag}'))
 
 
 class InstallCheckGuardTests(unittest.TestCase):
