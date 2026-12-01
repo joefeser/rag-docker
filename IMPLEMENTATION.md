@@ -31586,7 +31586,9 @@ loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`,
 `/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
 included, with 403 (#972). The suite
 checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
-(a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
+(a contained `ollama` container left running would answer to it too, #966), that the relay passes `/api/version`,
+`/api/tags` and `/api/ps` and answers other paths (`/`, `/api/embeddings`, `/api/show`, model management) with its
+own 403 (#972), `python -m ollama_check` in the api
 container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
@@ -32441,7 +32443,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
-| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
@@ -41234,7 +41236,9 @@ if __name__ == "__main__":
 # pulled): no ollama service runs and the ollama-relay does, the api
 # container's check passes, /api/health/details reports the version and what
 # the shared Ollama has loaded, ingest proves Weaviate reaches the host's
-# Ollama through the ollama-relay (#966), export with models is refused and
+# Ollama through the ollama-relay (#966), the relay passes only the calls
+# SPECIFICATIONS.md §2.7 lists and refuses any other path with 403 (#972),
+# export with models is refused and
 # one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
 # questions return the fixture. Anywhere else they are skipped. Nothing here
 # pulls, loads or unloads a model in the host's Ollama.
@@ -41291,6 +41295,41 @@ _rag_require_lock_owner
 check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
 grep -q "^ollama-check: ok: reached Ollama " "$OUT"
 check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
+
+section "The ollama-relay forwards only the §2.7 calls (#972)"
+# From the api container, through the name `ollama`. The refused requests are
+# ones the host's Ollama would answer with something other than 403 (GET / is
+# 200 "Ollama is running", /api/embeddings and /api/show 200, a delete or copy
+# of a missing model 404), sent with methods or names that change nothing if
+# the relay forwarded them; the relay's own 403 is nginx's page.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'PY') > "$OUT" 2>&1
+import httpx
+from config import settings
+from services import ollama_client
+base = ollama_client._BASE
+missing = "rag-verify-no-such-model:972"
+allowed = [("GET", "/api/version", None), ("GET", "/api/tags", None), ("GET", "/api/ps", None)]
+refused = [("GET", "/", None),
+           ("POST", "/api/embeddings", {"model": settings.embed_model, "prompt": "x"}),
+           ("POST", "/api/show", {"model": settings.embed_model}),
+           ("DELETE", "/api/delete", {"model": missing}),
+           ("POST", "/api/copy", {"source": missing, "destination": missing + "-copy"}),
+           ("GET", "/api/pull", None), ("GET", "/api/push", None), ("GET", "/api/create", None),
+           ("GET", "/api/generate", None), ("GET", "/api/chat/x", None)]
+with httpx.Client(timeout=30) as http:
+    for kind, cases in (("allowed", allowed), ("refused", refused)):
+        for method, path, body in cases:
+            r = http.request(method, base + path, json=body)
+            relay = r.status_code == 403 and "nginx" in r.text
+            print(kind, method, path, r.status_code, "relay-403" if relay else "-")
+PY
+sed 's/^/  relay: /' "$OUT"
+bad=$(awk '$1 == "allowed" && $4 != 200' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^allowed ' "$OUT")" = 3 ]
+check "GET /api/version, /api/tags and /api/ps pass through the relay (200)" $? "${bad:-$(head -5 "$OUT")}"
+bad=$(awk '$1 == "refused" && $5 != "relay-403"' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^refused ' "$OUT")" = 10 ]
+check "every other path, model management included, gets the relay's own 403" $? "${bad:-$(head -5 "$OUT")}"
 
 section "Health in external mode"
 check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"
