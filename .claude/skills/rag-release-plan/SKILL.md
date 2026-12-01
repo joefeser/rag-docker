@@ -186,6 +186,7 @@ These rules are for the session that runs the release: it starts the fix agents 
 
   The same order picks the next ticket a fix agent prepares and the next prepared branch that opens its PR. For a prepared branch, "the oldest" counts from the time it was pushed ready, and its PR keeps that time in the evaluation queue.
 - **Reviewer patches.** When an evaluation of a PR by `mikesilvers` that isn't from a fork ends with a ready reviewer patch, send the patch's path to the PR's fix agent before the merge: resume it, or start a fresh `rag-fix` run that resumes from its checkpoint ("Reviewer patches before merge" in `rag-pr-review` reference.md). Its new head is evaluated in the queue like any other PR, patch-only when it adds only the patch.
+- **Before-release container run.** Per-PR full runs use external-Ollama mode for most PRs (`rag-pr-review-tests`, "Choosing the mode"), and CI `verify` skips the slow LLM checks. So before the `develop` → `main` release PR merges, run one full container-mode `stack.sh run` on `develop`: no `--external-ollama`, no `RAG_SKIP_SLOW`, no suite filter, on the verify project, with "Machine setup" from `rag-pr-review` reference.md and "Waiting for long runs" from `rag-pr-review-tests`. It covers the checks external mode skips and the LLM checks CI skips. Report its result to the maintainer: the `develop` SHA, the per-suite summary and `stack.sh exit=<code>`. A failing run holds the release (maintainer decision, 2026-12-01, #954).
 
 ## After the release ships
 

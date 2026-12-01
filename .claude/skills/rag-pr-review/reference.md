@@ -122,6 +122,7 @@ An evaluation never builds, starts, stops or recreates the live `rag-docker` sta
 **Machine setup.** Before any `stack.sh` or `build-check.sh` run, the coordinator and the tests reviewer check the host, in the same shell command as the run. These are facts about the machine, not the project; the paths below are the maintainer's Mac's, as examples.
 - **The Docker CLI on PATH.** Without `docker` on PATH, the scripts find no Docker and do nothing. Docker Desktop on the maintainer's Mac keeps it in `/Applications/Docker.app/Contents/Resources/bin`, which isn't on the default PATH there.
 - **Host Python 3.12 for the suites.** Where `python3` is older, put a `python3` and `python` shim pointing at a 3.12 interpreter in the session scratchpad, first on PATH, for that command only. Never change the machine's Python. On the maintainer's Mac, `python3` is 3.9.6 and 3.12 is `/opt/homebrew/bin/python3.12`.
+- **The test-only native Ollama, for an external-Ollama run** (`rag-pr-review-tests`, "Choosing the mode"; #954). On the maintainer's Mac it listens on 127.0.0.1:11500, Ollama 0.40.18 with its own binary and model folder under `~/.local/rag-verify-ollama/`, and is started with `~/.local/rag-verify-ollama/start.sh` when nothing listens there. `stack.sh`'s listener check stops an external run before any Docker command when nothing listens on the port. Any command that talks to an Ollama sets `OLLAMA_HOST=127.0.0.1:11500` (the `ollama` CLI without it reaches 11434). Nothing is ever sent to the shared native Ollama on 127.0.0.1:11434.
 
 ```bash
 shim=<scratchpad>/py312bin
@@ -135,6 +136,12 @@ PATH="/Applications/Docker.app/Contents/Resources/bin:$shim:$PATH" python3 --ver
    main=$(git worktree list --porcelain | awk 'NR==1 {print $2}')
    git -C "$main" fetch -q origin develop
    git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml || { echo "STOP: the harness isn't develop's"; exit 1; }
+   ```
+
+   Before an external-Ollama run, `stack.sh` also loads `docker-compose.external-ollama.verify.yml` and runs `scripts/check-external-ollama.sh` from the main checkout, so the check covers them too:
+
+   ```bash
+   git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/verify/lock.sh docker-compose.verify.yml docker-compose.yml docker-compose.external-ollama.verify.yml scripts/check-external-ollama.sh || { echo "STOP: the harness isn't develop's"; exit 1; }
    ```
 
    The main checkout's `docker-compose.yml` is checked because `stack.sh` takes the image that copies the models from it; the checkout under test's own `docker-compose.yml` is still the one that gets built. A non-zero exit means the harness isn't `develop`'s: it ends that shell, so nothing after it runs. Stop the evaluation, run nothing, and tell the user.
