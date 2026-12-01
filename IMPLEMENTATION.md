@@ -31591,7 +31591,11 @@ reason, and the before-release container run covers them: `01_infrastructure`'s 
 repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
 (they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
 mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
-store), and all of `23_llm_split`. The rest of each suite runs.
+store), and all of `23_llm_split`. `01_infrastructure`'s two checks of the default-mode memory report (the 12.0 GB
+recommended minimum, and the status against the allocation) skip there too, since `/health/details` reports memory
+`external` with no allocation or recommendation (#673): the suite checks that external report in their place, and its
+override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
+suite runs.
 
 ## Continuous integration
 
@@ -32349,7 +32353,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
-| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports, so the status flips to `below_recommended` on any host (#536) |
+| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
 | `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
@@ -50550,25 +50554,49 @@ check "health reports the build model, the same as the answer model by default, 
 # affects overall_ok, but the report itself must be right: the configured
 # recommendation, and a flip to below_recommended -- with a note -- once the
 # recommendation exceeds what's actually allocated.
-check_eq "the recommended minimum defaults to 12.0 GB" \
-  "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
-# Whether this machine meets it depends on its Docker allocation, so check the
-# status agrees with the allocation /health/details reports, not that it is 'ok'.
-python3 -c "
+# In external-Ollama mode /health/details reports memory 'external', with no
+# allocation or recommendation (#673): the two checks of the default-mode report
+# skip, the external report is checked instead, and the override below takes the
+# allocation from the API container's own report (#981).
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "the recommended minimum defaults to 12.0 GB" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  skip "the memory status agrees with the reported allocation" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  python3 -c "
+import json, os
+m = (json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json')).get('resources') or {}).get('memory') or {}
+ok = m.get('status') == 'external' and 'allocated_gb' not in m and 'recommended_minimum_gb' not in m
+raise SystemExit(0 if ok else 1)"
+  check "in external-Ollama mode the memory report is 'external', with no allocation or recommendation (#673)" $?
+  (cd "$REPO_ROOT" && docker compose exec -T api python3 -c "
+import json
+from config import settings
+from services import system_info
+print(json.dumps({'resources': {'memory': system_info.memory_info(settings.recommended_memory_gb)}}))
+") > "$RAG_INFRA_TMP/vfy_mem_alloc.json"
+  mem_alloc="$RAG_INFRA_TMP/vfy_mem_alloc.json"
+else
+  check_eq "the recommended minimum defaults to 12.0 GB" \
+    "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
+  # Whether this machine meets it depends on its Docker allocation, so check the
+  # status agrees with the allocation /health/details reports, not that it is 'ok'.
+  python3 -c "
 import json, os
 m = json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json'))['resources']['memory']
 want = 'ok' if m['allocated_gb'] >= m['recommended_minimum_gb'] * 0.95 else 'below_recommended'
 raise SystemExit(0 if m['status'] == want else 1)"
-check "the memory status agrees with the reported allocation" $?
+  check "the memory status agrees with the reported allocation" $?
+  mem_alloc="$RAG_INFRA_TMP/vfy_health.json"
+fi
 
 # Raise the recommendation past the actual allocation (in-process only --
 # neither the running server nor docker-compose.yml is touched) and confirm
 # the status flips and a note is attached. The override comes from the
-# allocation /health/details reported, never a constant: a fixed 13 GB stayed 'ok' on
+# allocation /health/details reported (in external-Ollama mode, the API
+# container's own report, #981), never a constant: a fixed 13 GB stayed 'ok' on
 # any host giving Docker 12.35 GB or more (#536).
 python3 "$REPO_ROOT/scripts/tests/test_memory_override.py"
 check "the memory override always exceeds the reported allocation (#536)" $?
-mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$RAG_INFRA_TMP/vfy_health.json")
+mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$mem_alloc")
 (cd "$REPO_ROOT" && docker compose exec -T api env RECOMMENDED_MEMORY_GB="$mem_override" python3 -c "
 import json
 from config import Settings
@@ -65259,6 +65287,9 @@ class ModelTagFolderTests(unittest.TestCase):
             self.stack.enter_context(patch.object(settings, key, str(value)))
         self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
         self.stack.enter_context(patch.object(importer, '_log'))
+        # Contained-mode bundling and install: suite 05 runs this file in the API
+        # container, which has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        self.stack.enter_context(patch.object(settings, 'rag_external_ollama', False))
         self.manifests = {model: self.put_model(model) for model in ('foo:a', 'foo:b', 'bar:x')}
 
     def put_model(self, model):
