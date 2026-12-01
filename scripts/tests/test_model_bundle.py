@@ -649,6 +649,30 @@ class InterruptedInstallSweepTests(BundleFixture):
         self.assertTrue(blob_copy.exists())
         self.assertTrue(held.exists())
 
+    def test_a_linked_manifests_or_registry_folder_is_refused_before_anything_is_removed(self):
+        # #969: the same refusal as a linked library folder, one level and two levels up.
+        for linked in (('manifests',), ('manifests', models.REGISTRY)):
+            with self.subTest(linked='/'.join(linked)):
+                blob_copy = self.write(self.blobs() / self.copy_name())
+                outside = self.outside / '-'.join(linked)
+                held = self.write(outside.joinpath(*(('manifests', models.REGISTRY)[len(linked):]),
+                                                   models.NAMESPACE, 'm', self.manifest_copy_name()))
+                link = self.store / 'models' / Path(*linked)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(outside, target_is_directory=True)
+                try:
+                    with self.assertRaises(ValueError):
+                        models.sweep_interrupted_installs()
+                    self.assertTrue(blob_copy.exists())
+                    self.assertTrue(held.exists())
+                finally:
+                    link.unlink()
+
+    def test_a_large_manifest_copy_is_reported_in_mb(self):
+        copy = self.write(self.library() / 'm' / self.manifest_copy_name(), size=3 * 1024 * 1024)
+        self.assertEqual(models.sweep_interrupted_installs(), [f'm/{copy.name} (3 MB)'])
+        self.assertFalse(copy.exists())
+
     def test_a_failed_manifest_removal_is_logged_and_the_others_are_still_removed(self):
         library = self.library()
         stuck = self.write(library / 'm' / self.manifest_copy_name('aaaaaaaa'))
