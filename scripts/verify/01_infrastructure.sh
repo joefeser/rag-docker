@@ -210,25 +210,49 @@ check "health reports the build model, the same as the answer model by default, 
 # affects overall_ok, but the report itself must be right: the configured
 # recommendation, and a flip to below_recommended -- with a note -- once the
 # recommendation exceeds what's actually allocated.
-check_eq "the recommended minimum defaults to 12.0 GB" \
-  "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
-# Whether this machine meets it depends on its Docker allocation, so check the
-# status agrees with the allocation /health/details reports, not that it is 'ok'.
-python3 -c "
+# In external-Ollama mode /health/details reports memory 'external', with no
+# allocation or recommendation (#673): the two checks of the default-mode report
+# skip, the external report is checked instead, and the override below takes the
+# allocation from the API container's own report (#981).
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "the recommended minimum defaults to 12.0 GB" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  skip "the memory status agrees with the reported allocation" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  python3 -c "
+import json, os
+m = (json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json')).get('resources') or {}).get('memory') or {}
+ok = m.get('status') == 'external' and 'allocated_gb' not in m and 'recommended_minimum_gb' not in m
+raise SystemExit(0 if ok else 1)"
+  check "in external-Ollama mode the memory report is 'external', with no allocation or recommendation (#673)" $?
+  (cd "$REPO_ROOT" && docker compose exec -T api python3 -c "
+import json
+from config import settings
+from services import system_info
+print(json.dumps({'resources': {'memory': system_info.memory_info(settings.recommended_memory_gb)}}))
+") > "$RAG_INFRA_TMP/vfy_mem_alloc.json"
+  mem_alloc="$RAG_INFRA_TMP/vfy_mem_alloc.json"
+else
+  check_eq "the recommended minimum defaults to 12.0 GB" \
+    "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
+  # Whether this machine meets it depends on its Docker allocation, so check the
+  # status agrees with the allocation /health/details reports, not that it is 'ok'.
+  python3 -c "
 import json, os
 m = json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json'))['resources']['memory']
 want = 'ok' if m['allocated_gb'] >= m['recommended_minimum_gb'] * 0.95 else 'below_recommended'
 raise SystemExit(0 if m['status'] == want else 1)"
-check "the memory status agrees with the reported allocation" $?
+  check "the memory status agrees with the reported allocation" $?
+  mem_alloc="$RAG_INFRA_TMP/vfy_health.json"
+fi
 
 # Raise the recommendation past the actual allocation (in-process only --
 # neither the running server nor docker-compose.yml is touched) and confirm
 # the status flips and a note is attached. The override comes from the
-# allocation /health/details reported, never a constant: a fixed 13 GB stayed 'ok' on
+# allocation /health/details reported (in external-Ollama mode, the API
+# container's own report, #981), never a constant: a fixed 13 GB stayed 'ok' on
 # any host giving Docker 12.35 GB or more (#536).
 python3 "$REPO_ROOT/scripts/tests/test_memory_override.py"
 check "the memory override always exceeds the reported allocation (#536)" $?
-mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$RAG_INFRA_TMP/vfy_health.json")
+mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$mem_alloc")
 (cd "$REPO_ROOT" && docker compose exec -T api env RECOMMENDED_MEMORY_GB="$mem_override" python3 -c "
 import json
 from config import Settings

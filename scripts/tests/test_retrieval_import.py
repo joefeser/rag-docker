@@ -600,6 +600,9 @@ class ModelTagFolderTests(unittest.TestCase):
             self.stack.enter_context(patch.object(settings, key, str(value)))
         self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
         self.stack.enter_context(patch.object(importer, '_log'))
+        # Contained-mode bundling and install: suite 05 runs this file in the API
+        # container, which has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        self.stack.enter_context(patch.object(settings, 'rag_external_ollama', False))
         self.manifests = {model: self.put_model(model) for model in ('foo:a', 'foo:b', 'bar:x')}
 
     def put_model(self, model):
