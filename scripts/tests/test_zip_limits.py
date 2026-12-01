@@ -609,6 +609,32 @@ class DeclaredCountTests(unittest.TestCase):
         for field in ZIP64_MISMATCHES:
             with self.subTest(field), self.assertRaises(ingest_pipeline._BadDirectory):
                 self.declared(zip64_record(data, field, 1))
+        # Reviewer case: one less is refused as well.
+        for field in ZIP64_MISMATCHES:
+            with self.subTest(field, delta=-1), self.assertRaises(ingest_pipeline._BadDirectory):
+                self.declared(zip64_record(data, field, -1))
+
+    def test_a_zip64_record_size_counts_its_extensible_data(self):
+        # Reviewer case (#953): a ZIP64 record followed by an extensible data
+        # sector matches when its size field counts that sector, and only then.
+        data = zip64(zip_bytes(entries(5)))
+        locator = len(data) - EOCD.size - 20
+        record = locator - 56
+        sector = struct.pack("<HL", 0x0001, 2) + b"ab"
+        size, = struct.unpack_from("<Q", data, record + ZIP64_FIELDS["record_size"])
+        dir_size, = struct.unpack_from("<Q", data, record + ZIP64_FIELDS["dir_size"])
+        for delta in (0, 1, -1):
+            field = struct.pack("<Q", size + len(sector) + delta)
+            sectored = (data[:record + 4] + field + data[record + 12:locator]
+                        + sector + data[locator:])
+            with self.subTest(delta=delta), tempfile.TemporaryDirectory() as tmp:
+                path = written(tmp, sectored)
+                if delta:
+                    with self.assertRaises(ingest_pipeline._BadDirectory):
+                        ingest_pipeline._zip_directory(path)
+                else:
+                    self.assertEqual(ingest_pipeline._zip_directory(path),
+                                     (5, record - dir_size, dir_size))
 
     def test_the_directory_is_where_zipfile_reads_it(self):
         # Its start is zipfile's start_dir, and its size the one zipfile reads (#947).
