@@ -909,9 +909,9 @@ count equal to the cap is accepted. Over it: 400 `ARCHIVE_TOO_MANY_MEMBERS`, `'<
 entries, more than 5,000, the most one zip may hold, so nothing from it was imported. Split it into
 smaller zips and upload them in separate imports.`, `detail` `{"file": "<zip>", "members": [],
 "members_omitted": 0}`. The count is checked three times, all before any member is read and before
-the declared total and the ratio (#928, #947). First, before zipfile opens the ZIP, on the total
-the ZIP declares in its end-of-central-directory record (the ZIP64 record's total, for a ZIP64
-archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a ZIP that
+the declared total and the ratio (#928, #947). First, before zipfile opens the ZIP, on its
+declared entry count, the count in its end-of-central-directory record (the ZIP64 record's count,
+for a ZIP64 archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a ZIP that
 declares more than the cap is refused without its central directory being loaded. Second, still
 before zipfile opens it, on the central directory's own file headers, counted one at a time from
 where zipfile would read the directory (data prepended to the archive allowed for) and only until
@@ -4349,7 +4349,7 @@ now lives once, in `api/services/ingest_config.py`.
       whose gzip member expands to 2,112 MiB, while job polls are still answered;
       `06_ui.sh` checks the Import page shows the API's message and a failing status poll,
       which a new ingest and the next successful poll clear.*
-- [x] One ZIP holds at most `max_zip_members` (5,000) entries, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS`; a ZIP member of 1 MiB or more expands to at most `max_zip_member_ratio` (200) times its compressed size, declared and as read, or the upload is refused with `ARCHIVE_RATIO_TOO_HIGH`; members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped`; a refusal's `detail.members` holds at most 10 members, with `members_omitted` counting the rest (#28).
+- [x] One ZIP holds at most `max_zip_members` (5,000) entries, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS`, on the entry count the ZIP declares, before its central directory is loaded, and again on the entries loaded (#928); a ZIP member of 1 MiB or more expands to at most `max_zip_member_ratio` (200) times its compressed size, declared and as read, or the upload is refused with `ARCHIVE_RATIO_TOO_HIGH`; members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped`; a refusal's `detail.members` holds at most 10 members, with `members_omitted` counting the rest (#28).
       *On develop a ZIP of 20,000 entries and one holding 50 MiB of zeros (about 1,000:1) were
       accepted, a corrupt `../bad.txt` beside a valid file was dropped unvalidated and unlisted,
       and 12 damaged members gave 12 `detail.members`. `test_zip_limits.py` (in the API image,
@@ -4371,7 +4371,18 @@ now lives once, in `api/services/ingest_config.py`.
       takes 5,000 and 200 from `docker-compose.yml`, and through the proxy refuses
       `zip_many_members.zip` (5,001 entries) with `ARCHIVE_TOO_MANY_MEMBERS` and
       `zip_high_ratio.zip` (2 MiB of zeros in 2 KB) with `ARCHIVE_RATIO_TOO_HIGH`, each with the
-      exact message and `detail`.*
+      exact message and `detail`. Since #928, `DeclaredCountTests` read the declared entry count
+      from the ZIP's end before zipfile opens it: a plain ZIP, past an archive comment (also one
+      at its longest, and a signature inside the comment read as zipfile reads it), from the ZIP64
+      record (also zipfile's own ZIP64 output), 0xFFFF without a ZIP64 record taken as written,
+      no readable end record giving none, and ZIP64 records that don't hold together (several
+      disks, a missing record, a directory offset, directory size or record size that doesn't
+      match, #953) refused as bad; `DeclaredCountRefusalTests` refuse a ZIP declaring more than
+      the cap (plain, with a comment, ZIP64) with the exact message and `detail` before zipfile
+      opens it, accept a ZIP64 archive at the cap, let the declared count win over a damaged
+      directory, refuse broken ZIP64 records as `ARCHIVE_UNREADABLE` before zipfile opens them,
+      keep a ZIP with no end record `ARCHIVE_UNREADABLE`, and refuse through `stage_uploads` for
+      document preparation too.*
 - [x] Each chunking strategy produces non-empty chunks for a test PDF.
       *fixed 3, overlap 1, language 4, context_aware 4, semantic 8 chunks.*
 - [x] Chunks below `min_chunk_size` are merged and not stored as independent objects.
