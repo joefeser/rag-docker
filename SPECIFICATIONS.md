@@ -478,13 +478,14 @@ the Ollama server's settings in either mode.
 
 **Embedding endpoint (#936).** `embed()` calls `POST /api/embed` with `{"model", "input", "keep_alive"}` and returns the
 first of `embeddings` (`[]` when there is none, for an empty text): the endpoint and input Weaviate 1.40.2's
-text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector) for documents and for `semantic` and `hybrid` questions, so the API's `hnsw` and `flat` query
-vectors are the vectors Weaviate makes for the same text. Any error status (a missing model's 404 included) is an
-error. The older `/api/embeddings` isn't called. It returns another vector: for `nomic-embed-text` on Ollama 0.3.14 and
-v0.40.18, `/api/embeddings` returns the model's raw vector and `/api/embed` the same vector at unit length (Ollama's
-`server/routes.go` normalises in `EmbedHandler` only; suite 03 reports both norms on 0.3.14). Stored vectors are unit
-length, so a query vector from `/api/embeddings` kept the order of results but put `dot` and `l2-squared` citation
-scores on another scale (cosine is unaffected). Stored vectors are Weaviate's either way: nothing needs re-embedding.
+text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector) for documents and for `semantic` and `hybrid`
+questions, so the API's `hnsw` and `flat` query vectors are the vectors Weaviate makes for the same text. Any error
+status (a missing model's 404 included) is an error. The older `/api/embeddings` isn't called. It returns another
+vector: for `nomic-embed-text` on Ollama 0.3.14 and v0.40.18, `/api/embeddings` returns the model's raw vector and
+`/api/embed` the same vector at unit length (Ollama's `server/routes.go` normalises in `EmbedHandler` only; suite 03
+reports both norms on 0.3.14). Stored vectors are unit length, so a query vector from `/api/embeddings` kept the order
+of results but put `dot` and `l2-squared` citation scores on another scale (cosine is unaffected). Stored vectors are
+Weaviate's either way: nothing needs re-embedding.
 
 **Health (§3.1).** The model check is tag-exact in both modes (a name without a tag is `:latest`). `/health/details`
 reports `services.ollama.version` in both modes. In external mode `resources.memory` is
