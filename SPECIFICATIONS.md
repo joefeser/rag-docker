@@ -911,19 +911,19 @@ smaller zips and upload them in separate imports.`, `detail` `{"file": "<zip>", 
 "members_omitted": 0}`. The count is checked three times, all before any member is read and before
 the declared total and the ratio (#928, #947). First, before zipfile opens the ZIP, on its
 declared entry count, the count in its end-of-central-directory record (the ZIP64 record's count,
-for a ZIP64 archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a ZIP that
-declares more than the cap is refused without its central directory being loaded. Second, still
-before zipfile opens it, on the central directory's own file headers, counted one at a time from
-where zipfile would read the directory (data prepended to the archive allowed for) and only until
-the count passes the cap, since zipfile reads every entry the directory holds whatever the record
-declares: a ZIP whose record declares the cap or fewer but whose directory holds more is refused
-without its directory being loaded too, and the message then names the cap + 1 (5,001 by default,
-#947). A record whose central directory would start before the file's first byte, or whose ZIP64
-locator or record doesn't hold together, is refused as `ARCHIVE_UNREADABLE` there (#947). The plain
-end record's directory offset field isn't compared with the file there: zipfile takes a gap between
-it and where the directory starts as data prepended to the archive, which it accepts, so a wrong
-offset can't be told from prepended data before zipfile opens the ZIP. A wrong offset is refused as
-`ARCHIVE_UNREADABLE` by zipfile's member reads instead, after the count has been checked
+for a ZIP64 archive), found as zipfile finds it, also when the ZIP ends with an archive comment: a
+ZIP that declares more than the cap is refused without its central directory being loaded. Second,
+still before zipfile opens it, on the central directory's own file headers, counted one at a time
+from where zipfile would read the directory (data prepended to the archive allowed for) and only
+until the count passes the cap, since zipfile reads every entry the directory holds whatever the
+record declares: a ZIP whose record declares the cap or fewer but whose directory holds more is
+refused without its directory being loaded too, and the message then names the cap + 1 (5,001 by
+default, #947). A record whose central directory would start before the file's first byte, or whose
+ZIP64 locator or record doesn't hold together, is refused as `ARCHIVE_UNREADABLE` there (#947). The
+plain end record's directory offset field isn't compared with the file there: zipfile takes a gap
+between it and where the directory starts as data prepended to the archive, which it accepts, so a
+wrong offset can't be told from prepended data before zipfile opens the ZIP. A wrong offset is
+refused as `ARCHIVE_UNREADABLE` by zipfile's member reads instead, after the count has been checked
 (`test_a_directory_offset_that_doesnt_match_the_file_is_unreadable`,
 `test_a_wrong_offset_doesnt_hide_an_understated_count`, #976). A missing record refuses nothing
 there, and zipfile decides as before: a ZIP it can't open is refused as `ARCHIVE_UNREADABLE`, and
