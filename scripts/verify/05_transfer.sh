@@ -35,8 +35,15 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
 check "the package listing reads only up to each manifest (#383, #451)" $?
@@ -204,6 +211,13 @@ sys.exit(0 if model and coll.get("embedding_model") == model == man["embedding"]
 ENDPY
 check "E30: a matching collection records its stored model in collection.json and the manifest" $? "$(tail -1 /tmp/vfy_e30_match.txt)"
 
+# E30's mismatch exports ask for models, which external-Ollama mode refuses
+# before the mismatch check (MODELS_NOT_EXPORTABLE, suite 26), so they skip
+# there (#954). The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E30: exports of mismatched collections refuse with the re-embedding remedy and leave nothing behind" \
+    "external-Ollama mode: these exports ask for models, which external mode refuses first (MODELS_NOT_EXPORTABLE, checked by suite 26); the before-release container run covers them (#954)"
+else
 # Collections the API would never create: an equal-width vector from another
 # model's name, a named-vector schema, and no vectorizer. Each export must fail
 # with the re-embedding remedy and leave nothing in the exports folder.
@@ -253,6 +267,7 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
 done
 e30_collections drop >/dev/null 2>&1
 check "E30: mismatch fixtures removed" $?
+fi
 
 # ── corruption is detected ───────────────────────────────────────────────────
 python3 - "$EXPORTS/$PKG" <<'ENDPY'
@@ -300,6 +315,10 @@ check "invalid retrieval imports preserve live collections and settings" $?
 # with a warning or note; other invalid saved settings fail the export early.
 python3 ./legacy_retrieval.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
 check "E28: legacy ef is cleared on export and import; invalid saved settings fail early" $?
+# Saved ingest settings the API would refuse to save fail the export before any
+# chunk is read, publishing nothing, through the real export job (E52, #919).
+python3 ./ingest_settings_export.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
+check "E52: invalid saved ingest settings fail the export early, publishing nothing" $?
 
 # ── evaluation metadata is validated before mutation (E23) ──────────────────
 # Add one evaluation sidecar to a copy of the package and re-sign the manifest,
@@ -871,6 +890,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -949,6 +974,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the
@@ -958,6 +984,12 @@ e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" !
 # that one manifest is written. It runs only when both the api and ollama
 # containers mount rag-verify-ollama-models, never the live volume; stack.sh's
 # copy sync removes anything left behind on the next `up`.
+# External-Ollama mode (#954): there is no ollama container or model copy to
+# install into. The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "a model installed from a bundle is reported by Ollama's /api/tags (#452)" \
+    "external-Ollama mode: no ollama container mounts the verify model copy, and rag-docker never writes a model in an external Ollama (#673); the before-release container run covers it (#954)"
+else
 alias_mounts=$(cd "$REPO_ROOT" && for mount in api:/ollama ollama:/root/.ollama; do
   docker inspect -f "{{range .Mounts}}{{if eq .Destination \"${mount#*:}\"}}{{.Name}}{{end}}{{end}}" \
     "$(docker compose ps -q "${mount%%:*}")" 2>/dev/null
@@ -1004,16 +1036,17 @@ finally:
 print(json.dumps(out))
 ENDPY
   al() { python3 -c "import json,sys;print(json.load(open('/tmp/vfy_alias.json')).get(sys.argv[1]))" "$1" 2>/dev/null; }
+  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
   check_eq "the throwaway model name isn't reported before it is installed" "$(al reported_before)" "False"
   check_eq "a model installed from a bundle into the verify model copy is reported by Ollama's /api/tags" "$(al reported_after)" "True"
   check_eq "the throwaway model's manifest is removed afterwards" "$(al removed)" "True"
   check_eq "the embedding model's own files are left unchanged" "$(al embed_untouched)" "True"
   check_eq "the temporary bundle folder is removed" "$(al bundle_removed)" "True"
   [ -s /tmp/vfy_alias.json ] || sed 's/^/      /' /tmp/vfy_alias.err | tail -5
-  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
 else
   check "the install-then-report check runs only on the verify model copy" 1 \
     "api and ollama must both mount rag-verify-ollama-models; found: '${alias_mounts}'"
+fi
 fi
 
 # ── tuning ───────────────────────────────────────────────────────────────────
@@ -1333,6 +1366,12 @@ print(d['status'] + ('-writing' if d['chunks_written'] > 0 else ''))" 2>/dev/nul
     # the restart kills it there.
     builds_during=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/export-* 2>/dev/null' | sort)
     killed=$(comm -13 <(printf '%s\n' "$builds_before") <(printf '%s\n' "$builds_during") | grep '^/app/uploads/export-' || true)
+    # Reviewer-added (#945): a killed model install's blob copy in the model
+    # store, and a look-alike the sweep must keep, for the restart to sweep.
+    mcopy=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945aa.partial
+    mlook=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945a.partial
+    (cd "$REPO_ROOT" && docker compose exec -T api sh -c 'test -d /ollama/models/blobs && printf x > "$1" && printf x > "$2"' sh "$mcopy" "$mlook")
+    mplanted=$?
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -1368,6 +1407,11 @@ ENDPY
       "$([ "$left" = checked ] && echo 0 || echo 1)" "still there: $left"
     check "the restart sweep keeps completed packages" "$([ -f "$EXPORTS/$PKG" ] && echo 0 || echo 1)" \
       "$EXPORTS/$PKG is gone"
+    mleft=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c \
+      'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "${p##*/}"; fi; done; rm -f "$@"' sh "$mcopy" "$mlook")
+    check "the restart removes an interrupted model install's blob copy and keeps a look-alike (#945)" \
+      "$([ "$mplanted" = 0 ] && [ "$mleft" = "${mlook##*/}" ] && echo 0 || echo 1)" \
+      "planted: $mplanted; still there: ${mleft:-nothing}"
   fi
 
   # An import killed part-way reads `failed` with INTERRUPTED (#309): the same
@@ -1422,6 +1466,7 @@ fi
 # originals, the package and the metrics must all land under the stored name.
 SC="$(printf %s "${PREFIX:0:1}" | tr '[:lower:]' '[:upper:]')${PREFIX:1}Spelling"
 SL="$(printf %s "${SC:0:1}" | tr '[:upper:]' '[:lower:]')${SC:1}"
+spsid=""
 drop_collection "$SC"
 api_post "/collections" "{\"name\":\"$SL\"}" > /tmp/vfy_sp_create.json
 check_eq "#372: creating '$SL' answers the stored name" \
@@ -1463,9 +1508,50 @@ else
   spc=$(api_get "/metrics/latency?collection=$SC&history_limit=0" | jfield "['total_records']")
   check "#372: the metrics filter finds the query under both spellings" \
     "$([ -n "$spl" ] && [ "$spl" -ge 1 ] && [ "$spl" = "$spc" ] && echo 0 || echo 1)" "lowercase=$spl stored=$spc"
+  # A gold-standard session generated under the lowercase spelling is filed
+  # under the stored name, so an export of the stored name carries it (#472).
+  api_post "/goldstandard/generate" "{\"collection\":\"$SL\",\"sample_size\":1}" > /tmp/vfy_sp_gen.json
+  spsid=$(jfield "['session_id']" < /tmp/vfy_sp_gen.json)
+  check "#472: a generation under '$SL' starts" "$([ -n "$spsid" ] && echo 0 || echo 1)" \
+    "$(head -c 300 /tmp/vfy_sp_gen.json)"
+  if [ -n "$spsid" ]; then
+    # The packager exports a session whatever its status, so any terminal
+    # status will do: one bad model reply mustn't fail the #472 checks.
+    spstatus=$(wait_for_job "/goldstandard/session/$spsid" 900)
+    case "$spstatus" in completed|failed|partial|cancelled) spdone=0 ;; *) spdone=1 ;; esac
+    check "#472: the generation under '$SL' ends" "$spdone" "status=$spstatus"
+    check_eq "#472: the session is recorded under '$SC'" \
+      "$(api_get "/goldstandard/session/$spsid" | jfield "['collection']")" "$SC"
+    api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$SC\",\"include_models\":false}" > /tmp/vfy_sp_gexp.json
+    spgjob=$(jfield "['job_id']" < /tmp/vfy_sp_gexp.json)
+    check_eq "#472: the export of '$SC' after the generation completes" \
+      "$(wait_for_job "/export/job/$spgjob" 1800)" "completed"
+    spgpkg=$(api_get "/export/job/$spgjob" | jfield "['filename']")
+    python3 - "$EXPORTS/$spgpkg" "$spsid" "$SC" <<'ENDPY'
+import json, sys, tarfile
+pkg, sid, stored = sys.argv[1:]
+want = "goldstandard/%s.json" % sid          # under the package's top folder
+try:
+    with tarfile.open(pkg) as t:
+        member = next(m for m in t.getmembers()
+                      if m.isfile() and (m.name == want or m.name.endswith("/" + want)))
+        session = json.load(t.extractfile(member))
+except Exception as exc:                      # noqa: BLE001 -- reported as the failure
+    print("cannot read %s from %s: %s %s" % (want, pkg, type(exc).__name__, exc)); sys.exit(1)
+ok = session.get("session_id") == sid and session.get("collection") == stored
+print("session_id=%s collection=%s" % (session.get("session_id"), session.get("collection")))
+sys.exit(0 if ok else 1)
+ENDPY
+    check "#472: the export of '$SC' carries the session generated under '$SL'" $? \
+      "package $spgpkg"
+    [ -n "$spgpkg" ] && [ "$spgpkg" != "None" ] && rm -f "$EXPORTS/$spgpkg"
+  fi
 fi
 [ -n "$sppkg" ] && rm -f "$EXPORTS/$sppkg"
 drop_collection "$SC"
+# The session file outlives its collection by design (spec §8 rule 4).
+[ -z "$spsid" ] || (cd "$REPO_ROOT" && docker compose exec -T api \
+  rm -f "/app/uploads/goldstandard_sessions/$spsid.json") >/dev/null 2>&1 || true
 
 # ── downloading a package, and expiry (#677) ─────────────────────────────────
 # A full download through the proxy deletes a package exported here; an

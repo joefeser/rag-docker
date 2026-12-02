@@ -154,6 +154,13 @@ services:
       WEAVIATE_PORT: 8080
       OLLAMA_HOST: ollama
       OLLAMA_PORT: 11434
+      # Sent with rag-docker's own Ollama requests, in this stack and with an
+      # external Ollama (#673): OLLAMA_NUM_CTX with the LLM chat requests only
+      # (an embedding request keeps the model's own context), OLLAMA_KEEP_ALIVE
+      # with every request. Neither changes the Ollama server's settings. The
+      # defaults are Ollama 0.3.14's, so results are what they were.
+      OLLAMA_NUM_CTX: "2048"
+      OLLAMA_KEEP_ALIVE: "5m"
       # LLM_MODEL, BUILD_LLM_MODEL and ANSWER_LLM_MODEL, from the ollama
       # service's environment above (#671).
       <<: *llm-models
@@ -416,6 +423,80 @@ services:
       RAG_QUERY_ONLY: "true"
 ```
 
+### docker-compose.external-ollama.yml
+
+```yaml
+# External Ollama mode (#673): use an Ollama on this host, usually a native
+# install (for its GPU), instead of the stack's own ollama container. Opt-in,
+# and only together with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
+#
+# With LAN mode (#26) or query-only mode (#670), list their files first and this
+# one last:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml -f docker-compose.external-ollama.yml up -d
+#
+# What this changes:
+# - the ollama service is left out (profile contained-ollama, never enabled);
+# - api and weaviate reach the host's Ollama under the same name, ollama, which
+#   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
+#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
+#   reindex keeps working; moving between the modes needs only a
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
+# - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
+#   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
+#   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
+#   other path, model management included, gets 403 (#972). Ollama on loopback
+#   refuses a request whose Host isn't a local name (localhost, *.local,
+#   *.internal, ...), so `ollama` straight to the host gets 403; the relay's
+#   Host is host.docker.internal:11434.
+#   It publishes no port. Its config: proxy/ollama-relay.conf.template;
+# - the api no longer waits for, or mounts the model store of, an ollama
+#   service, and runs with RAG_EXTERNAL_OLLAMA=true: it checks the models through
+#   Ollama and never pulls, installs or writes one; exports with models are
+#   refused. Ollama itself listens on port 11434, on loopback with Docker
+#   Desktop and on the docker0 address on Linux, never on 0.0.0.0.
+#
+# This file replaces the api's list of mounts. Your own override file
+# (docker-compose.override.yml is read by itself only when no -f is given) goes
+# before this one in the -f list, and any api mounts it adds are dropped: repeat
+# the ones you need, without a model store, in a further file after this one.
+#
+# Check the setup with: bash scripts/check-external-ollama.sh
+# See README "External Ollama (native)".
+services:
+  ollama:
+    profiles: [contained-ollama]
+
+  ollama-relay:
+    image: nginx:1.29-alpine
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      # The port it listens on and forwards to on the host.
+      OLLAMA_RELAY_PORT: "11434"
+    volumes:
+      - ./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      rag-internal:
+        aliases: [ollama]
+
+  api:
+    environment:
+      RAG_EXTERNAL_OLLAMA: "true"
+    depends_on: !override
+      weaviate: { condition: service_healthy }
+      ollama-relay: { condition: service_started }
+    # The base file's api mounts, in its order, without ollama_models:/ollama.
+    volumes: !override
+      - ingest_uploads:/app/uploads
+      - auth_data:/app/auth_data
+      - rag_sources:/app/sources
+      - rag_preparation:/app/preparation
+      - ./exports:/app/exports
+```
+
 ### docker-compose.lan.verify.yml
 
 ```yaml
@@ -436,6 +517,31 @@ services:
       # Reserved names (RFC 2606 .invalid, RFC 5737 TEST-NET-1), so the test
       # certificate can't name a real host.
       RAG_LAN_HOSTNAMES: "vfy-lan.invalid,192.0.2.10"
+```
+
+### docker-compose.external-ollama.verify.yml
+
+```yaml
+# Overlay for external-Ollama mode on the disposable verify project (#673, #954).
+# Loaded only by scripts/verify/stack.sh --external-ollama, last, after the
+# checkout's docker-compose.external-ollama.yml and docker-compose.verify.yml,
+# from the harness checkout. Run any other way, it refuses to resolve.
+#
+# The native Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434, set by
+# stack.sh). The api and weaviate are given the port here, so every Ollama URL
+# and every collection's stored endpoint is http://ollama:<port>, and the
+# ollama-relay (the name `ollama`, #966) listens on that port and forwards to
+# the same port on the host.
+services:
+  ollama-relay:
+    environment:
+      OLLAMA_RELAY_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+  api:
+    environment:
+      OLLAMA_PORT: "${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
+  weaviate:
+    environment:
+      TEXT2VEC_OLLAMA_APIENDPOINT: "http://ollama:${RAG_VERIFY_OLLAMA_PORT:?set by scripts/verify/stack.sh}"
 ```
 
 ### ollama/entrypoint.sh
@@ -853,6 +959,51 @@ http {
 }
 ```
 
+### proxy/ollama-relay.conf.template
+
+```nginx
+# The ollama-relay of external-Ollama mode (#673, #966), used only by
+# docker-compose.external-ollama.yml. The image's template step writes it to
+# /etc/nginx/conf.d/default.conf with OLLAMA_RELAY_PORT filled in.
+#
+# Ollama on a loopback address (its default, and the README's setup with Docker
+# Desktop) answers 403 to a request whose Host header isn't a local name
+# (localhost, *.local, *.internal, ...), so `Host: ollama:11434` is refused.
+# The api and Weaviate keep reaching `http://ollama:<port>` (the relay's network
+# alias), the address every collection stores, and the relay forwards the
+# endpoints rag-docker calls (SPECIFICATIONS.md §2.7) to the host as
+# host.docker.internal (host-gateway), which Ollama accepts: nothing stored
+# changes. Every other path, model management included, is refused with 403
+# (#972). It listens only on the compose network; no port is published.
+server {
+    listen ${OLLAMA_RELAY_PORT};
+
+    # The only calls rag-docker makes (SPECIFICATIONS.md §2.7): /api/chat and
+    # /api/embed, and the reads /api/tags, /api/version and /api/ps.
+    location ~ ^/api/(chat|embed|tags|version|ps)$ {
+        # Host becomes host.docker.internal:<port> (nginx's $proxy_host).
+        proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # Streamed answers pass through as they come; large embedding batches
+        # aren't held or capped here.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        # Above the api's longest Ollama timeout (300 s, a chat request).
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Every other path, model management included (/api/pull, /api/delete,
+    # /api/create, /api/copy, /api/push), is refused here and never reaches the
+    # host's Ollama, which is shared with other apps (#972).
+    location / {
+        return 403;
+    }
+}
+```
+
 ---
 
 ## 3. API Backend
@@ -1239,6 +1390,7 @@ async def usable_collection(request, name: str, outcome: str) -> JSONResponse | 
 ### api/config.py
 
 ```python
+import re
 import sys
 
 from pydantic import ValidationError, field_validator
@@ -1253,6 +1405,18 @@ class Settings(BaseSettings):
     weaviate_port: int = 8080
     ollama_host: str = "localhost"
     ollama_port: int = 11434
+    # External Ollama mode (#673), set only by docker-compose.external-ollama.yml.
+    # When true the stack runs no Ollama of its own: the API uses one on the host
+    # (usually a native install shared with other apps), never reads or writes a
+    # model store, and refuses exports with models.
+    rag_external_ollama: bool = False
+    # Sent with rag-docker's own Ollama requests in both modes (#673), never set
+    # on the Ollama server, which may be shared: num_ctx with the LLM chat
+    # requests only (an embedding request keeps the model's own context), and
+    # keep_alive with every request. The defaults are Ollama 0.3.14's, so the
+    # contained stack's results don't change.
+    ollama_num_ctx: int = 2048
+    ollama_keep_alive: str = "5m"
     # Two LLMs (#671): the build model prepares documents and writes gold
     # standard pairs; the answer model answers questions. Each is its own
     # setting when set and not empty, else LLM_MODEL, else DEFAULT_LLM_MODEL.
@@ -1332,7 +1496,8 @@ class Settings(BaseSettings):
     # briefly (maintainer's decision, #638).
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
-    @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "audit_log_questions", mode="before")
+    @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
+                     "audit_log_questions", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -1342,6 +1507,24 @@ class Settings(BaseSettings):
         if value in ("true", "false"):
             return value == "true"
         raise ValueError(f"{info.field_name.upper()} must be exactly true or false")
+
+    @field_validator("ollama_num_ctx")
+    @classmethod
+    def _num_ctx(cls, value):
+        if not 256 <= value <= 1048576:
+            raise ValueError("OLLAMA_NUM_CTX must be 256 to 1048576")
+        return value
+
+    @field_validator("ollama_keep_alive")
+    @classmethod
+    def _keep_alive(cls, value):
+        # A duration as Ollama reads it: whole seconds (`300`, `-1`), which
+        # ollama_client.keep_alive() sends as a JSON number, or units (`5m`,
+        # `1h30m`, `500ms`), sent as a string. Anything else would fail every request.
+        if not (re.fullmatch(r"-?[0-9]+", value)
+                or re.fullmatch(r"-?([0-9]+(\.[0-9]+)?(ms|s|m|h))+", value)):
+            raise ValueError("OLLAMA_KEEP_ALIVE must be a duration such as 5m, 1h30m, 300 or -1")
+        return value
 
     @field_validator("audit_log_max_bytes")
     @classmethod
@@ -1756,6 +1939,103 @@ def main(argv=None) -> int:
     _say(f"load failed: {code}: {job.get('error')}")
     _audit(package, on_conflict, encrypted, job.get("collection"), result="failed", code=code)
     return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+### api/ollama_check.py
+
+```python
+"""Checks the Ollama this instance uses, from inside the api container (#673).
+
+    docker compose exec -T api python -m ollama_check
+
+scripts/check-external-ollama.sh runs it after its own host-side check. One line
+per check on standard output, each starting "ollama-check: ok:" or
+"ollama-check: problem:", then exit status 0 when every check passed and 1
+otherwise. It only reads (GET /api/version and /api/tags): it never pulls,
+loads, unloads or changes a model, so it is safe on an Ollama other apps share.
+
+In external mode it first checks that the name it reaches (`ollama`) resolves to
+one IPv4 address (#966): it is the ollama-relay's network alias, and a contained
+`ollama` container left running on rag-internal would answer to the same name.
+"""
+from __future__ import annotations
+
+import socket
+import sys
+
+import httpx
+
+from config import settings
+from services.ollama_client import required_models, tagged
+
+PREFIX = "ollama-check: "
+
+
+def addresses(host: str, port: int) -> list[str]:
+    """The distinct IPv4 addresses `host` resolves to, sorted; [] when it doesn't resolve."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    return sorted({info[4][0] for info in infos})
+
+
+def run(client: httpx.Client, out=sys.stdout) -> int:
+    base = f"http://{settings.ollama_host}:{settings.ollama_port}"
+    problems = 0
+
+    def say(kind: str, text: str) -> None:
+        nonlocal problems
+        problems += kind == "problem"
+        print(f"{PREFIX}{kind}: {text}", file=out, flush=True)
+
+    if settings.rag_external_ollama:
+        say("ok", "external Ollama mode is on (RAG_EXTERNAL_OLLAMA=true)")
+    else:
+        say("problem", "external mode is off: start the stack with "
+                       "docker-compose.external-ollama.yml (README \"External Ollama (native)\")")
+    if settings.rag_external_ollama:
+        found = addresses(settings.ollama_host, settings.ollama_port)
+        if len(found) > 1:
+            say("problem", f"the name {settings.ollama_host} resolves to {len(found)} addresses "
+                           f"({', '.join(found)}), so requests may reach another container: most likely "
+                           "the contained ollama container is still running. Stop the stack with "
+                           "docker compose down --remove-orphans, without docker-compose.external-ollama.yml "
+                           "(your volumes are kept; never add -v), then start it again with the overlay "
+                           "(README \"External Ollama (native)\" step 7)")
+            return 1
+    try:
+        resp = client.get(f"{base}/api/version")
+        resp.raise_for_status()
+        say("ok", f"reached Ollama {resp.json().get('version') or '(version not given)'} at {base}")
+    except Exception as exc:                          # noqa: BLE001
+        say("problem", f"can't reach Ollama at {base} from the api container: "
+                       f"{type(exc).__name__}: {exc}. On Docker Desktop (macOS, Windows), check "
+                       "that Ollama is running on the host. On Linux, check that Ollama listens "
+                       "on the docker0 address (README \"External Ollama (native)\").")
+        return 1
+    try:
+        resp = client.get(f"{base}/api/tags")
+        resp.raise_for_status()
+        reported = {tagged(m["name"]) for m in resp.json().get("models", [])}
+    except Exception as exc:                          # noqa: BLE001
+        say("problem", f"couldn't list Ollama's models: {type(exc).__name__}: {exc}")
+        return 1
+    for model in required_models():
+        if model in reported:
+            say("ok", f"model {model} is present")
+        else:
+            say("problem", f"model {model} is missing. On the Ollama host, run: ollama pull {model}")
+    return 1 if problems else 0
+
+
+def main() -> int:
+    with httpx.Client(timeout=10.0) as client:
+        return run(client)
 
 
 if __name__ == "__main__":
@@ -3523,15 +3803,22 @@ DEFAULTS = {
 }
 
 _DIR: Path | None = None
+_FOLDER = "ingest_configs"
 
 
 def _dir() -> Path:
     global _DIR
     if _DIR is None:
-        directory = Path(settings.upload_dir) / "ingest_configs"
+        directory = Path(settings.upload_dir) / _FOLDER
         directory.mkdir(parents=True, exist_ok=True)
         _DIR = directory
     return _DIR
+
+
+def remove_interrupted_saves() -> None:
+    """At startup: remove the temporary files of ingest settings saves a crash
+    interrupted (#488). The folder isn't created."""
+    settings_store.remove_interrupted_saves(Path(settings.upload_dir) / _FOLDER)
 
 
 def _safe_name(name: str) -> str:
@@ -3650,15 +3937,22 @@ DEFAULTS = {
 }
 
 _DIR: Path | None = None
+_FOLDER = "retrieval_configs"
 
 
 def _dir() -> Path:
     global _DIR
     if _DIR is None:
-        directory = Path(settings.upload_dir) / "retrieval_configs"
+        directory = Path(settings.upload_dir) / _FOLDER
         directory.mkdir(parents=True, exist_ok=True)
         _DIR = directory
     return _DIR
+
+
+def remove_interrupted_saves() -> None:
+    """At startup: remove the temporary files of retrieval settings saves a crash
+    interrupted (#488). The folder isn't created."""
+    settings_store.remove_interrupted_saves(Path(settings.upload_dir) / _FOLDER)
 
 
 def _safe_name(name: str) -> str:
@@ -4139,6 +4433,7 @@ from auth import access
 from auth import store as auth_store
 from config import settings
 from services import sources
+from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 _NAME = re.compile(r"[A-Z][A-Za-z0-9_]*")
@@ -4151,14 +4446,6 @@ def _root() -> Path:
     if created:
         _sync_dir(root.parent)
     return root
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def atomic_json(path: Path, record: dict) -> None:
@@ -5129,6 +5416,7 @@ def _sample_chunks_sync(collection_name: str, limit: int, seed: int | None = Non
 ```python
 from __future__ import annotations
 from services import telemetry
+import re
 import time
 
 import httpx
@@ -5138,15 +5426,34 @@ from config import settings
 _BASE = f"http://{settings.ollama_host}:{settings.ollama_port}"
 
 
+def keep_alive() -> int | str:
+    """OLLAMA_KEEP_ALIVE as Ollama's `keep_alive` takes it (#673): whole seconds
+    (`300`, `-1`) as a JSON number, since Ollama reads a string as a Go duration,
+    which needs a unit; a duration with units (`5m`, `1h30m`) as a string."""
+    value = settings.ollama_keep_alive
+    return int(value) if re.fullmatch(r"-?[0-9]+", value) else value
+
+
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
+    """The query vector for `text`: `/api/embed`, the endpoint and input Weaviate's
+    text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector), so it
+    is the unit-length vector Weaviate makes for the same string (#936): Weaviate
+    stores a document's vector for `content <text>` (the property name first) and
+    embeds a question bare, as its own `near_text` does. `/api/embeddings` returns
+    the model's raw vector, not unit length, which put `dot` and `l2-squared` scores
+    on another scale. An empty `embeddings` (an empty text) gives `[]`."""
+    # keep_alive only: the embedding model keeps its own context (num_ctx), as
+    # Weaviate's own embedding calls do (#673).
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(
-            f"{_BASE}/api/embeddings",
-            json={"model": settings.embed_model, "prompt": text},
+            f"{_BASE}/api/embed",
+            json={"model": settings.embed_model, "input": text,
+                  "keep_alive": keep_alive()},
         )
         resp.raise_for_status()
-        return resp.json()["embedding"]
+        embeddings = resp.json()["embeddings"]
+        return embeddings[0] if embeddings else []
 
 
 async def _chat(model: str, system: str, user: str) -> str:
@@ -5160,6 +5467,9 @@ async def _chat(model: str, system: str, user: str) -> str:
                     {"role": "user", "content": user},
                 ],
                 "stream": False,
+                # In the request, never on the server, which may be shared (#673).
+                "options": {"num_ctx": settings.ollama_num_ctx},
+                "keep_alive": keep_alive(),
             },
         )
         resp.raise_for_status()
@@ -5178,14 +5488,24 @@ async def build_chat(system: str, user: str) -> str:
     return await _chat(settings.build_model, system, user)
 
 
-def _tagged(model: str) -> str:
-    """`name:tag`, with `:latest` for a name without a tag (after its last `/`)."""
+def tagged(model: str) -> str:
+    """`name:tag`, with `:latest` for a name without a tag (after its last `/`): the
+    one tag rule for comparing model names with what Ollama lists (#673)."""
     return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
 def same_model(a: str, b: str) -> bool:
     """Whether two model names are one model: `x` and `x:latest` are."""
-    return _tagged(a) == _tagged(b)
+    return tagged(a) == tagged(b)
+
+
+def required_models() -> list[str]:
+    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    seen: list[str] = []
+    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+        if tagged(model) not in seen:
+            seen.append(tagged(model))
+    return seen
 
 
 @telemetry.traced("ollama.models")
@@ -5197,9 +5517,47 @@ async def list_models() -> set[str]:
         return {m["name"] for m in resp.json().get("models", [])}
 
 
+async def missing_models() -> list[str] | None:
+    """The required models Ollama doesn't list, tag-exact (#673), or None when it
+    can't be asked."""
+    try:
+        reported = {tagged(name) for name in await list_models()}
+    except Exception:                                 # noqa: BLE001
+        return None
+    return [model for model in required_models() if model not in reported]
+
+
+@telemetry.traced("ollama.version")
+async def version() -> str | None:
+    """The running Ollama's version (`GET /api/version`), or None (#673)."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{_BASE}/api/version")
+            resp.raise_for_status()
+            value = resp.json().get("version")
+            return value if isinstance(value, str) and value else None
+    except Exception:                                 # noqa: BLE001
+        return None
+
+
+@telemetry.traced("ollama.ps")
+async def loaded_models() -> list[dict]:
+    """What Ollama has loaded (`GET /api/ps`), for information only (#673).
+
+    The Ollama may be shared with other apps: nothing here, or anywhere in
+    rag-docker, unloads or changes another model."""
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.get(f"{_BASE}/api/ps")
+        resp.raise_for_status()
+        return [{key: m.get(key) for key in ("name", "size", "size_vram", "expires_at")}
+                for m in resp.json().get("models", []) if isinstance(m, dict)]
+
+
 @telemetry.traced("ollama.health")
-async def check_health() -> dict:
-    """`llm` is the answer model, `build_llm` the build model (#671)."""
+async def check_health(with_version: bool = True) -> dict:
+    """`llm` is the answer model, `build_llm` the build model (#671). A model is
+    present only when Ollama lists its exact `name:tag` (#673). `with_version`
+    adds `version` (`GET /api/version`), for /health/details."""
     answer, build = settings.answer_model, settings.build_model
     same = same_model(answer, build)
     start = time.monotonic()
@@ -5208,17 +5566,16 @@ async def check_health() -> dict:
             resp = await client.get(f"{_BASE}/api/tags")
             resp.raise_for_status()
             latency_ms = int((time.monotonic() - start) * 1000)
-            models = {m["name"].split(":")[0] for m in resp.json().get("models", [])}
+            models = {tagged(m["name"]) for m in resp.json().get("models", [])}
 
             def entry(model: str) -> dict:
-                ok = model.split(":")[0] in models
+                ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
             result = {"llm": entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
-            return result
     except Exception as exc:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
@@ -5227,7 +5584,64 @@ async def check_health() -> dict:
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
+            **({"version": None} if with_version else {}),
         }
+    # Information only: the version never decides the status (#673).
+    if with_version:
+        result["version"] = await version()
+    return result
+```
+
+### api/services/ollama_startup.py
+
+```python
+"""The start-up model check (#673): one log line per model Ollama doesn't have.
+
+Runs as a background task from the API's lifespan, so a slow or unreachable
+Ollama never delays the start. It only reads `/api/tags`; it never pulls.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from config import settings
+from services import ollama_client
+
+_log = logging.getLogger(__name__)
+_TIMEOUT = 10.0
+
+
+def missing_line(model: str) -> str:
+    """The log line for a missing `name:tag`, with the command for this mode."""
+    if settings.rag_external_ollama:
+        return f"Ollama model missing: {model}. On the Ollama host, run: ollama pull {model}"
+    return f"Ollama model missing: {model}. Run: docker compose exec ollama ollama pull {model}"
+
+
+def unreachable_line() -> str:
+    where = f"http://{settings.ollama_host}:{settings.ollama_port}"
+    if settings.rag_external_ollama:
+        return (f"Ollama at {where} could not be reached to check the models. "
+                "Run scripts/check-external-ollama.sh on the host.")
+    return f"Ollama at {where} could not be reached to check the models."
+
+
+async def log_missing_models() -> None:
+    try:
+        missing = await asyncio.wait_for(ollama_client.missing_models(), _TIMEOUT)
+    except asyncio.CancelledError:
+        raise
+    except Exception:                                 # noqa: BLE001 (a timeout included)
+        missing = None
+    try:
+        if missing is None:
+            _log.warning(unreachable_line())
+            return
+        for model in missing:
+            _log.warning(missing_line(model))
+    except Exception:                                 # noqa: BLE001
+        _log.exception("The start-up model check failed")
 ```
 
 ### api/services/chunker.py
@@ -6585,6 +6999,7 @@ import mimetypes
 import os
 import posixpath
 import shutil
+import struct
 import tempfile
 import time
 import uuid
@@ -6592,7 +7007,7 @@ import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from services import batch_write, collection_writes, jobstore
 from config import settings
@@ -7864,6 +8279,152 @@ def _declared_ratio_member(members: list[tuple[zipfile.ZipInfo, str | None]]) ->
     return None
 
 
+# The end-of-central-directory record and the ZIP64 records before it (#928),
+# and one central directory file header (#947).
+_EOCD = struct.Struct("<4s4H2LH")          # 22 bytes, signature PK\x05\x06
+_ZIP64_LOCATOR = struct.Struct("<4sLQL")   # 20 bytes, signature PK\x06\x07
+_ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")  # 56 bytes, signature PK\x06\x06
+_CENTRAL_HEADER = struct.Struct("<4s24x3H12x")  # 46 bytes, signature PK\x01\x02
+_MAX_ZIP_COMMENT = 0xFFFF
+
+
+class _ZipDirectory(NamedTuple):
+    """What a ZIP's end record says about its central directory (#928, #947)."""
+    entries: int  # the entry total it declares
+    start: int    # where zipfile reads the directory from (its start_dir)
+    size: int     # the directory's size in bytes
+
+
+class _BadDirectory(Exception):
+    """A ZIP's end record was found, but its ZIP64 records don't hold together."""
+
+
+def _zip_directory(path: Path) -> _ZipDirectory | None:
+    """Where a ZIP's central directory is and the entry total it declares,
+    read from the ZIP's end only (#928, #947), or None.
+
+    Finds the end-of-central-directory record as zipfile does: the last 22
+    bytes when the archive has no comment, otherwise the last occurrence of
+    its signature in the last 22 + 65,535 bytes. When a ZIP64 locator comes
+    just before it, the ZIP64 record's total, size and offset are used,
+    whatever the end record's fields say. The directory starts where zipfile
+    starts reading it: its size before the end record, or before the ZIP64
+    record, so data prepended to the archive is allowed for. The central
+    directory itself is never read.
+
+    The plain end record's directory offset field isn't read: zipfile takes
+    a gap between it and the directory's start as data prepended to the
+    archive, so a wrong offset can't be told from that here. zipfile's
+    member reads refuse it as ARCHIVE_UNREADABLE (#976;
+    test_a_directory_offset_that_doesnt_match_the_file_is_unreadable,
+    test_a_wrong_offset_doesnt_hide_an_understated_count).
+
+    None when there is no such record or the file can't be read: zipfile then
+    decides, as before. _BadDirectory when the record is there but its ZIP64
+    locator or record doesn't hold together, which zipfile refuses too.
+    """
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            if size < _EOCD.size:
+                return None
+            f.seek(size - _EOCD.size)
+            record = f.read(_EOCD.size)
+            if record[:4] == b"PK\x05\x06" and record[-2:] == b"\x00\x00":
+                pos = size - _EOCD.size
+            else:
+                # An archive comment follows the record.
+                start = max(size - _EOCD.size - _MAX_ZIP_COMMENT, 0)
+                f.seek(start)
+                tail = f.read(size - start)
+                found = tail.rfind(b"PK\x05\x06")
+                if found < 0 or len(tail) - found < _EOCD.size:
+                    return None
+                pos = start + found
+                record = tail[found:found + _EOCD.size]
+            _, _, _, _, total, dir_size, _, _ = _EOCD.unpack(record)
+            plain = _ZipDirectory(total, pos - dir_size, dir_size)
+
+            if pos < _ZIP64_LOCATOR.size:
+                return plain
+            f.seek(pos - _ZIP64_LOCATOR.size)
+            locator = f.read(_ZIP64_LOCATOR.size)
+            if locator[:4] != b"PK\x06\x07":
+                return plain
+            _, disk, reloff, disks = _ZIP64_LOCATOR.unpack(locator)
+            if disk != 0 or disks > 1:
+                raise _BadDirectory
+            # Where the ZIP64 record sits when nothing comes between it and
+            # the locator.
+            place = pos - _ZIP64_LOCATOR.size - _ZIP64_EOCD.size
+            if reloff > place:
+                raise _BadDirectory
+            f.seek(reloff)
+            data = f.read(_ZIP64_EOCD.size)
+            extra = place - reloff
+            if data[:4] != b"PK\x06\x06" and reloff != place:
+                # Data prepended to the archive shifts every offset.
+                f.seek(place)
+                data = f.read(_ZIP64_EOCD.size)
+                extra = 0
+            if len(data) != _ZIP64_EOCD.size or data[:4] != b"PK\x06\x06":
+                raise _BadDirectory
+            (_, record_size, _, _, _, _, _, entries, dir_size,
+             dir_offset) = _ZIP64_EOCD.unpack(data)
+            if (dir_offset + dir_size != reloff
+                    or record_size + 12 != _ZIP64_EOCD.size + extra):
+                raise _BadDirectory
+            # The ZIP64 record's own position: at reloff, or at its place
+            # when data is prepended.
+            return _ZipDirectory(entries, place - extra - dir_size, dir_size)
+    except OSError:
+        return None
+
+
+def _counted_entries(path: Path, directory: _ZipDirectory, limit: int) -> int:
+    """The central directory's entries, counted as zipfile would load them,
+    stopping at the first one past limit (#947).
+
+    Walks the file headers from the directory's start as zipfile's own loop
+    does, while the bytes used are fewer than the directory's size, holding
+    one 46-byte header at a time and skipping its name, extra field and
+    comment by their lengths. So at most limit + 1 headers are read, however
+    many the directory holds or its record declares. A header that doesn't
+    fit in what is left of the directory, or has the wrong signature, is
+    damage: the count so far is returned and zipfile decides, as it does
+    when the file can't be read.
+    """
+    count = used = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(directory.start)
+            while used < directory.size and count <= limit:
+                if directory.size - used < _CENTRAL_HEADER.size:
+                    break
+                header = f.read(_CENTRAL_HEADER.size)
+                if len(header) != _CENTRAL_HEADER.size:
+                    break
+                signature, name, extra, comment = _CENTRAL_HEADER.unpack(header)
+                if signature != b"PK\x01\x02":
+                    break
+                count += 1
+                skip = name + extra + comment
+                used += _CENTRAL_HEADER.size + skip
+                f.seek(skip, 1)
+    except OSError:
+        pass
+    return count
+
+
+def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
+    return _rejected(
+        "ARCHIVE_UNREADABLE",
+        f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
+        f"It may be truncated (for example an incomplete download or copy) or corrupt. "
+        f"{remedy}",
+        safe_name)
+
+
 def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
@@ -7879,31 +8440,58 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     in a worker thread: it can take seconds, and on the event loop it stalled
     every other request.
 
-    Before that, a ZIP with more than max_zip_members entries is refused (#28).
+    Before that, a ZIP with more than max_zip_members entries is refused (#28),
+    three times. First on its declared entry count, before zipfile opens it
+    and loads its central directory (#928). Then, still before zipfile opens
+    it, on the directory's own file headers, counted where zipfile would read
+    them and only until the count passes the cap, so a ZIP whose declared
+    entry count understates its entries is refused without the directory
+    being loaded either; a directory whose location doesn't fit the file is
+    refused as damaged (#947). Last, as a backstop, on the entries zipfile
+    loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
     a damaged one refuses the zip, but are never extracted: they are listed in
     skipped (#28).
+
+    This is the only reader of uploaded ZIPs: ingest and document preparation
+    both reach it through stage_uploads (#928).
     """
     remedy = "Re-create the zip and upload it again."
+    # The entry count, before zipfile loads the central directory, so an
+    # oversized list is refused without that memory. No end record (None):
+    # zipfile decides below, as before.
+    try:
+        directory = _zip_directory(dest)
+    except _BadDirectory:
+        raise _unreadable(safe_name, remedy) from None
+    if directory is not None:
+        # The declared entry count (#928).
+        if directory.entries > settings.max_zip_members:
+            raise _too_many_members(safe_name, directory.entries)
+        # A directory that would start before the file's first byte (#947).
+        if directory.start < 0:
+            raise _unreadable(safe_name, remedy)
+        # The directory's own headers, which the declared entry count may
+        # understate, counted only until they pass the cap (#947).
+        counted = _counted_entries(dest, directory, settings.max_zip_members)
+        if counted > settings.max_zip_members:
+            raise _too_many_members(safe_name, counted)
     try:
         archive = zipfile.ZipFile(dest, "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         # ValueError: a member name flagged UTF-8 that isn't valid UTF-8 raises
         # UnicodeDecodeError while the directory is read. The archive can't be
         # read, and the codec's text is not sent (#657).
-        raise _rejected(
-            "ARCHIVE_UNREADABLE",
-            f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
-            f"It may be truncated (for example an incomplete download or copy) or corrupt. "
-            f"{remedy}",
-            safe_name) from exc
+        raise _unreadable(safe_name, remedy) from exc
 
     with archive as z:
         entries = z.infolist()
         # Every entry counts, folders and members that are never extracted
-        # included, before anything is read (#28).
+        # included, before anything is read (#28). Checked again here, as a
+        # backstop: zipfile loads every entry the central directory holds, and
+        # the count above already stopped at the cap (#928, #947).
         if len(entries) > settings.max_zip_members:
             raise _too_many_members(safe_name, len(entries))
 
@@ -10407,6 +10995,7 @@ from models.schemas import SessionResponse, SessionValidity
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 from services.collection_writes import aliases, end_job, register_job
+from services.folder_sync import sync_folder as _sync_directory  # shared helper (#488)
 
 GS_SYSTEM = (
     "You are creating evaluation data for a RAG system. Given a text chunk, generate one question "
@@ -10465,6 +11054,7 @@ def _now_iso() -> str:
 
 
 _ROLLBACK_FAILED_MESSAGE = "A stale marker from an aborted collection replacement could not be removed, so the session stays historical. Check local storage."
+_ROLLBACK_UNTIL_RESTART_MESSAGE = "A stale marker from an aborted collection replacement could not be rolled back, so the session is treated as historical only until restart. Check local storage."
 # Rollback bookkeeping for an aborted durable marking (#275): a field the
 # session didn't have, a pending marker the call didn't touch, and a pending
 # marker whose earlier content couldn't be read.
@@ -10589,14 +11179,6 @@ def _record_issue(path: Path, code: str, message: str | None = None) -> None:
     _diagnostics[str(path)] = {"filename": filename, "code": code, "message": message or messages[code]}
     if changed:
         log.error("Session persistence issue %s for %s", code, path.name)
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _replace_durably(path: Path, payload: str) -> None:
@@ -11051,7 +11633,19 @@ def _roll_back_markers(undo: list[dict]) -> None:
                     continue
                 log.exception("Could not roll back the stale marker of session %s", session_id)
                 if _diagnostics.get(str(key), {}).get("code", "SESSION_WRITE_FAILED") == "SESSION_WRITE_FAILED":
-                    _record_issue(key, "SESSION_WRITE_FAILED", _ROLLBACK_FAILED_MESSAGE)
+                    # Neither of this call's writes reached disk, so the marker
+                    # lives only in memory until restart (#571).
+                    # `not file_written` is defensive: an uncertain-durability
+                    # marking write records its own diagnostic, so the guard
+                    # above skips this message. It matters only if a concurrent
+                    # write for this session changed that diagnostic before the
+                    # rollback; the session file then holds the marker, so the
+                    # session stays historical across restart and the
+                    # rollback-failed message is the right one.
+                    until_restart = (entry["marker"] is _UNKNOWN and not entry["file_written"]
+                                     and not entry.get("marker_saved", True))
+                    _record_issue(key, "SESSION_WRITE_FAILED",
+                                  _ROLLBACK_UNTIL_RESTART_MESSAGE if until_restart else _ROLLBACK_FAILED_MESSAGE)
 
 
 def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: bool = False,
@@ -11100,6 +11694,7 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             # completed delete/rebuild cannot export this session as a current
             # baseline. A pending marker carries it across restart; a later
             # successful session write persists it and removes the pending marker.
+            entry = None
             if undo is not None:
                 try:
                     earlier_marker = _pending_marker_text(session["session_id"])
@@ -11107,8 +11702,9 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
                     earlier_marker = _UNKNOWN
                 # An uncertain-durability write did replace the session file.
                 replaced = isinstance(exc, GoldStandardError) and exc.code == "SESSION_DURABILITY_UNCERTAIN"
-                undo.append({"session_id": session["session_id"], "previous": previous,
-                             "file_written": replaced, "marker": earlier_marker})
+                entry = {"session_id": session["session_id"], "previous": previous,
+                         "file_written": replaced, "marker": earlier_marker}
+                undo.append(entry)
             with _state_lock:
                 current = _sessions.get(session["session_id"])
                 if current is not None:
@@ -11119,6 +11715,8 @@ def _flag_sessions(collection: str, flag: str, reason: str, *, require_durable: 
             log.exception("Could not durably mark session %s %s", session["session_id"], flag)
             saved = _write_pending_marker(session["session_id"],
                                           {flag: True, f"{flag}_reason": reason, f"{flag}_at": now})
+            if entry is not None:
+                entry["marker_saved"] = saved
             with _state_lock:
                 key = _session_key(session["session_id"])
                 # An uncertain-durability report keeps its own wording.
@@ -13691,6 +14289,7 @@ from pathlib import Path
 
 from config import settings
 from services import audit
+from services.folder_sync import sync_folder as _sync_dir  # shared helper (#488)
 
 _log = logging.getLogger(__name__)
 
@@ -14089,14 +14688,6 @@ def _read_record(path: Path) -> dict:
     if "job_id" in data and data["job_id"] != path.stem:
         raise ValueError("its job_id doesn't match its name")
     return data
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 ```
 
 ### api/services/job_lists.py
@@ -14503,8 +15094,23 @@ async def start_export_job(collection: str, include_models: bool = False,
     # to_thread keeps the blocking Weaviate iteration off the event loop, so an
     # export does not stall the API: queries and other collections carry on, and
     # only guarded writes to this collection wait for it (spec §6.1, #509).
-    task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_worker), job_id, collection,
-                                                 include_models, passphrase, encryption))
+    # The task marks itself when its coroutine first runs, before it hands the
+    # worker to the executor (#926). A task that ends unmarked was cancelled
+    # before its first step: its worker can never run, so its job needs no
+    # _abandoned entry. A marked task whose worker hasn't started keeps one, so
+    # a worker whose thread starts late finds its job settled (#529). An entry
+    # can still stay when a marked task's queued executor item is cancelled
+    # before a thread runs it, or when to_thread itself raises (as at executor
+    # shutdown): the worker never comes to clear it. Set and read on the loop.
+    submitted = False
+
+    async def _submit() -> None:
+        nonlocal submitted
+        submitted = True
+        await asyncio.to_thread(telemetry.admitted(_worker), job_id, collection,
+                                include_models, passphrase, encryption)
+
+    task = asyncio.create_task(_submit())
 
     def _done(task: asyncio.Task) -> None:
         # _run ends the registration first; this also covers a task that never
@@ -14517,18 +15123,27 @@ async def start_export_job(collection: str, include_models: bool = False,
                 # The worker ran, or is running: it settles its own job.
                 _started.discard(job_id)
                 return
-            _abandoned.add(job_id)
+            if submitted:
+                _abandoned.add(job_id)
             if _active.get(collection) == job_id:
                 del _active[collection]
-        _log.warning("Export of %r cancelled before it started", collection)
+        # Retrieving the exception keeps asyncio from reporting it again; the
+        # warning carries its traceback instead (#926).
+        exc = None if task.cancelled() else task.exception()
+        if exc is None:
+            _log.warning("Export of %r cancelled before it started", collection)
+        else:
+            _log.warning("Export of %r failed before it started", collection, exc_info=exc)
         job = _jobs.get(job_id)
         # This write stays on the event loop, as ingest's done callback's does
         # (#309): a done callback is synchronous and saves one small record.
-        # error_code stays null, as for a build that is cancelled (#529).
+        # error_code stays null, as for a build that is cancelled (#529); an
+        # error other than a cancellation records its own type and message, as
+        # _run records an unexpected failure (#926).
         if job is not None and job.get("status") not in jobstore.TERMINAL:
-            name = "CancelledError" if task.cancelled() else type(task.exception()).__name__
-            job.update(status="failed", error=f"{name}: the export was cancelled before it "
-                       "finished. Start the export again.")
+            error = ("CancelledError: the export was cancelled before it finished. "
+                     "Start the export again." if exc is None else f"{type(exc).__name__}: {exc}")
+            job.update(status="failed", error=error)
 
     task.add_done_callback(_done)
     return job_id
@@ -15011,6 +15626,14 @@ _active: set[str] = set()
 # imports never build, mark or clean up one collection at once (#391).
 _targets: dict[str, str] = {}
 _lock = threading.Lock()
+# A cancelled import's error (#871); its code is IMPORT_FAILED, as for an
+# unexpected failure.
+_CANCELLED = ("CancelledError: the import was cancelled before it finished. "
+              "Start the import again.")
+# Import workers that have started, and jobs settled before their worker
+# could start (#871): whichever comes first wins, under _lock.
+_started: set[str] = set()
+_abandoned: set[str] = set()
 
 # Weaviate capitalises the first character of a collection name and rejects
 # anything outside [A-Za-z0-9_]. Both were confirmed against the live server.
@@ -15392,12 +16015,18 @@ def _ollama_reports(model: str) -> bool | None:
     missing would send the user to pull one they may already have.
     """
     from services import ollama_client
-    want = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
+    want = ollama_client.tagged(model)
     try:
         return want in asyncio.run(ollama_client.list_models())
     except Exception as exc:                      # noqa: BLE001
         _log.warning("Could not list Ollama models: %s", exc)
         return None
+
+
+# A model tag split_ref() refuses because the startup sweep would take it for an
+# interrupted install's temporary manifest copy (#982); worded on its own (#992).
+_TEMP_TAG = ("tag has the shape of an interrupted install's temporary copy "
+             "(<tag>.<8 characters>.partial)")
 
 
 def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
@@ -15408,9 +16037,12 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     Absent, bundled       -> install, then verify Ollama actually reports it.
     Absent, unbundled     -> EMBEDDING_MODEL_MISSING.
     Namespaced name       -> ask Ollama; it can't be checked or installed here.
+    Temporary-copy tag    -> the same, worded as such: use another tag (#992).
     The LLM is this instance's answer model; the build model is neither checked
     nor installed (#671).
     """
+    if settings.rag_external_ollama:
+        return _ensure_models_external(pkg, manifest)
     notes: list[str] = []
     if not model_bundle.store_available():
         # Nothing can be installed or checked; say so rather than guess.
@@ -15429,27 +16061,55 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
             # `user/model` and the like have no path in the store layout that
             # bundles use. Refusing every import over the name would block
             # packages that don't bundle models at all, so defer to Ollama.
+            temp = model_bundle.has_temporary_copy_tag(model)
             reported = _ollama_reports(model)
             if reported:
+                if temp:
+                    notes.append(f"model '{model}' reported by Ollama; its {_TEMP_TAG}, "
+                                 "so its files weren't checked: use another tag for it")
+                    continue
                 notes.append(f"model '{model}' reported by Ollama; a namespaced "
                              "model's files can't be checked, so they weren't")
                 continue
             if reported is None:
                 if not required:
+                    if temp:
+                        notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
+                                     f"reached to confirm it is there; its {_TEMP_TAG}: "
+                                     "use another tag for it")
+                        continue
                     notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
                                  "reached to confirm it is there")
                     continue
+                if temp:
+                    raise PackageError(
+                        "IMPORT_FAILED",
+                        f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
+                        f"there. Its {_TEMP_TAG}: use another tag for it. Check that the "
+                        f"ollama service is running, then import again.",
+                        {"model": model})
                 raise PackageError(
                     "IMPORT_FAILED",
                     f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
                     f"there. A namespaced model can only be checked through Ollama. "
                     f"Check that the ollama service is running, then import again.",
                     {"model": model})
+            if not required and temp:
+                notes.append(f"model '{model}' is absent; its {_TEMP_TAG}, which can't be "
+                             "installed from a package: use another tag for it before querying")
+                continue
             if not required:
                 notes.append(f"model '{model}' is absent; a namespaced model can't be "
                              "installed from a package, so pull it before querying")
                 continue
             pkg_model = (manifest.get("embedding") or {}).get("model")
+            if temp:
+                raise PackageError(
+                    "EMBEDDING_MODEL_MISSING",
+                    f"This instance does not have the embedding model '{model}'. Its "
+                    f"{_TEMP_TAG}, which can't be installed from a package. Use another "
+                    f"tag for it.",
+                    {"model": model, "package_model": pkg_model, "bundled": bundled})
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING",
                 f"This instance does not have the embedding model '{model}'. It is "
@@ -15512,6 +16172,51 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
                 f"Installed '{ref}' from the package but Ollama does not report it.",
                 {"model": name})
         notes.append(f"model '{ref}' installed from the package")
+    return notes
+
+
+def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
+    """Spec §6.3 with an external Ollama (#673): check, never install.
+
+    The models are asked of the external Ollama (`/api/tags`, tag-exact); no
+    model store is read or written, and models a package bundles are left in it.
+    The embedding model decides the import; the answer model is a note.
+    """
+    from services import ollama_client
+    notes: list[str] = []
+    try:
+        bundled = model_bundle.bundled_models(pkg, manifest)
+    except OSError:
+        bundled = []
+    if bundled:
+        notes.append("the package bundles models; with an external Ollama they are not installed")
+    embed_ref = ollama_client.tagged(settings.embed_model)
+    reported = _ollama_reports(settings.embed_model)
+    if reported is None:
+        raise PackageError(
+            "IMPORT_FAILED",
+            f"Couldn't reach the external Ollama to confirm the embedding model "
+            f"'{embed_ref}' is there. Run scripts/check-external-ollama.sh, then import again.",
+            {"model": embed_ref})
+    if not reported:
+        pkg_model = (manifest.get("embedding") or {}).get("model")
+        raise PackageError(
+            "EMBEDDING_MODEL_MISSING",
+            f"This instance uses an external Ollama, which does not have the embedding "
+            f"model '{embed_ref}'. On the Ollama host, run `ollama pull {embed_ref}`, "
+            f"then import again.",
+            {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
+    notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    answer_ref = ollama_client.tagged(settings.answer_model)
+    answer = _ollama_reports(settings.answer_model)
+    if answer is None:
+        notes.append(f"model '{answer_ref}' wasn't checked: the external Ollama couldn't "
+                     "be reached to confirm it is there")
+    elif answer:
+        notes.append(f"model '{answer_ref}' reported by the external Ollama")
+    else:
+        notes.append(f"model '{answer_ref}' is absent from the external Ollama; pull it "
+                     f"there with `ollama pull {answer_ref}` before querying")
     return notes
 
 
@@ -15783,11 +16488,16 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
     _create_from_package(target, pkg, instance)
     try:
         return _insert_chunks(target, pkg, manifest, progress)
-    except Exception as original:
-        # Spec §6.5: a failure part-way leaves no partial collection.
+    except (Exception, asyncio.CancelledError) as original:
+        # Spec §6.5: a failure part-way leaves no partial collection, and so does
+        # a cancellation (#871).
         try:
             telemetry.call("weaviate.delete", wc.get_client().collections.delete, target)
         except Exception as cleanup:
+            if isinstance(original, asyncio.CancelledError):
+                # Re-raised as it is: _run finds the target still there and
+                # keeps its marker for the startup sweep.
+                raise original
             raise PackageError("IMPORT_FAILED", f"{type(original).__name__}: {original}; "
                                f"partial target cleanup failed ({cleanup})",
                                {"collection": target, "cleanup_pending": True}) from original
@@ -16013,6 +16723,23 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                             f"'{temp_collection}'.")
             job["error_detail"] = {"recovered_as": temp_collection,
                                    "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+    except asyncio.CancelledError:
+        # A cancellation still ends the job (#871), with the code of an
+        # unexpected failure. _build removed a partial target; one it could not
+        # remove (or that Weaviate can't confirm gone) keeps its marker for the
+        # startup sweep. A retained replace copy is reported as on the failure
+        # paths. Re-raised so it propagates; `traced` records the outcome.
+        detail: dict = {}
+        if marked and not built and exists_fail_closed(marked):
+            detail.update(collection=marked, cleanup_pending=True)
+        error = _CANCELLED
+        if staged and temp_collection:
+            error += f" The imported data is available as '{temp_collection}'."
+            detail.update(recovered_as=temp_collection,
+                          sidecar_snapshots=collection_recovery.sidecar_reference(ownership))
+        finish(status="failed", error_code="IMPORT_FAILED", error=error,
+               error_detail=detail or None)
+        raise
     finally:
         # A handled failure already removed the partial collection, so the
         # marker has nothing left to describe. Only a hard kill leaves one
@@ -16049,6 +16776,47 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         with _lock:
             _active.discard(_package_key(filename))
         _release_targets(job_id)
+
+
+def _worker(job_id: str, filename: str, on_conflict: str, passphrase: str | None = None,
+            identity: "age_stream.Identity | None" = None) -> None:
+    """The import task's worker: runs `_run` unless the task has already settled
+    the job, because it ended before this worker could start (#871)."""
+    with _lock:
+        if job_id in _abandoned:
+            _abandoned.discard(job_id)
+            return
+        _started.add(job_id)
+    if identity is not None:
+        _run(job_id, filename, on_conflict, None, identity)
+    else:
+        _run(job_id, filename, on_conflict, passphrase)
+
+
+def _settle_unstarted(job_id: str, name: str, task: asyncio.Task) -> None:
+    """A done callback: settles a job whose task ended before its worker could
+    start (#871), freeing the package claim before the status turns terminal,
+    so a client that sees it fail can import or download the package again. A
+    cancelled task reads the cancelled message; one that ended with another
+    error reads that error's type and message, and the warning carries its
+    traceback (#932). A worker that started settles its own job."""
+    with _lock:
+        if job_id in _started:
+            _started.discard(job_id)
+            return
+        _abandoned.add(job_id)
+        _active.discard(name)
+    # Retrieving the exception keeps asyncio from reporting it again (#932).
+    exc = None if task.cancelled() else task.exception()
+    if exc is None:
+        _log.warning("Import of %r cancelled before it started", name)
+    else:
+        _log.warning("Import of %r failed before it started", name, exc_info=exc)
+    job = _jobs.get(job_id)
+    # A small write on the event loop, as ingest's done callback makes (#309).
+    if job is not None and job.get("status") not in jobstore.TERMINAL:
+        job.update(status="failed", error_code="IMPORT_FAILED",
+                   error=_CANCELLED if exc is None else f"{type(exc).__name__}: {exc}")
 
 
 def package_kind(name: str) -> str | None:
@@ -16144,11 +16912,13 @@ async def start_import_job(filename: str, on_conflict: str, passphrase: str | No
         _release_package(name)
         raise
     if identity is not None:
-        asyncio.create_task(asyncio.to_thread(telemetry.admitted(_run), job_id, filename, on_conflict,
-                                              None, identity))
+        task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_worker), job_id, filename,
+                                                     on_conflict, None, identity))
     else:
-        asyncio.create_task(asyncio.to_thread(telemetry.admitted(_run), job_id, filename, on_conflict,
-                                              passphrase))
+        task = asyncio.create_task(asyncio.to_thread(telemetry.admitted(_worker), job_id, filename,
+                                                     on_conflict, passphrase))
+    # A task cancelled before its worker starts still ends its job (#871).
+    task.add_done_callback(lambda done: _settle_unstarted(job_id, name, done))
     return job_id
 ```
 
@@ -16183,6 +16953,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import logging
 from pathlib import Path
@@ -16197,6 +16968,13 @@ DEFAULT_TAG = "latest"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _READ_SIZE = 1024 * 1024
+# The name _publish() gives a blob's temporary copy: the blob's name, a dot,
+# mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
+_BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
+# The name _publish() gives a manifest's temporary copy, beside the manifest in
+# its model's folder: the tag (a _COMPONENT), a dot, the same 8 characters, then
+# ".partial" (#969).
+_MANIFEST_PARTIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -16209,6 +16987,11 @@ def split_ref(model: str) -> tuple[str, str]:
     tag = tag or DEFAULT_TAG
     if not _COMPONENT.fullmatch(name) or not _COMPONENT.fullmatch(tag):
         raise ValueError("Model name and tag must be simple path components")
+    # The startup sweep removes a manifest with such a name as a killed install's
+    # temporary copy, so a model under that tag would be uninstalled (#982).
+    if _MANIFEST_PARTIAL.fullmatch(tag):
+        raise ValueError("Model tag has the shape of an interrupted install's temporary "
+                         "copy (<tag>.<8 characters>.partial)")
     return name, tag
 
 
@@ -16230,7 +17013,13 @@ def blob_path(digest: str) -> Path:
 
 
 def store_available() -> bool:
-    """False when the model store is not mounted, e.g. an older compose file."""
+    """False when the model store is not mounted, e.g. an older compose file.
+
+    Always False with an external Ollama (#673): its models are its own, and
+    rag-docker never reads or writes a model store it doesn't run, whatever is
+    mounted."""
+    if settings.rag_external_ollama:
+        return False
     return _root().is_dir()
 
 
@@ -16287,6 +17076,17 @@ def supports_name(model: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def has_temporary_copy_tag(model: str) -> bool:
+    """Whether split_ref() refuses the model for its tag's shape alone.
+
+    Its name is a simple component and its tag has the shape of an interrupted
+    install's temporary manifest copy (<tag>.<8 characters>.partial, #982). The
+    importer words that refusal on its own rather than as a namespaced model (#992).
+    """
+    name, _, tag = model.partition(":")
+    return bool(_COMPONENT.fullmatch(name) and _MANIFEST_PARTIAL.fullmatch(tag or DEFAULT_TAG))
 
 
 def installed_state(model: str) -> str:
@@ -16420,6 +17220,74 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
             os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _remove_partial(entry: Path, pattern: re.Pattern) -> int | None:
+    """Remove `entry` when its name is `pattern` and it is a regular file.
+
+    Returns its size, or None when it was kept: another name, not a regular
+    file (a link is never followed), or a removal that failed (logged)."""
+    if not pattern.fullmatch(entry.name):
+        return None
+    try:
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        entry.unlink()
+    except OSError:
+        _log.exception("Could not remove %s", entry)
+        return None
+    return info.st_size
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the temporary copies that installs killed before publishing left.
+
+    A hard kill skips `_publish()`'s cleanup. It leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder (#945), or a small
+    `<tag>.<random>.partial` beside the manifest in a model's folder under
+    `manifests/registry.ollama.ai/library/` (#969). Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
+    names at the top of those folders, only regular files, and never through a
+    link; real blobs and manifests, Ollama's other files, other registries and
+    namespaces, and anything in a sub-folder are kept. rag-docker refuses a tag
+    spelled like a temporary name (split_ref, #982), so it never installs a
+    manifest this would remove; one Ollama itself wrote under such a tag would
+    still be removed. Nothing is read or removed with an external Ollama or an
+    unmounted store, and a missing folder is not created. A linked blobs or
+    manifests folder is refused (ValueError) before anything is removed, and a
+    linked model folder is not entered. A model folder that can't be read is
+    logged and skipped, and the others are still swept (#982).
+    """
+    removed: list[str] = []
+    if not store_available():
+        return removed
+    blobs = _contained(_root(), "blobs")
+    library = _contained(_root(), "manifests", REGISTRY, NAMESPACE)
+    if blobs.is_dir():
+        for entry in sorted(blobs.iterdir()):
+            size = _remove_partial(entry, _BLOB_PARTIAL)
+            if size is not None:
+                removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
+    if library.is_dir():
+        try:
+            folders = sorted(library.iterdir())
+        except OSError:
+            _log.exception("Could not list %s", library)
+            folders = []
+        for folder in folders:
+            try:
+                if not stat.S_ISDIR(folder.lstat().st_mode):
+                    continue
+                entries = sorted(folder.iterdir())
+            except OSError:
+                _log.exception("Could not list %s", folder)
+                continue
+            for entry in entries:
+                size = _remove_partial(entry, _MANIFEST_PARTIAL)
+                if size is not None:
+                    removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
+    return removed
 
 
 def install_model(pkg: Path, model: str, package_manifest=None) -> None:
@@ -17450,6 +18318,16 @@ def memory_info(recommended_gb: float) -> dict:
             "Docker Desktop -> Settings -> Resources -> Memory."
         )
     return info
+
+
+def external_memory_info() -> dict:
+    """The memory report with an external Ollama (#673): the LLM isn't in Docker,
+    so there is no recommendation to compare Docker's memory with."""
+    return {
+        "status": "external",
+        "note": ("The LLM runs in the external Ollama, outside Docker, so Docker's "
+                 "memory isn't compared with RECOMMENDED_MEMORY_GB."),
+    }
 ```
 
 ### api/routers/health.py
@@ -17476,8 +18354,12 @@ router = APIRouter()
 # AI Engineers the full report, with the same 200/503 rule.
 
 
-async def _report() -> tuple[bool, dict]:
-    """Whether every dependency is ok, and the full report."""
+async def _report(details: bool = True) -> tuple[bool, dict]:
+    """Whether every dependency is ok, and the full report.
+
+    `details` False is the public route's: it leaves out the reads that only
+    inform (the Ollama version and, with an external Ollama, what it has
+    loaded), so the container healthcheck waits on nothing it doesn't use (#673)."""
     results = {}
     overall_ok = True
 
@@ -17497,7 +18379,7 @@ async def _report() -> tuple[bool, dict]:
     if not ok:
         overall_ok = False
 
-    ollama_result = await ollama.check_health()
+    ollama_result = await ollama.check_health(with_version=details)
     results["ollama"] = ollama_result
     # `same_model` is a flag, not a service: it never decides the status (#671).
     if any(v["status"] != "ok" for v in ollama_result.values() if isinstance(v, dict)):
@@ -17508,6 +18390,17 @@ async def _report() -> tuple[bool, dict]:
     # requests; failing the endpoint would mark the api container unhealthy and
     # take the whole stack down over a tuning warning.
     resources = {"memory": system_info.memory_info(settings.recommended_memory_gb)}
+    if settings.rag_external_ollama and details:
+        # The LLM runs in the external Ollama, outside Docker, so Docker's memory
+        # isn't compared with the recommendation; what that Ollama has loaded,
+        # other apps' models included, is reported and never acted on (#673).
+        resources = {"memory": system_info.external_memory_info()}
+        try:
+            resources["ollama_loaded"] = await ollama.loaded_models()
+        except Exception:                             # noqa: BLE001
+            resources["ollama_loaded"] = None
+            resources["ollama_loaded_note"] = (
+                "Couldn't read what the external Ollama has loaded (/api/ps).")
 
     return overall_ok, {
         "status": "ok" if overall_ok else "degraded",
@@ -17518,7 +18411,7 @@ async def _report() -> tuple[bool, dict]:
 
 @router.get("/health")
 async def health_check():
-    overall_ok, _ = await _report()
+    overall_ok, _ = await _report(details=False)
     return JSONResponse(status_code=200 if overall_ok else 503,
                         content={"status": "ok" if overall_ok else "degraded"})
 
@@ -17613,6 +18506,7 @@ from models.schemas import (
 from services import audit
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
+from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
 from utils import api_error, collection_check_unavailable
 
 router = APIRouter(prefix="/collections")
@@ -17651,15 +18545,6 @@ def _load_registry() -> dict:
     if not isinstance(reg, dict):
         raise _RegistryUnreadable(f"{p} isn't a JSON object")
     return reg
-
-
-def _sync_folder(path: Path) -> None:
-    """fsync a folder, so a rename into it survives a power loss (#445)."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _save_registry(reg: dict) -> None:
@@ -18675,6 +19560,13 @@ async def start_export(body: ExportRequest, request: Request = None):
         return api_error(400, "ENCRYPTION_REQUIRED",
                          "LAN mode exports only encrypted packages: use a new key (the default) "
                          "or a passphrase.")
+    # With an external Ollama rag-docker reads no model store, so it has no
+    # model files to put in a package (#673).
+    if settings.rag_external_ollama and body.include_models:
+        return api_error(400, "MODELS_NOT_EXPORTABLE",
+                         "This instance uses an external Ollama, whose model files rag-docker "
+                         "doesn't read. Export without models, and pull the models on the "
+                         "machine that imports the package.")
     # A collection the caller may not use answers as one that doesn't exist (#606).
     if not await access.check(request, body.collection):
         return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{body.collection}' not found.")
@@ -24235,6 +25127,7 @@ async def lifespan(app: FastAPI):
     app.state.telemetry = runtime
     flusher = None
     sweeper = None
+    checker = None
     try:
         import logging
         from services import goldstandard, metrics
@@ -24250,6 +25143,18 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(collection_routes.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted collection registry writes failed")
+        # Settings saves a crash interrupted leave temporary files beside the
+        # saved settings (#488). Each folder's sweep failing is logged alone.
+        try:
+            from services import ingest_config
+            await asyncio.to_thread(ingest_config.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted ingest settings writes failed")
+        try:
+            from services import retrieval_config
+            await asyncio.to_thread(retrieval_config.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted retrieval settings writes failed")
         try:
             from services import sources
             await asyncio.to_thread(sources.remove_interrupted_saves)
@@ -24284,6 +25189,16 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
+        # A killed bundled-model install's blob copies and manifest copy, in the
+        # Ollama store (#945, #969).
+        try:
+            from services import model_bundle
+            copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
+            if copies:
+                log.warning("Removed %d copy(ies) left in the Ollama model store by an "
+                            "interrupted model install: %s", len(copies), ", ".join(copies))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted model installs failed")
         # Job records survive a restart (#23). After the sweeps, so a job interrupted
         # mid-import is reported failed and its half-built collection already swept.
         # No worker from the previous process is alive, so any job still queued or
@@ -24326,11 +25241,17 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        # One line per model Ollama doesn't have, with the exact pull command
+        # (#673); in the background, so an unreachable Ollama doesn't delay start.
+        from services import ollama_startup
+        checker = asyncio.create_task(ollama_startup.log_missing_models())
         yield
     finally:
         try:
             if sweeper is not None:
                 sweeper.cancel()
+            if checker is not None:
+                checker.cancel()
             if flusher is not None:
                 flusher.cancel()
                 from services import audit
@@ -25466,15 +26387,22 @@ export interface HealthResult {
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean
+      // The running Ollama's version, or null when it can't be read (#673).
+      version?: string | null
     }
   }
   resources?: {
+    // With an external Ollama (#673) the status is "external" and there is no
+    // recommendation or allocated figure.
     memory: {
       status: string
-      allocated_gb: number | null
-      recommended_minimum_gb: number
+      allocated_gb?: number | null
+      recommended_minimum_gb?: number
       note?: string
     }
+    // External Ollama only (#673): what it has loaded, for information.
+    ollama_loaded?: Array<{ name: string | null; size: number | null; size_vram: number | null; expires_at: string | null }> | null
+    ollama_loaded_note?: string
   }
 }
 
@@ -30365,6 +31293,9 @@ RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run    # skip LLM work, ~8 min, sta
 bash scripts/verify/stack.sh run 02 04              # only the named suites
 bash scripts/verify/stack.sh run --lan              # LAN mode, TLS on loopback only (#26)
 bash scripts/verify/stack.sh run --query-only       # query-only mode on a second instance (#670)
+bash scripts/verify/stack.sh run --external-ollama  # a native Ollama on this host (#673)
+bash scripts/verify/stack.sh run --external-ollama all  # every suite in external-Ollama mode (#954)
+RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama all  # a native Ollama on another port
 ```
 
 Exits non-zero if any check fails.
@@ -30483,8 +31414,9 @@ and 4 min 10 s in a full run (the Prepare case about 25 s), most of it the large
 26.5 min, which is why it uses `fixed` with the merge.
 
 `23_llm_split.sh` checks that each task uses its own LLM (#671): preparation and gold standard
-generation the build model, query the answer model. It runs only in a full run (`RAG_SKIP_SLOW`
-unset); every other check stays on one model. It ingests the fixtures' `policies.txt` into
+generation the build model, query the answer model. Its host test runs in every run but an
+external-Ollama one (below), and its model checks only in a full run (`RAG_SKIP_SLOW` unset or
+`0`); every other check stays on one model. In a full run it ingests the fixtures' `policies.txt` into
 `VfyLlmSplit`, then runs `llm_split.py` in the api container with `BUILD_LLM_MODEL=qwen2.5:0.5b`
 set for that process only, the answer model left as compose sets it, so neither the API nor the
 compose settings change. `llm_split.py` pulls `qwen2.5:0.5b` into the verify project's Ollama, then
@@ -30493,7 +31425,16 @@ prepares a short text (`preparation.prepare_document`, with the chat and model l
 one query (`rag_pipeline.run_query`) on the collection, recording the model Ollama reports in each
 chat reply. The checks: preparation and gold standard were answered only by `qwen2.5:0.5b`, query
 only by the answer model. Preparation writes to a temporary folder and the pair isn't stored; the
-small model is deleted from Ollama and the collection dropped at the end.
+small model is deleted from Ollama and the collection dropped at the end. The pull is tried again
+when Ollama answers with a 5xx, up to 3 attempts with waits of 5 s and 10 s; a pull that still
+fails, or fails another way, is one failed check, "the build model is pulled into the verify
+project's Ollama", with the model checks skipped, rather than a failure of each (#922).
+`../tests/test_llm_split.py` checks both on the host, in every run but an external-Ollama one.
+In external-Ollama mode (`RAG_VERIFY_EXTERNAL_OLLAMA=1`, #673) the suite skips before it touches
+the stack: that Ollama is the host's own, shared with other apps, and rag-docker never pulls or
+deletes a model in it. `llm_split.py` refuses there too (exit 2, before any request), in case it
+is run by hand. `test_verify_stack.py`'s `ExternalOllamaNoModelWritesTests` fails any suite that
+pulls, deletes, creates, copies or pushes a model, itself or through a helper, without that check.
 
 `24_query_only.sh` checks query-only mode (#670, SPECIFICATIONS.md §2.6 and §10.11). In every run:
 `query_only_config.py` resolves `docker-compose.yml` with and without `docker-compose.query-only.yml` through
@@ -30513,6 +31454,32 @@ routes (`403 QUERY_ONLY`), a Developer's delete (`FORBIDDEN`) and no session (`4
 End User's question with an answer and citations, and an export and the package list. The project is removed when
 the run ends. Two stacks never run at once, so Docker's memory holds one answer model.
 
+`25_weaviate_upgrade.sh` checks the Weaviate upgrade path (#805): data written by the previous Weaviate opens on
+the checkout's, and a restart after a Raft snapshot works on the upgraded data. Weaviate is bumped by hand, so a
+bump's full run includes it. It runs in full runs only (maintainer decision, 2026-11-26): a `RAG_SKIP_SLOW=1` run,
+CI's among them, skips it. It upgrades from `RAG_WEAVIATE_FROM` (a plain `X.Y.Z` tag) or, when that is unset, from
+the tag in `origin/main`'s `docker-compose.yml`, the last release, read with `git show` and never fetched; it
+upgrades to the tag of the checkout's resolved configuration. A tag that isn't `X.Y.Z`, an unreadable `origin/main`
+with no `RAG_WEAVIATE_FROM`, or a previous tag newer than the checkout's is one failed check and nothing is started.
+When both tags are the same, as while `main` and `develop` pin one version, every step still runs on that version.
+It runs only on the verify project as `stack.sh` sets it up (the condition of removing its volumes, #465); anywhere
+else it fails with the reason and creates nothing. `weaviate_upgrade.py` then, on the host, creates a throwaway
+container, volume and `--internal` network named `rag-verify-wvup-<hex>` and labelled
+`com.docker.compose.project=rag-verify` and `rag-verify.check=weaviate-upgrade`, publishes nothing, and runs the
+previous tag (pulled if missing) on the fresh volume with the `weaviate` service's environment from the resolved
+configuration, except `RAFT_SNAPSHOT_THRESHOLD=8` and `RAFT_SNAPSHOT_INTERVAL=2`. From one-off containers of the
+verify project's api image on that network, with the API's own `weaviate-client`, it creates `VfyUpgrade` as the
+API creates a collection (its properties, `text2vec-ollama`, HNSW with cosine distance) and writes 12 objects with
+explicit vectors, so no model is called. It reads back the schema (class, properties, vectorizer, index type and
+distance), the count, every object with its vector, and a nearVector query's ids, order and distances; stops the
+container (60 s grace); starts the checkout's tag on the same volume; checks `/v1/meta`'s version and the same
+read-back; creates and deletes 12 throwaway collections and waits up to 180 s for a new Raft snapshot (a
+`meta.json` under `snapshots` in the volume); restarts and checks the read-back again and that the throwaway
+collections are gone. Each start must be ready within 300 s. The first failure ends the steps, with the container's
+state and last log lines, or the volume's `raft` listing; the container, volume and network are removed at the end
+in every case, and `stack.sh down` removes anything a killed run leaves. It removes no image: the previous tag may
+be the one the live stack runs.
+
 ## Entry point and verify project
 
 `stack.sh` runs everything on compose project `rag-verify`, a disposable copy of
@@ -30523,8 +31490,8 @@ against" below).
 
 | Command | What it does |
 |---|---|
-| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). |
+| `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
+| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -30675,13 +31642,73 @@ configuration check and both refusals, with Docker replaced by a stub, so it
 needs no stack. Two of its tests read `docker-compose.yml` with PyYAML, so they
 need PyYAML on the host; without it they are skipped.
 
+`26_external_ollama.sh` checks external-Ollama mode (#673, SPECIFICATIONS.md §2.7 and §10.12). In every run
+`../tests/test_external_ollama.py` runs in the API image with no network (the settings, the request bodies in both
+modes and the embedding endpoint (`/api/embed` only, #936), the tag-exact check, `/health/details`, the start-up lines, import and export,
+`python -m ollama_check`, the overlay and `install-offline.sh --external-ollama`). The rest needs
+`stack.sh run --external-ollama`, which runs this suite alone, on a host whose native Ollama is set up as the main
+README's "External Ollama (native)" says, with its models already pulled: `stack.sh` first runs
+`scripts/check-external-ollama.sh --host-only --port <port>` from the harness (Ollama listening only on loopback, or on
+Linux the `docker0` address; a warning fails the run) and asks the host's Ollama for `/api/version`, before any Docker
+command;
+it never installs Ollama or pulls a model, and the model copy isn't used. The guard then allows `extra_hosts` and a
+network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
+`host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
+a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
+loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`, `/api/embed`, `/api/tags`,
+`/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
+included, with 403 (#972). The suite
+checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
+(a contained `ollama` container left running would answer to it too, #966), that the relay passes `/api/version`,
+`/api/tags` and `/api/ps` and answers other paths (`/`, `/api/embeddings`, `/api/show`, model management) with its
+own 403 (#972), `python -m ollama_check` in the api
+container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
+models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
+questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
+
+The native Ollama's port is `RAG_VERIFY_OLLAMA_PORT` (#954), default 11434, read only with `--external-ollama`: a port
+number from 1 to 65535, other than 8080 and the verify project's own `RAG_VERIFY_PORT`, or the run stops before any
+Docker command. `stack.sh run --external-ollama all` needs it set, to a port other than 11434, the shared native
+Ollama that verify runs must not use (#959); `up` and a run with no or named suites keep the default. It reaches the
+listener check (`--port`), the `/api/version` probe and, through the harness overlay
+`docker-compose.external-ollama.verify.yml` loaded last, the api's `OLLAMA_PORT`, weaviate's
+`TEXT2VEC_OLLAMA_APIENDPOINT` and the relay's `OLLAMA_RELAY_PORT` (it listens on and forwards to that port): without
+the overlay the containers would reach port 11434 whatever the setting. That lets a test-only native Ollama on its own port serve
+verify runs while the shared one on 11434 is left alone. `up --external-ollama` prints the setting with its other
+`export` lines; the overlay refuses to resolve without it. `stack.sh run --external-ollama all` runs every suite in
+external-Ollama mode. The checks that need the ollama container skip there, each with an "external-Ollama mode:"
+reason, and the before-release container run covers them: `01_infrastructure`'s exact service inventory (and its
+repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
+(they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
+mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
+store), and all of `23_llm_split`. `01_infrastructure`'s two checks of the default-mode memory report (the 12.0 GB
+recommended minimum, and the status against the allocation) skip there too, since `/health/details` reports memory
+`external` with no allocation or recommendation (#673): the suite checks that external report in their place, and its
+override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
+suite runs.
+
+How the project's evaluations use it (#954, CLAUDE.md "Verification"): the rag-pr-review tests reviewer's per-PR
+full run is `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama all`, against a test-only native Ollama on
+127.0.0.1:11500 with its own model folder, never the shared one on 11434. A PR that changes anything under `ollama/`,
+a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py`,
+`api/services/ollama_startup.py`, `proxy/ollama-relay.conf.template` (the relay's config, the only thing that keeps an
+external-Ollama run on the test-only Ollama, #972) or a check that skips in external-Ollama mode (above) gets a
+container-mode full run instead, and so does every cross-repository PR, whatever it changes (#1001), and any PR in
+doubt. One full container-mode `stack.sh run` on the `develop` → `main` release PR's head before each release, again
+if that head moves, covers the skipped checks and the LLM checks CI skips. The trial on macOS (develop bc29b49) took
+65m49s in external-Ollama mode with every suite passing, against 73m11s for #949's container-mode run.
+
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
 request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
-top of the main `README.md` shows its result on `develop`.
+top of the main `README.md` shows its result on `develop`. A second job,
+`external-ollama` (#673), installs the pinned native Ollama (v0.40.18) from its
+release's install script, checked by sha256, binds it to the `docker0` address,
+pulls the models (cached by release and names) and runs
+`stack.sh up --external-ollama` and suite 26 with `RAG_SKIP_SLOW=1`.
 
 - **Up, suites, logs, down.** `stack.sh run` removes the project before its
   logs could be saved, so the workflow takes the `up` route: `stack.sh up`
@@ -30721,7 +31748,13 @@ With API dependencies installed, run
 retrieval save contention, unique temporary paths, first-save directory races,
 failed serialization/create/write/close/replace preservation, and the folder
 fsync after the replacement, including import publication and a failed folder
-fsync (#445). The test also
+fsync (#445). It also checks (#488) that the temporary file is fsynced before the
+replacement and that a failed fsync of it keeps the old value; that the startup
+sweep removes only the `.<name>.json.<8 random>.tmp` files of interrupted saves (a
+link without following it), keeps the saved settings, look-alike names and
+sub-folders, logs and keeps one it can't remove and doesn't create a missing
+folder; and that a real lifespan run (in a child process, backend sweeps mocked)
+removes them in both `ingest_configs/` and `retrieval_configs/`. The test also
 checks affected embedded sources against `IMPLEMENTATION.md`. It uses disposable
 directories and does not connect to Weaviate or Ollama.
 
@@ -30792,7 +31825,13 @@ also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
 imports as `null` with a warning or note, and that other invalid saved settings
-fail the export early with an actionable error and publish nothing. Crafted
+fail the export early with an actionable error and publish nothing.
+`ingest_settings_export.py` (E52, #919) does the same for saved ingest settings: it
+writes a saved file that isn't a JSON object, one with a wrong-typed `chunk_size` and
+one with an invalid `chunk_size` into the API container, and checks through the real
+export job that each export fails with an error naming the collection, the field and
+the Chunking Configuration page, publishes nothing and leaves the saved file as it
+was written (#932); it restores the saved file afterwards. Crafted
 packages are written under a `.part` name and renamed into place, because on
 Docker Desktop the API can read a freshly written bind-mounted file as empty. Controlled tests complement,
 and do not replace, this live acceptance.
@@ -30864,7 +31903,12 @@ the cleanup with `Directory not empty` (#696). The excluded files are planted un
 in a real checkout, so the tests show `git archive` leaves them out, a top-level
 `.env.<suffix>` such as `.env.local` included (SPECIFICATIONS.md section 11.2 excludes
 `.env*`). Its
-`install-offline.sh` wait test records that the wait counts running services, not healthy ones.
+`install-offline.sh` wait test checks that the wait counts running services (compose has
+already waited for the healthchecked ones) and that the script fails, naming how many are
+running, when one is still missing after 60 polls (#490). It also runs
+`transfer_packages.py` on small packages of its own: an absolute name, a `..`, a symbolic or a
+hard link is refused with nothing written, on every Python, and a safe package is damaged
+(#490).
 
 The live checks: unknown job ids, `on_conflict` 422s, `GET /packages` with a junk
 `ragpkg-*.tar.gz`, seventeen crafted copies of the suite's package written by
@@ -30903,8 +31947,13 @@ collection; a target is free again after its import fails; a refused import leav
 the claim with its holder, so a third import of the target is refused too; the claim
 comes before the `COLLECTION_DELETING` check; a refused import never reaches model
 installation, the target stays claimed while its holder installs models, and a
-target is free again after a failed model installation (#492); and a start whose
-first job record can't be stored releases the package name. `05_transfer.sh` runs it
+target is free again after a failed model installation (#492); a start whose
+first job record can't be stored releases the package name; and an import whose task
+is cancelled before its worker runs frees the package name, then reads `failed`
+`IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
+runs nothing, and one that started is left to settle its own job (#871); one whose task
+fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
+with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -30952,24 +32001,33 @@ the one that tells off-loop from on-loop work). Cases there that use a large mem
 repeated byte only to reach the total store it uncompressed, so the ratio cap (#28) doesn't
 refuse it first.
 
-`scripts/tests/test_zip_limits.py` (#28) checks the member-count and compression-ratio caps
-with a member cap of 20 set through `MAX_ZIP_MEMBERS` (`02_ingest.sh` passes it to the
-container; the test sets it when absent): the settings and their 5,000 and 200 defaults, 20
-entries accepted and 21 refused before any member is read, folders, unsupported files, macOS
-metadata and members leaving the archive all counted, the count per ZIP and winning over
-damage, 5,001 entries refused at the default; the ratio rule (under 1 MiB exempt, exactly the
-ratio accepted), a declared ratio refused before anything is read, a stored member and gzip
-output not counted toward the ratio, a member refused while read within a block of passing the
-ratio, the expansion cap winning over the ratio and the ratio over an earlier unreadable member;
-the count winning over the declared total, and the total over the ratio while a member is read
-(#534); members whose path leaves the archive validated (a corrupt one refuses the ZIP, an
-encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in `skipped`;
-and `detail.members` bounded to the ten members the message names, with `members_omitted`
-(0 at exactly ten). `02_ingest.sh` runs it in the API container, checks
-that the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from
-`docker-compose.yml`, then sends `zip_many_members.zip` (5,001 entries) and
-`zip_high_ratio.zip` (2 MiB of zeros, Deflate) through the proxy and checks each is refused
-with `ARCHIVE_TOO_MANY_MEMBERS` or `ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
+`scripts/tests/test_zip_limits.py` (#28) checks the member-count and compression-ratio caps with
+a member cap of 20 set through `MAX_ZIP_MEMBERS` (`02_ingest.sh` passes it to the container; the
+test sets it when absent): the settings and their 5,000 and 200 defaults, 20 entries accepted
+and 21 refused before any member is read, folders, unsupported files, macOS metadata and members
+leaving the archive all counted, the count per ZIP and winning over damage, 5,001 entries
+refused at the default; the count the ZIP declares in its end-of-central-directory record (after
+an archive comment, or in the ZIP64 record) refused before zipfile opens it, and winning over a
+damaged central directory, a missing record still `ARCHIVE_UNREADABLE`, and the record reader's
+results, zipfile's own ZIP64 output and `stage_uploads` included (#928); the central directory's
+own headers counted where zipfile reads them (after an archive comment, in the ZIP64 layout,
+with data prepended, folders, extra fields and member comments) and only until they pass the
+cap, so a record that understates the count is refused before zipfile opens it, 2,000 entries
+declaring one stopping at the 21st header and 20 declaring one accepted, a directory starting
+before the file and a broken ZIP64 record refused `ARCHIVE_UNREADABLE` before zipfile opens it,
+and a damaged header within the cap left to zipfile (#947); the ratio rule (under 1 MiB exempt,
+exactly the ratio accepted), a declared ratio refused before anything is read, a stored member
+and gzip output not counted toward the ratio, a member refused while read within a block of
+passing the ratio, the expansion cap winning over the ratio and the ratio over an earlier
+unreadable member; the count winning over the declared total, and the total over the ratio while
+a member is read (#534); members whose path leaves the archive validated (a corrupt one refuses
+the ZIP, an encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in
+`skipped`; and `detail.members` bounded to the ten members the message names, with
+`members_omitted` (0 at exactly ten). `02_ingest.sh` runs it in the API container, checks that
+the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`,
+then sends `zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros,
+Deflate) through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
+`ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
 
 `scripts/tests/test_json_ingest.py` (#295) checks that ordinary JSON becomes readable
 `key: value` text: dotted and indexed paths, scalar arrays on one line, file key order,
@@ -31140,10 +32198,15 @@ start gives up holding nothing and the route answers `409 EXPORT_STARTING` with 
 The bound counts once, from the second start's first wait: when the first start's write fails
 and another start takes the slot, waiting again on that one doesn't restart it (#347).
 An export task cancelled before its worker starts frees the collection's export slot and its
-delete registration, then reads `failed` with the cancelled message and `error_code` `null`,
-as does one whose task fails before its worker starts (the message names the error's type),
-and a worker that starts late does nothing; one whose worker has started is left to the worker,
-and one that ends normally leaves no bookkeeping behind (#529). An error that escapes the ingest worker is saved with the `failed` status, and a
+delete registration, then reads `failed` with the cancelled message and `error_code` `null`;
+cancelled before its first step, it keeps no bookkeeping, and one cancelled once its worker
+waits in the executor keeps an `_abandoned` entry, so a worker that starts late does nothing
+(#926). One whose task fails before its worker starts is settled the same way, with the error's
+own type and message, logged with its traceback (#926); one whose worker has started is left
+to the worker, and one that ends normally leaves no bookkeeping behind (#529). Two rare cases
+still leave an `_abandoned` entry that no worker comes to clear (documented, not fixed, #926): a task that
+had run its first step whose queued executor item is cancelled before a thread takes it, and
+one whose `to_thread` call itself raises (as at executor shutdown). An error that escapes the ingest worker is saved with the `failed` status, and a
 cancellation that escapes it is named in `errors` and reads `partial` when files completed,
 otherwise `failed` (#529).
 `02_ingest.sh` runs it in the API container. With
@@ -31390,8 +32453,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
-| `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files; registered by suite 01 |
-| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports, so the status flips to `below_recommended` on any host (#536) |
+| `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
+| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
 | `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
@@ -31405,6 +32468,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `lan_stack.py` | the stack checks of `18_lan.sh` in a `--lan` run, one per subcommand (#26) |
 | `../tests/test_lan_mode.py` | API image, no network: `RAG_LAN_MODE` parsing, the startup refusal (also through `import main`), the certificate step, both nginx configurations, `lan_stack.py`'s rate-limit check against faked answers (#598), embedded copies (#26) |
 | `docker-compose.lan.verify.yml` | the harness overlay of a `--lan` run: TLS on loopback at the verify port, the verify image for `tls-init`, reserved test names (#26) |
+| `docker-compose.external-ollama.verify.yml` | the harness overlay of an `--external-ollama` run, loaded last: the api's `OLLAMA_PORT`, weaviate's `TEXT2VEC_OLLAMA_APIENDPOINT` and the ollama-relay's `OLLAMA_RELAY_PORT` at `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954, #966) |
 | `16_api_paths.sh` | ingest, query, metrics and health API paths (#399), run last by suite 01: `NO_SUPPORTED_FILES`, `JOB_NOT_FOUND`, schema rules, the proxy's `/api/` timeouts, `/metrics/latency`, a default query and its metric (LLM); opt-in restart and first-start checks |
 | `../tests/test_api_paths.py` | controlled ingest error, `/query` default, §6 prompt, query metric, retrieval-config file, ingest-config file (#515), `/metrics/latency` and `/health` probe regressions (#399), registered by `16_api_paths.sh` |
 | `../tests/test_ollama_entrypoint.py` | `ollama/entrypoint.sh` with stub commands, on the host: skip present models, timed pull, retries (#399), registered by `16_api_paths.sh` |
@@ -31413,6 +32477,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_metrics.py` | controlled metrics-file regressions (#374): a failed write keeps the answer, the bound, crash-safe compaction, reload after a restart; registered by suite 03 |
 | `../tests/test_citation_score.py` | controlled citation-score regressions (#376): each metric's distance-to-score conversion, best first, missing values and unknown metrics as `null`, a failed metric read as the 503, the metric read on every query; registered by suite 03 |
 | `citation_score.py` | helper for suite 03 (#376), run in the API container: citation scores of known vectors on a real Weaviate for each distance metric, and after a collection is recreated with another metric |
+| `query_embedding.py` | helper for suite 03 (#936), run in the API container: Ollama's two embedding endpoints compared for one text, the API's query vector against Weaviate's stored one, and `dot` and `l2-squared` collections citing their own fixture with the `semantic` mode's scores |
 | `08_overlap.sh` | called by suite02 (and thus all.sh); runs `test_overlap_chunks.py` in the API image with the repository mounted read-only and no network; real parser/ingest/Weaviate text-storage check on an owned fixture with vectorization disabled; optional `RAG_OVERLAP_REAL_EMBEDDING=1` model acceptance |
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
@@ -31458,16 +32523,22 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `browser/ui_ingest.js` | the browser side of suite 22: the Import and Prepare pages driven as a user does, the observations printed as one JSON line (#641) |
 | `ui_ingest_weaviate.py` | helper for suite 22, run in the API container: the `VfyUiIngest*` collections' documents and chunk text, read only (#641) |
 | `ui_ingest_check.py` | the checks of suite 22, one per subcommand, on the host, and its cleanup (#641) |
-| `23_llm_split.sh` | the build and answer models (#671), full runs only: with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model |
-| `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671) |
+| `23_llm_split.sh` | the build and answer models (#671): registers `../tests/test_llm_split.py`, run in every run but an external-Ollama one; in full runs only, with `BUILD_LLM_MODEL` set to a small model, preparation and gold standard use it and query uses the answer model; skipped in external-Ollama mode, since it pulls and deletes a model (#673) |
+| `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
+| `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
+| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
+| `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
+| `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact and model cache, the README badge and the embedded copies (#24), registered by infrastructure |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
+| `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
-| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile (a stub docker: a new digest or an added instruction gives a new tag, a comment or a blank line doesn't, #852, #856; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
+| `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
 | `../tests/test_version_agreement.py` | host-only: the first-party version strings agree with each other, not with a fixed version: `ui/package.json`, the root versions in `ui/package-lock.json`, `mcp/mcpapp.py`, the two `service.version` defaults in `api/services/telemetry.py` and `RAG_OTEL_SERVICE_VERSION` in `docker-compose.telemetry.yml` and `docker-compose.telemetry.verify.yml` (#605, #656), registered by infrastructure |
 | `../tests/test_ui_dependencies.py` | host-only: the copy of `ui/package.json` embedded in `IMPLEMENTATION.md` (`### ui/package.json`) is the file, exactly, so a UI dependency bump that misses the copy fails (#532), registered by infrastructure |
 | `../tests/test_tailwind_output.py` | runs from the host, standard library plus the docker CLI: the built UI CSS keeps what the Tailwind 4 migration relies on (RD-157, #773): the `prose` and `prose-sm` rules, `relative`, `hover` on every device with no `@media (hover: hover)`, and the `@source` globs with automatic detection off (a sentinel `.jsx` file under `ui/src/` is scanned, a sentinel `.md` file is not). It builds a scratch copy of `ui/` with `npm ci --ignore-scripts` from the lock file and `vite build` in a throwaway container of the image `ui/Dockerfile` builds with (its `builder` stage), not on the host (#826), so it needs the network unless the image and the npm cache are present, and is skipped, with a message, only when the docker CLI is missing (a docker or build failure fails it); a second class reads `ui/src/index.css`, `NavBar.tsx` and `ui/Dockerfile` directly, and checks that the builder image is an image reference with a tag or a digest (a `--platform` flag, a digest pin and a registry with a port are accepted; a token starting with `-` is refused before it reaches `docker run`); a third checks, with a stub in place of docker, that a build step that times out has its named container removed (#841). Registered by infrastructure |
@@ -31476,7 +32547,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_refusals.py` | controlled import checks 1 and 2, collection-name and `chunks.jsonl` record refusals, registered by suite 15 |
 | `../tests/test_transfer_paths.py` | controlled transfer and tuning route regressions through the app, registered by suite 15 |
 | `../tests/test_retrieve_script.py` | controlled `retrieve.py` defaults, flags and exit codes against a stub API, registered by suite 15 |
-| `../tests/test_distribution.py` | `package.sh`, `package-offline.sh` and `install-offline.sh` with stubbed `docker`, and the image list, on the host, registered by suite 15; the offline bundle also saves the backup scripts' age image, built from the bundle's own `scripts/age` when missing, and a failed build saves nothing (#852) |
+| `../tests/test_distribution.py` | `package.sh`, `package-offline.sh` and `install-offline.sh` with stubbed `docker`, and the image list, on the host, registered by suite 15; the offline bundle also saves the backup scripts' age image, built from the bundle's own `scripts/age` when missing, and a failed build saves nothing (#852); the Ollama image the script runs is the one in its image list, the install fails when a service is still not running after 60 polls, and `transfer_packages.py` refuses a package with an unsafe member (#490) |
 | `06_ui.sh` + `browser/` | §10.4 — roles, gating, explainer, delete guard, help page, Import page file types, the Import page's corpus preparation rules download (#615), the page controls of #400 (see "UI control browser checks") and, last, the login page against nginx's real login rate limit (#577) |
 | `14_reindex.sh` | exact-record reindex: a host check that the embedded sources match the real files (`../tests/test_reindex_preservation.py`), 30 record/cutover/vectorizer/concurrency cases, fourteen writer/import/recovery cases, four async lifecycle/parent-cleanup cases, two polling-deadline cases and 44 real Weaviate/handler/restart checks with a refused embedding endpoint; run by `05_transfer.sh` |
 | `reindex_cases.py` / `reindex.py` | owned controlled cases / actual backend and ASGI job handlers; only scoped synthetic fixtures, canonical local session IDs and exact successful-creation ownership. Verifier collection names deliberately lie outside the parent prefix-sweep namespace. Polling is bounded to 300s, cleanup settlement to 30s; a still-active job reports its ID/status and preserves a durable exact-name fixture receipt/directory before standalone exit; inspection must confirm terminal writer state before exact-name cleanup |
@@ -31505,7 +32576,8 @@ through the proxy that download refuses other upload state with 400 (#370).
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
 | `RAG_VERIFY_LIVE` | `0` | `1` lets `all.sh` and the suites run against the live `rag-docker` stack, with a warning. Never used by the documented commands or the PR review, and never enables a restart of the live stack |
-| `RAG_SKIP_SLOW` | `0` | `1` skips everything that needs an LLM call |
+| `RAG_SKIP_SLOW` | `0` | `1` skips everything that needs an LLM call, and the Weaviate upgrade-path check (suite 25, #805) |
+| `RAG_WEAVIATE_FROM` | the tag in `origin/main`'s `docker-compose.yml` | suite 25: the Weaviate tag (`X.Y.Z`) it upgrades from (#805) |
 | `RAG_ALLOW_RESTART` | `0` | `1` allows suites to restart the stack (persistence checks, job status across a restart in `02_ingest.sh` and `05_transfer.sh`, the query metrics reload in `03_query.sh`, the batch recovery acceptance in `05_transfer.sh`, retrieval settings and metrics across a restart and the first start from empty volumes in `16_api_paths.sh`, a session and a login lockout across a restart in `17_auth.sh`, and audit records across a restart in `19_audit.sh`); never the `rag-docker` project |
 | `RAG_RESTART_LIMIT_S` | `240` | seconds `01_infrastructure.sh`'s restart check allows from `down` to a healthy `/health`: Weaviate's `start_period` plus 60. The result line reports the measured time on a pass and on a fail (#130) |
 | `RAG_GS_SAMPLE` | `3` | gold-standard pairs to generate |
@@ -31760,7 +32832,9 @@ none. Five cases cover the key export (#676): the three choices with a new key f
 offered before the package's Download with the store-apart warning and gone once the key is
 downloaded, and a key package asking for its key file, read in the browser and sent as `key`;
 the key is never shown as text. One case holds the page's key file read (#860): a read that ends after
-another key package was chosen sets nothing, and Import stays disabled. Four cases cover downloading a package (#677):
+another key package was chosen sets nothing, and Import stays disabled; the #860 fix came first, so the
+case passes without new code and guards that fix through the held-read harness (#864), not a new one.
+Four cases cover downloading a package (#677):
 - a finished export offers a Download link to its package with "Expires" in local time, and none
   when it has no expiry;
 - the package list says when a package exported here expires, and its Download link follows the
@@ -31878,7 +32952,8 @@ retrieval settings files, the query metric and the metrics filter, retained orig
 (`MyDocs`). It fails on the code before #372. Suite 05 then, on the verify stack, creates and
 ingests under a lowercase-first name, reads the tuning options and exports under the stored
 name, re-chunks under the lowercase name and, unless `RAG_SKIP_SLOW=1`, checks a query's
-metrics under both spellings.
+metrics under both spellings, and generates a gold-standard session under the lowercase name and checks that the
+export of the stored name carries it, as `goldstandard/<session id>.json` with the stored name (#472).
 
 Suite 01 also runs `scripts/tests/test_health.py` the same way (#375). It sends `GET /health/details`
 through the app with Ollama's `/api/tags` answered by an httpx mock transport and the Weaviate
@@ -31911,7 +32986,9 @@ fsyncs the registry's folder after the replace and closes it, that a failed fold
 the save with the new file in place and no temporary file, and that API startup (the lifespan,
 in a child process with the backend sweeps mocked) removes `.collection_registry.json.*.tmp`
 leftovers while keeping the registry, other files, files in subfolders and what a link points
-to, logging a leftover it can't remove.
+to, logging a leftover it can't remove. A second lifespan run, whose registry sweep raises,
+logs the failure and still starts, with the later sweeps run and the registry unchanged
+(#488).
 
 Suite 01 ends by running `16_api_paths.sh` (#399), for API paths no other check covered. It
 runs `scripts/tests/test_api_paths.py` the same way as `test_health.py`, with `UPLOAD_DIR` a
@@ -31990,6 +33067,18 @@ vectors, asks `/query` in the `hnsw` and `flat` modes with the models controlled
 scores against the expected similarities; then it deletes the cosine collection, recreates it
 with l2-squared, and checks the next query uses the new metric. With models, the suite checks
 that in each of the four modes the citation scores are numbers, highest first.
+
+Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
+SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
+container with the embedding model real and the reformulation and answer controlled. It reports,
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine
+(in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s norm
+is shown), and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
+embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
+probe object holding only that text (deleted before the questions); and, for a known question in
+each collection, that the `hnsw` and `flat` modes cite its own fixture first, with the `semantic`
+mode's scores for the same chunks (within 1e-3). Its collections are deleted at the end.
 `browser/query_config.js` (suite 06) checks that the Q&A page shows a score with 3 decimals and
 `n/a` for a `null` score.
 
@@ -32157,7 +33246,12 @@ fi
 if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
   if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
     printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
-    printf 'Restart it and run again:  docker compose restart ollama\n'
+    if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+      # External-Ollama mode (#673): the Ollama is the host's own.
+      printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
+    else
+      printf 'Restart it and run again:  docker compose restart ollama\n'
+    fi
     printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
     exit 2
   fi
@@ -32168,7 +33262,7 @@ printf '\nBuilding fixtures in %s\n' "$FIX"
 rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
 export RAG_FIXTURES="$FIX"
 
-ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only)
+ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do
@@ -32217,8 +33311,8 @@ exit "$overall"
 # Run the verification suite on a disposable compose project, never on the
 # live stack (#152).
 #
-#   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only]
+#   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -32273,6 +33367,29 @@ exit "$overall"
 # again in query-only mode (the checkout's docker-compose.query-only.yml): a
 # second instance with its own empty volumes, as on another machine, never two
 # at once. Without suite names, a --query-only run runs 24_query_only.
+#
+# --external-ollama (#673) runs the verify project in external-Ollama mode (the
+# checkout's docker-compose.external-ollama.yml): no ollama service, and api and
+# weaviate reach an Ollama installed natively on this host as `ollama`, the
+# ollama-relay service (nginx), which forwards to the host as
+# host.docker.internal through host-gateway (#966). That Ollama's port is RAG_VERIFY_OLLAMA_PORT (default 11434,
+# but `run --external-ollama all` needs it set to another port; 8080 and
+# RAG_VERIFY_PORT are refused; #954, #959), so a test-only Ollama on its own
+# port can serve the verify project.
+# Before anything else it checks that host the way the README's guide does:
+# scripts/check-external-ollama.sh --host-only --port <port> must pass with no
+# warning (Ollama listening only on loopback, or on Linux the docker0 address),
+# and that Ollama must answer on that port. Nothing here installs Ollama or
+# pulls a model into it: its models must already be there, or the start fails
+# with the `ollama pull` lines. The model copy is not used. The harness's
+# docker-compose.external-ollama.verify.yml, loaded last, gives the api
+# OLLAMA_PORT, weaviate its endpoint and the relay its port, all that port.
+# The guard then allows extra_hosts and a network alias only on ollama-relay,
+# exactly as the overlay sets them (nginx:1.29-alpine, host.docker.internal at
+# host-gateway, the alias `ollama` on rag-internal), none on api and weaviate,
+# and refuses a configuration that still has an ollama service. Without suite names, an --external-ollama run runs
+# 26_external_ollama; `run --external-ollama all` runs every suite, and the
+# checks that need the ollama container skip (#954).
 #
 # --telemetry checks the collector image against this checkout's own
 # telemetry/image.json, so a PR that changes the pin is refused. To evaluate
@@ -32342,6 +33459,7 @@ PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
+EXTERNAL=0
 QO_PACKAGE=""
 OTEL_ENABLED=true
 PIN=""
@@ -32364,6 +33482,9 @@ while [ "$#" -gt 0 ]; do
     --query-only)
       { [ "$CMD" = up ] || [ "$CMD" = run ]; } || usage
       QUERY_ONLY=1; shift ;;
+    --external-ollama)
+      { [ "$CMD" = up ] || [ "$CMD" = run ]; } || usage
+      EXTERNAL=1; shift ;;
     --package)
       [ "$CMD" = query-only-mode ] && [ "$#" -ge 2 ] || usage
       QO_PACKAGE="$2"; shift 2 ;;
@@ -32383,12 +33504,21 @@ done
 [ "$TELEMETRY" = 0 ] || [ "$LAN" = 0 ] || fail "--lan and --telemetry can't be combined."
 [ "$QUERY_ONLY" = 0 ] || { [ "$TELEMETRY" = 0 ] && [ "$LAN" = 0 ]; } \
   || fail "--query-only can't be combined with --lan or --telemetry."
+[ "$EXTERNAL" = 0 ] || { [ "$TELEMETRY" = 0 ] && [ "$LAN" = 0 ] && [ "$QUERY_ONLY" = 0 ]; } \
+  || fail "--external-ollama can't be combined with --lan, --telemetry or --query-only."
 if [ "$CMD" = query-only-mode ]; then
   # A package name as the loader takes it (#670): no path, no other file.
   printf '%s' "$QO_PACKAGE" | grep -Eqx 'ragpkg-[A-Za-z0-9._-]+\.tar\.gz(\.age)?' \
     || fail "query-only-mode needs --package with a package name (ragpkg-*.tar.gz), not '$QO_PACKAGE'."
 fi
 [ "$PIN_SET" = 0 ] || [ "$TELEMETRY" = 1 ] || fail "--telemetry-pin requires --telemetry."
+# `all` (#954): every suite, only as the one suite name of run --external-ollama.
+for arg in ${ARGS[@]+"${ARGS[@]}"}; do
+  if [ "$arg" = all ]; then
+    { [ "$CMD" = run ] && [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 1 ]; } \
+      || fail "'all' runs every suite, and only as the one suite name of run --external-ollama."
+  fi
+done
 
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
@@ -32399,10 +33529,50 @@ PORT=$((10#$PORT))
 { [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ]; } || fail "RAG_VERIFY_PORT must be from 1024 to 65535, not $PORT."
 [ "$PORT" -ne 8080 ] || fail "RAG_VERIFY_PORT can't be 8080: that is the live rag-docker stack's port."
 
+# The native Ollama's port in external-Ollama mode (#954): read only there.
+if [ "$EXTERNAL" = 1 ]; then
+  OLLAMA_PORT="${RAG_VERIFY_OLLAMA_PORT:-11434}"
+  case "$OLLAMA_PORT" in
+    ''|*[!0-9]*) fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'." ;;
+  esac
+  [ "${#OLLAMA_PORT}" -le 5 ] || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$OLLAMA_PORT'."
+  OLLAMA_PORT=$((10#$OLLAMA_PORT))
+  { [ "$OLLAMA_PORT" -ge 1 ] && [ "$OLLAMA_PORT" -le 65535 ]; } \
+    || fail "RAG_VERIFY_OLLAMA_PORT must be a port number from 1 to 65535, not '$RAG_VERIFY_OLLAMA_PORT'."
+  [ "$OLLAMA_PORT" -ne 8080 ] || fail "RAG_VERIFY_OLLAMA_PORT can't be 8080: that is the live rag-docker stack's port."
+  [ "$OLLAMA_PORT" -ne "$PORT" ] \
+    || fail "RAG_VERIFY_OLLAMA_PORT can't be $PORT: that is the verify project's port (RAG_VERIFY_PORT)."
+  # `run --external-ollama all` (#959) runs every suite, so it never falls back
+  # to 11434, the shared native Ollama: it needs a test-only Ollama's port.
+  if [ "$CMD" = run ] && [ "${#ARGS[@]}" -eq 1 ] && [ "${ARGS[0]}" = all ]; then
+    { [ -n "${RAG_VERIFY_OLLAMA_PORT:-}" ] && [ "$OLLAMA_PORT" -ne 11434 ]; } \
+      || fail "run --external-ollama all needs RAG_VERIFY_OLLAMA_PORT set to a test-only native Ollama's port, not 11434: that is the shared native Ollama, which verify runs must not use (#959)."
+  fi
+  export RAG_VERIFY_OLLAMA_PORT="$OLLAMA_PORT"
+fi
+
 if [ "$CMD" != down ]; then
   { [ -d "$CHECKOUT" ] && [ -f "$CHECKOUT/docker-compose.yml" ]; } \
     || fail "--checkout must be a checkout of this project (a folder with docker-compose.yml): $CHECKOUT"
   CHECKOUT="$(cd "$CHECKOUT" && pwd -P)"
+fi
+
+# External-Ollama mode (#673): the host is checked as the README's guide sets
+# it up, before any Docker command. The listener check comes from the harness,
+# not the checkout under test.
+if [ "$EXTERNAL" = 1 ]; then
+  [ -f "$CHECKOUT/docker-compose.external-ollama.yml" ] \
+    || fail "--external-ollama needs a checkout with docker-compose.external-ollama.yml: $CHECKOUT"
+  bash "$HARNESS/scripts/check-external-ollama.sh" --host-only --port "$OLLAMA_PORT" \
+    || fail "the host's Ollama isn't set up as README \"External Ollama (native)\" says (above): it must listen on loopback, or on Linux the docker0 address, and nowhere else."
+  OLLAMA_ADDR=127.0.0.1
+  if [ "$(uname -s)" = Linux ]; then
+    OLLAMA_ADDR=$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+    [ -n "$OLLAMA_ADDR" ] || fail "--external-ollama on Linux needs the docker0 bridge, where Ollama listens."
+  fi
+  code=$(command curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$OLLAMA_ADDR:$OLLAMA_PORT/api/version" 2>/dev/null)
+  [ "$code" = 200 ] \
+    || fail "no Ollama answers at http://$OLLAMA_ADDR:$OLLAMA_PORT (HTTP $code). Install and start it as README \"External Ollama (native)\" says, with its models pulled."
 fi
 
 # The reviewed collector pin (#532): the evaluator's file, never the checkout's.
@@ -32515,6 +33685,12 @@ fi
 # LAN mode's configuration, switched to once the default one is up and set up.
 LAN_COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.lan.yml:$HARNESS/docker-compose.verify.yml:$HARNESS/docker-compose.lan.verify.yml"
 export RAG_VERIFY_LAN="$LAN"
+# External-Ollama mode (#673): its configuration from the start.
+export RAG_VERIFY_EXTERNAL_OLLAMA="$EXTERNAL"
+if [ "$EXTERNAL" = 1 ]; then
+  export COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.external-ollama.yml:$HARNESS/docker-compose.verify.yml:$HARNESS/docker-compose.external-ollama.verify.yml"
+  GUARD_MODE=external-ollama
+fi
 # Query-only mode's configuration (#670), switched to by query-only-mode.
 QUERY_ONLY_COMPOSE_FILE="$CHECKOUT/docker-compose.yml:$CHECKOUT/docker-compose.query-only.yml:$HARNESS/docker-compose.verify.yml"
 [ "$CMD" != query-only-mode ] || QUERY_ONLY="${RAG_VERIFY_QUERY_ONLY:-0}"
@@ -32630,6 +33806,9 @@ do_seed() {
   if ! docker volume inspect "$MODELS" >/dev/null 2>&1; then
     docker volume create --label rag-verify.models=1 "$MODELS" >/dev/null || fail "could not create the volume $MODELS."
   fi
+  # External-Ollama mode (#673): the models are the host Ollama's own; nothing
+  # in the project uses the copy, so it isn't checked or filled.
+  [ "$EXTERNAL" = 0 ] || return 0
   if ! docker volume inspect "$LIVE_MODELS" >/dev/null 2>&1; then
     printf 'note: there is no %s volume to copy the models from, so the verify\n' "$LIVE_MODELS"
     printf 'project'"'"'s ollama will pull them into %s (this needs the internet).\n' "$MODELS"
@@ -32705,8 +33884,37 @@ for svc, service in services.items():
     allowed = SERVICE_KEYS
     if svc in ('otel-collector', 'otel-capture'):
         allowed = allowed | {'profiles', 'mem_limit', 'cpus', 'stop_grace_period', 'read_only', 'logging'}
+    if mode == 'external-ollama' and svc == 'ollama-relay':
+        allowed = allowed | {'extra_hosts'}
     if extra(service, allowed):
         problems.append(f"(h) service {svc!r} uses keys not allowed: {extra(service, allowed)}")
+
+# (k) external-Ollama mode (#673): only the ollama-relay (#966) names the host,
+# exactly as the overlay does: nginx:1.29-alpine, host.docker.internal at
+# host-gateway, and the alias `ollama` on rag-internal; api and weaviate name
+# no host; the ollama service is left out.
+RELAY_ALIAS = {'rag-internal': {'aliases': ['ollama']}}
+if mode == 'external-ollama':
+    for svc in ('api', 'weaviate'):
+        hosts = (services.get(svc) or {}).get('extra_hosts')
+        if hosts is not None:
+            problems.append(f"(k) service {svc!r} sets extra_hosts {hosts!r}; only ollama-relay may")
+    relay = services.get('ollama-relay')
+    if relay is not None:
+        if normalise(relay.get('image') or '') != 'nginx:1.29-alpine':
+            problems.append(f"(k) ollama-relay uses the image {relay.get('image')!r}, not nginx:1.29-alpine")
+        hosts = relay.get('extra_hosts')
+        if isinstance(hosts, dict):
+            hosts = [f"{name}={value}" for name, value in hosts.items()]
+        if not (isinstance(hosts, list) and len(hosts) == 1
+                and hosts[0] in ('host.docker.internal=host-gateway', 'host.docker.internal:host-gateway')):
+            problems.append(f"(k) ollama-relay sets extra_hosts {hosts!r}; only "
+                            f"['host.docker.internal:host-gateway'] is allowed")
+        if relay.get('networks') != RELAY_ALIAS:
+            problems.append(f"(k) ollama-relay joins {relay.get('networks')!r}; only "
+                            f"{RELAY_ALIAS!r} is allowed")
+    if 'ollama' in services:
+        problems.append("(k) the ollama service must be left out in external-Ollama mode")
 if {'otel-collector', 'otel-capture'} & services.keys():
     import runpy
     harness = sys.argv[5] if len(sys.argv) > 5 else checkout
@@ -32787,7 +33995,8 @@ for svc, service in services.items():
     for name, options in joined.items():
         if name not in networks:
             problems.append(f"(j) service {svc!r} joins the undeclared network {name!r}")
-        if options:
+        if options and not (mode == 'external-ollama' and svc == 'ollama-relay'
+                            and {name: options} == RELAY_ALIAS):
             problems.append(f"(j) service {svc!r} sets options on network {name!r}")
 
 # (c) exactly one published port: the proxy, on loopback, the verify port,
@@ -32954,6 +34163,10 @@ do_up() {
                  docker compose -p "$PROJECT" logs --tail 50 "$service" ;;
             esac
           done
+      if [ "$EXTERNAL" = 1 ]; then
+        printf '\n── the api container'"'"'s Ollama check (#673) ──\n'
+        docker compose -p "$PROJECT" exec -T api python -m ollama_check </dev/null || true
+      fi
       [ "$CMD" != run ] || fail "the verify project did not come up; run removes it now."
       fail "the verify project did not come up; it is left running for inspection (stack.sh down removes it)."
     fi
@@ -32966,13 +34179,16 @@ do_up() {
   [ "$code" = 200 ] || fail "$RAG_API/health did not return 200 within 60 seconds (last: $code)."
   [ "$LAN" = 0 ] || lan_switch
   printf '\nThe verify project is up at %s. To point commands at it:\n\n' "${RAG_API%/api}"
-  for var in COMPOSE_PROJECT_NAME COMPOSE_FILE RAG_API RAG_EXPECTED_PROXY_PORT RAG_EXPORTS_DIR RAG_VERIFY_PORT RAG_VERIFY_TELEMETRY RAG_VERIFY_LAN RAG_VERIFY_QUERY_ONLY; do
+  for var in COMPOSE_PROJECT_NAME COMPOSE_FILE RAG_API RAG_EXPECTED_PROXY_PORT RAG_EXPORTS_DIR RAG_VERIFY_PORT RAG_VERIFY_TELEMETRY RAG_VERIFY_LAN RAG_VERIFY_QUERY_ONLY RAG_VERIFY_EXTERNAL_OLLAMA; do
     printf 'export %s=%q\n' "$var" "${!var}"
   done
   if [ "$LAN" = 1 ]; then
     for var in CURL_CA_BUNDLE SSL_CERT_FILE RAG_VERIFY_LAN_CERT; do
       printf 'export %s=%q\n' "$var" "${!var}"
     done
+  fi
+  if [ "$EXTERNAL" = 1 ]; then
+    printf 'export %s=%q\n' RAG_VERIFY_OLLAMA_PORT "$RAG_VERIFY_OLLAMA_PORT"
   fi
   if [ "$TELEMETRY" = 1 ]; then
     for var in COMPOSE_PROFILES RAG_VERIFY_HARNESS RAG_VERIFY_CHECKOUT RAG_VERIFY_OTEL_ENABLED RAG_VERIFY_TELEMETRY_PIN; do
@@ -33003,6 +34219,13 @@ case "$CMD" in
     [ "$LAN" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(18_lan)
     # A query-only run checks query-only mode (#670).
     [ "$QUERY_ONLY" = 0 ] || [ "${#ARGS[@]}" -gt 0 ] || ARGS=(24_query_only)
+    # An external-Ollama run checks external-Ollama mode (#673), or with `all`
+    # runs every suite (#954): all.sh with no names.
+    if [ "$EXTERNAL" = 1 ] && [ "${ARGS[*]-}" = all ]; then
+      ARGS=()
+    elif [ "$EXTERNAL" = 1 ] && [ "${#ARGS[@]}" -eq 0 ]; then
+      ARGS=(26_external_ollama)
+    fi
     # In the background with job control on, all.sh leads a process group of
     # its own (pgid $!), which stop_suite ends; and `wait`, unlike a foreground
     # command, returns as soon as INT or TERM arrives, so the traps act at once.
@@ -33348,6 +34571,33 @@ restart_timing_check() {
     check "restart reaches healthy within ${limit}s" 1 "took ${elapsed}s"
   else
     check "restart reaches healthy within ${limit}s" 1 "not healthy after $((limit * 2))s"
+  fi
+}
+
+# regeneration_retry_check <check name> <session id> <pair id> <answer file>:
+# regenerates one pair and records the result as a check that passes on 200.
+# A 502 PAIR_GENERATION_FAILED is the model's reply being unusable, which the
+# API says to try again, so only that answer is tried again, 3 attempts at most;
+# any other answer stops at once (#483). A pass after a retry prints the
+# attempt count and each retried answer, so a recurring flake shows in the log
+# (RD-260). The last answer's body is left in <answer file>.
+regeneration_retry_check() {
+  local name="$1" sid="$2" pid="$3" out="$4" attempt code="" error="" retried=""
+  for attempt in 1 2 3; do
+    _rag_require_lock_owner
+    code=$(curl -s -m 1920 -o "$out" -w '%{http_code}' -X POST \
+      "$API/goldstandard/regenerate" -H 'Content-Type: application/json' \
+      -d "{\"session_id\":\"$sid\",\"pair_id\":\"$pid\"}")
+    error=$(python3 -c "import json,sys
+try: print(json.load(open(sys.argv[1]))['error']['code'])
+except Exception: print('')" "$out" 2>/dev/null)
+    { [ "$code" = 502 ] && [ "$error" = PAIR_GENERATION_FAILED ]; } || break
+    [ "$attempt" = 3 ] || retried="${retried:+$retried, }attempt $attempt HTTP $code $error"
+  done
+  [ "$code" = 200 ]
+  check "$name" $? "HTTP $code${error:+ $error} after $attempt attempt(s)"
+  if [ "$code" = 200 ] && [ "$attempt" -gt 1 ]; then
+    printf '      passed on attempt %s of 3; retried: %s\n' "$attempt" "$retried"
   fi
 }
 
@@ -36534,14 +37784,27 @@ finally:
 # Build and answer models (#671): preparation and gold standard generation use
 # the build model, query uses the answer model.
 #
-# Slow only (it pulls a small model and makes real LLM calls), so a run with
-# RAG_SKIP_SLOW=1 skips it; every other check stays on one model. It runs
+# Its model checks are slow (they pull a small model and make real LLM calls),
+# so a run with RAG_SKIP_SLOW=1 skips them; its host test (below) runs in every
+# run but an external-Ollama one. Every other check stays on one model. It runs
 # llm_split.py in the api container with BUILD_LLM_MODEL set to a small model
 # for that process only, leaving the answer model as compose sets it: the API
 # itself and the compose settings are not changed. Its collection is
 # VfyLlmSplit, removed at the end; it creates no preparation document and no
-# gold standard session.
+# gold standard session. Its model pull is retried on a 5xx; a pull that fails
+# anyway is one failed check, with the model checks skipped (#922).
+# ../tests/test_llm_split.py checks both on the host, in every run but an
+# external-Ollama one.
+#
+# External-Ollama mode (#673) skips it: the Ollama there is the host's own,
+# shared with other apps, and rag-docker never pulls or deletes a model in it.
 cd "$(dirname "$0")" && . ./lib.sh
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  section "Build and answer models (#671)"
+  skip "preparation and gold standard on the build model, query on the answer model" \
+    "external-Ollama mode: this suite pulls and deletes qwen2.5:0.5b, and an external Ollama is shared, so rag-docker never writes models to it (#673)"
+  summary; exit $?
+fi
 REPO_ROOT="$(cd ../.. && pwd)"
 FIX="${RAG_FIXTURES:-/tmp/rag-verify-fixtures}"
 [ -d "$FIX" ] || python3 ./fixtures.py "$FIX" >/dev/null
@@ -36552,6 +37815,9 @@ OUT="$(mktemp)"
 trap 'rm -f "$OUT" /tmp/vfy_llm_split_ingest.json' EXIT
 
 section "Build and answer models (#671)"
+
+python3 "$REPO_ROOT/scripts/tests/test_llm_split.py"
+check "llm_split.py retries its model pull on a 5xx and reports a failed pull as one setup error (#922)" $?
 
 if [ "$SKIP_SLOW" = "1" ]; then
   skip "preparation and gold standard on the build model, query on the answer model" \
@@ -36567,9 +37833,18 @@ check_eq "the collection for the query is ingested" "$(wait_for_job "/ingest/job
 
 (cd "$REPO_ROOT" && docker compose exec -T -e BUILD_LLM_MODEL="$SMALL" -e RAG_LLM_SPLIT_COLLECTION="$C" \
   api python - < scripts/verify/llm_split.py) > "$OUT"
-check "llm_split.py ran to the end" $? "$(tail -c 400 "$OUT")"
+ran=$?
 
 f() { python3 -c "import json,sys;print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]).get(sys.argv[2]))" "$OUT" "$1" 2>/dev/null; }
+# A pull that failed is one setup error, not a failure of every check below (#922).
+setup_error="$(f setup_error)"
+if [ -n "$setup_error" ] && [ "$setup_error" != "None" ]; then
+  check "the build model is pulled into the verify project's Ollama" 1 "$setup_error"
+  skip "the build and answer model checks" "they need the build model pulled"
+  drop_collection "$C"
+  summary; exit $?
+fi
+check "llm_split.py ran to the end" "$ran" "$(tail -c 400 "$OUT")"
 check_eq "with BUILD_LLM_MODEL set, the API resolves it as the build model" "$(f build_model)" "$SMALL"
 answer="$(f answer_model)"
 [ -n "$answer" ] && [ "$answer" != "None" ] && [ "$answer" != "$SMALL" ]
@@ -36604,20 +37879,35 @@ standard pair and one query through the services' own code, recording the model
 Ollama reports in each /api/chat reply (the calls themselves are unchanged).
 Preparation writes its parts to a temporary folder and the pair isn't stored,
 so nothing is left behind; the build model is deleted from Ollama at the end.
+The pull is tried again when Ollama answers with a 5xx (3 attempts, waiting 5 s
+and then 10 s); a pull that still fails, or fails another way, runs no task and
+is reported as `setup_error` (#922).
 Prints one JSON line: the resolved models (as set, and as `name:tag`) and, per
 task, the sorted set of models that answered (Ollama's names, `name:tag`) and,
-when the task raised, `<task>_error`.
+when the task raised, `<task>_error`; or, when the pull failed, `setup_error`.
+
+In external-Ollama mode (RAG_EXTERNAL_OLLAMA=true) it refuses before any request
+and exits 2: that Ollama is shared, and rag-docker never pulls or deletes a model
+in it (#673). Suite 23 skips in that mode before it gets here.
 """
 import asyncio
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
 
 from config import settings
+
+if settings.rag_external_ollama:
+    print(f"llm_split.py: refused in external-Ollama mode (RAG_EXTERNAL_OLLAMA=true): it pulls and "
+          f"deletes {settings.build_model}, and an external Ollama is shared, so rag-docker never "
+          "writes models to it (#673)", file=sys.stderr)
+    sys.exit(2)
+
 from services import goldstandard, preparation, preparation_jobs, rag_pipeline
 
 COLLECTION = os.environ["RAG_LLM_SPLIT_COLLECTION"]
@@ -36638,9 +37928,30 @@ out = {"build_model": settings.build_model, "answer_model": settings.answer_mode
        "answer_tagged": tagged(settings.answer_model)}
 build = settings.build_model
 
-# The build model, pulled into the verify project's Ollama (removed below).
-httpx.post(f"{BASE}/api/pull", json={"name": build, "stream": False},
-           timeout=1800).raise_for_status()
+# The build model, pulled into the verify project's Ollama (removed below). A
+# 5xx, which a busy Ollama gives now and then, is tried again (#922).
+PULL_WAITS = (5, 10)                  # seconds before the 2nd and the 3rd attempt
+PULL_ATTEMPTS = len(PULL_WAITS) + 1
+
+
+def pull(name):
+    """Pulls name into Ollama: None once it is pulled, else why it wasn't."""
+    for attempt in range(1, PULL_ATTEMPTS + 1):
+        try:
+            response = httpx.post(f"{BASE}/api/pull", json={"name": name, "stream": False},
+                                  timeout=1800)
+        except httpx.HTTPError as exc:
+            return f"{type(exc).__name__}: {exc}"
+        if response.is_success:
+            return None
+        if response.status_code < 500 or attempt == PULL_ATTEMPTS:
+            tries = f"{attempt} attempt" + ("s" if attempt > 1 else "")
+            return f"HTTP {response.status_code} after {tries}: {response.text[:200]}"
+        wait = PULL_WAITS[attempt - 1]
+        print(f"pull of {name}: attempt {attempt} of {PULL_ATTEMPTS} answered HTTP "
+              f"{response.status_code}; trying again in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+
 
 seen = []
 real_post = httpx.AsyncClient.post
@@ -36694,9 +38005,13 @@ async def query():
 
 
 try:
-    task("prepare", prepare())
-    task("goldstandard", gold_pair())
-    task("query", query())
+    failed = pull(build)
+    if failed:
+        out["setup_error"] = f"could not pull {build} into the verify project's Ollama: {failed}"
+    else:
+        task("prepare", prepare())
+        task("goldstandard", gold_pair())
+        task("query", query())
 finally:
     httpx.AsyncClient.post = real_post
     try:
@@ -38105,6 +39420,612 @@ if __name__ == "__main__":
     sys.exit(main(sys.argv))
 ```
 
+### scripts/verify/25_weaviate_upgrade.sh
+
+```bash
+#!/usr/bin/env bash
+# The Weaviate upgrade path (#805): data written by the previous Weaviate opens
+# on the checkout's, and a restart after a Raft snapshot works on upgraded data.
+#
+# Full runs only (maintainer decision 2026-11-26): a run with RAG_SKIP_SLOW=1,
+# CI's among them, skips it. The tag it upgrades from is RAG_WEAVIATE_FROM, or
+# else the one in origin/main's docker-compose.yml, the last release; the tag it
+# upgrades to is the checkout's. When they are the same, the write, restart and
+# restart-after-snapshot steps still run on that one version.
+#
+# Only on the verify project as stack.sh sets it up (the condition of removing
+# its volumes, #465): weaviate_upgrade.py creates a throwaway container, volume
+# and internal network labelled as part of rag-verify, publishes nothing, and
+# removes them at the end; `stack.sh down` removes whatever a killed run leaves.
+# It never touches the project's own services or volumes, and removes no image.
+cd "$(dirname "$0")" && . ./lib.sh
+REPO_ROOT="$(cd ../.. && pwd)"
+require_stack
+OUT="$(mktemp)"; ERR="$(mktemp)"; CONFIG="$(mktemp)"
+trap 'rm -f "$OUT" "$ERR" "$CONFIG"' EXIT
+
+section "Weaviate upgrade path (#805)"
+
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "the Weaviate upgrade path from the release on main to the checkout" \
+    "full runs only; set RAG_SKIP_SLOW=0 to include it"
+  summary; exit $?
+fi
+
+refusal=$(volume_removal_refusal_reason)
+if [ -n "$refusal" ]; then
+  check "the Weaviate upgrade path runs only on the verify project" 1 "$refusal"
+  summary; exit $?
+fi
+
+_rag_require_lock_owner
+if ! (cd "$REPO_ROOT" && docker compose config --format json) > "$CONFIG" 2> "$ERR"; then
+  check "the verify project's configuration resolves" 1 "$(tail -c 400 "$ERR")"
+  summary; exit $?
+fi
+api_image=$(cd "$REPO_ROOT" && docker compose images -q api 2>/dev/null | head -n 1)
+if [ -z "$api_image" ]; then
+  check "the verify project's api image is there" 1 "docker compose images -q api gave nothing"
+  summary; exit $?
+fi
+
+python3 ./weaviate_upgrade.py run --checkout "$REPO_ROOT" --api-image "$api_image" \
+  --compose-json "$CONFIG" > "$OUT" 2> "$ERR"
+status=$?
+lines=0
+while IFS=$'\t' read -r result name detail; do
+  case "$result" in
+    PASS) check "$name" 0; lines=$((lines+1)) ;;
+    FAIL) check "$name" 1 "$detail"; lines=$((lines+1)) ;;
+  esac
+done < "$OUT"
+if [ "$lines" -eq 0 ] || { [ "$status" -ne 0 ] && [ "$FAIL" -eq 0 ]; }; then
+  check "weaviate_upgrade.py ran to the end" 1 "exit $status: $(tail -c 600 "$ERR")"
+fi
+summary
+```
+
+### scripts/verify/weaviate_upgrade.py
+
+```python
+"""The Weaviate upgrade path, on throwaway resources of the verify project (#805).
+
+Run by 25_weaviate_upgrade.sh, in full runs only. Host side, standard library, Python 3.9+:
+
+    python3 weaviate_upgrade.py run --checkout DIR --api-image ID --compose-json FILE
+
+FILE is the verify project's `docker compose config --format json`. The check starts the
+previous Weaviate tag (RAG_WEAVIATE_FROM, or the tag in origin/main's docker-compose.yml) on a
+fresh volume, writes a collection with vectors, stops it, starts the checkout's tag on the same
+volume and compares what reads back. It then makes Weaviate take a Raft snapshot, restarts it
+and compares again.
+
+Everything it creates, a container, a volume and an internal network, is named
+rag-verify-wvup-<hex> and labelled as part of the rag-verify project, so `stack.sh down` removes
+whatever a killed run leaves; nothing is published on the host. The requests come from one-off
+containers of the verify project's api image, which run this same file in client mode:
+
+    python - client <phase> <host> < weaviate_upgrade.py      (in the api image)
+
+with the weaviate-client the API uses. Images are never removed: the previous tag may be the one
+the live stack runs.
+
+Prints one line per check, `PASS<TAB>name` or `FAIL<TAB>name<TAB>detail`, and exits 1 when any
+check failed.
+"""
+import json
+import math
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+IMAGE = 'semitechnologies/weaviate'
+TAG = re.compile(r'^\d+\.\d+\.\d+$')
+COMPOSE_PIN = re.compile(r'^\s+image: ' + re.escape(IMAGE) + r':(\S+)\s*$', re.M)
+LABEL_PROJECT = 'com.docker.compose.project=rag-verify'
+LABEL_CHECK = 'rag-verify.check=weaviate-upgrade'
+# Low enough that a snapshot is taken within the check (compose: 128 and 30).
+SNAPSHOT_ENV = {'RAFT_SNAPSHOT_THRESHOLD': '8', 'RAFT_SNAPSHOT_INTERVAL': '2'}
+DATA_PATH = '/var/lib/weaviate'
+COLLECTION = 'VfyUpgrade'
+CHURN_PREFIX = 'VfyUpgradeChurn'
+OBJECTS = 12
+CHURN = 12
+DIMENSIONS = 8
+READY_S = 300
+SNAPSHOT_S = 180
+STOP_GRACE_S = 60
+POLL_S = 2
+VECTOR_TOLERANCE = 1e-6
+DISTANCE_TOLERANCE = 1e-5
+
+
+class Refusal(Exception):
+    """The check can't run as asked; the message says why and what to do."""
+
+
+class StepFailed(Exception):
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+# ── tags (D2) ────────────────────────────────────────────────────────────────
+
+def _version(tag):
+    return tuple(int(part) for part in tag.split('.'))
+
+
+def git_main_compose(checkout):
+    """origin/main's docker-compose.yml, or None when it can't be read. Never fetches."""
+    try:
+        result = subprocess.run(['git', '-C', str(checkout), 'show', 'origin/main:docker-compose.yml'],
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def resolve_tags(compose, env, main_compose):
+    """(from_tag, from_source, to_tag). `main_compose` is a callable giving origin/main's
+    docker-compose.yml text, or None."""
+    image = str(compose.get('services', {}).get('weaviate', {}).get('image', ''))
+    prefix = IMAGE + ':'
+    to_tag = image[len(prefix):] if image.startswith(prefix) else ''
+    if not TAG.match(to_tag):
+        raise Refusal("the checkout's Weaviate image is '{}', not {}:<X.Y.Z>".format(image, IMAGE))
+    override = env.get('RAG_WEAVIATE_FROM', '')
+    if override:
+        from_tag, source = override, 'RAG_WEAVIATE_FROM'
+        if not TAG.match(from_tag):
+            raise Refusal("RAG_WEAVIATE_FROM must be a plain X.Y.Z Weaviate tag, not '{}'".format(from_tag))
+    else:
+        text = main_compose()
+        match = COMPOSE_PIN.search(text) if text is not None else None
+        if match is None:
+            raise Refusal("origin/main's docker-compose.yml can't be read or names no {} image; "
+                          "set RAG_WEAVIATE_FROM=<X.Y.Z> to the tag to upgrade from".format(IMAGE))
+        from_tag, source = match.group(1), 'origin/main'
+        if not TAG.match(from_tag):
+            raise Refusal("origin/main pins Weaviate '{}', not a plain X.Y.Z tag; "
+                          "set RAG_WEAVIATE_FROM=<X.Y.Z>".format(from_tag))
+    if _version(from_tag) > _version(to_tag):
+        raise Refusal('{} ({}) is newer than the checkout\'s {}: that is not an upgrade'.format(
+            from_tag, source, to_tag))
+    return from_tag, source, to_tag
+
+
+def weaviate_env(compose):
+    """The verify project's weaviate environment, with the snapshot settings lowered."""
+    env = compose.get('services', {}).get('weaviate', {}).get('environment') or {}
+    if isinstance(env, list):          # compose normally gives a mapping; accept KEY=VALUE too
+        env = dict(item.split('=', 1) if '=' in item else (item, '') for item in env)
+    merged = {str(key): '' if value is None else str(value) for key, value in env.items()}
+    merged.update(SNAPSHOT_ENV)
+    return ['{}={}'.format(key, merged[key]) for key in sorted(merged)]
+
+
+# ── comparing what reads back (S8) ───────────────────────────────────────────
+
+def compare(baseline, current):
+    """None when `current` reads back as `baseline`, else the first difference."""
+    if current.get('schema') != baseline.get('schema'):
+        return 'schema differs: {} != {}'.format(json.dumps(current.get('schema')),
+                                                 json.dumps(baseline.get('schema')))
+    if current.get('count') != baseline.get('count'):
+        return 'count {} != {}'.format(current.get('count'), baseline.get('count'))
+    want, got = baseline.get('objects', {}), current.get('objects', {})
+    if sorted(got) != sorted(want):
+        return 'object ids differ: {} != {}'.format(sorted(got), sorted(want))
+    for key in sorted(want):
+        if got[key].get('properties') != want[key].get('properties'):
+            return 'object {} properties {} != {}'.format(key, got[key].get('properties'),
+                                                          want[key].get('properties'))
+        a, b = got[key].get('vector') or [], want[key].get('vector') or []
+        if len(a) != len(b) or any(abs(x - y) > VECTOR_TOLERANCE for x, y in zip(a, b)):
+            return 'object {} vector {} != {}'.format(key, a, b)
+    a, b = current.get('near', []), baseline.get('near', [])
+    if [hit[0] for hit in a] != [hit[0] for hit in b]:
+        return 'nearVector ids {} != {}'.format([hit[0] for hit in a], [hit[0] for hit in b])
+    for (key, x), (_, y) in zip(a, b):
+        if abs(x - y) > DISTANCE_TOLERANCE:
+            return 'nearVector distance of {} {} != {}'.format(key, x, y)
+    return None
+
+
+# ── Docker ───────────────────────────────────────────────────────────────────
+
+class Docker:
+    def run(self, args, input=None, timeout=120):
+        try:
+            result = subprocess.run(['docker'] + list(args), input=input, capture_output=True,
+                                    text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, '', 'docker {} timed out after {}s'.format(' '.join(args[:2]), timeout)
+        except OSError as exc:
+            return 127, '', str(exc)
+        return result.returncode, result.stdout, result.stderr
+
+
+def _tail(text, lines=5):
+    return ' | '.join(line.strip() for line in (text or '').strip().splitlines()[-lines:])
+
+
+def _one_line(text, limit=800):
+    text = re.sub(r'\s+', ' ', str(text)).strip()
+    return text if len(text) <= limit else text[:limit] + '...'
+
+
+class Run:
+    def __init__(self, docker, api_image, compose, tags, script, sleep=time.sleep, clock=time.monotonic,
+                 name=None, out=sys.stdout):
+        self.docker = docker
+        self.api_image = api_image
+        self.compose = compose
+        self.from_tag, self.source, self.to_tag = tags
+        self.script = script
+        self.sleep = sleep
+        self.clock = clock
+        self.name = name or 'rag-verify-wvup-' + secrets.token_hex(4)
+        self.out = out
+        self.failed = False
+
+    # results
+    def result(self, name, ok, detail=''):
+        if ok:
+            self.out.write('PASS\t{}\n'.format(_one_line(name)))
+        else:
+            self.failed = True
+            self.out.write('FAIL\t{}\t{}\n'.format(_one_line(name), _one_line(detail or 'failed')))
+        self.out.flush()
+
+    def labels(self):
+        return ['--label', LABEL_PROJECT, '--label', LABEL_CHECK]
+
+    # resources
+    def cleanup_leftovers(self):
+        filters = ['--filter', 'label=' + LABEL_PROJECT, '--filter', 'label=' + LABEL_CHECK]
+        for listing, remove in ((['ps', '-aq'], ['rm', '-f']), (['volume', 'ls', '-q'], ['volume', 'rm']),
+                                (['network', 'ls', '-q'], ['network', 'rm'])):
+            code, out, _ = self.docker.run(listing + filters)
+            ids = out.split() if code == 0 else []
+            if ids:
+                self.docker.run(remove + ids)
+
+    def ensure_image(self, tag):
+        image = '{}:{}'.format(IMAGE, tag)
+        if self.docker.run(['image', 'inspect', image])[0] == 0:
+            return
+        code, out, err = self.docker.run(['pull', image], timeout=600)
+        if code != 0:
+            raise StepFailed('docker pull {} failed: {}'.format(image, _tail(out + '\n' + err)))
+
+    def create(self):
+        for args in (['network', 'create', '--internal'] + self.labels() + [self.name],
+                     ['volume', 'create'] + self.labels() + [self.name]):
+            code, out, err = self.docker.run(args)
+            if code != 0:
+                raise StepFailed('docker {} failed: {}'.format(' '.join(args[:2]), _tail(out + '\n' + err)))
+
+    def diagnostics(self):
+        _, state, _ = self.docker.run(['inspect', '-f', '{{.State.Status}} exit={{.State.ExitCode}}', self.name])
+        _, out, err = self.docker.run(['logs', '--tail', '20', self.name])
+        return 'state: {}; last log lines: {}'.format(state.strip() or 'unknown', _tail(out + '\n' + err, 20))
+
+    def start(self, tag):
+        args = ['run', '-d', '--name', self.name] + self.labels() + ['--network', self.name,
+                '-v', '{}:{}'.format(self.name, DATA_PATH)]
+        for pair in weaviate_env(self.compose):
+            args += ['-e', pair]
+        args.append('{}:{}'.format(IMAGE, tag))
+        code, out, err = self.docker.run(args, timeout=300)
+        if code != 0:
+            raise StepFailed('docker run {}:{} failed: {}'.format(IMAGE, tag, _tail(out + '\n' + err)))
+        self.wait_ready()
+
+    def wait_ready(self):
+        deadline = self.clock() + READY_S
+        while True:
+            code, _, _ = self.docker.run(['exec', self.name, 'wget', '-q', '--spider',
+                                          'http://localhost:8080/v1/.well-known/ready'], timeout=30)
+            if code == 0:
+                return
+            _, running, _ = self.docker.run(['inspect', '-f', '{{.State.Running}}', self.name])
+            if running.strip() != 'true':
+                raise StepFailed('the container stopped before it was ready; ' + self.diagnostics())
+            if self.clock() >= deadline:
+                raise StepFailed('not ready within {}s; {}'.format(READY_S, self.diagnostics()))
+            self.sleep(POLL_S)
+
+    def stop(self):
+        code, out, err = self.docker.run(['stop', '-t', str(STOP_GRACE_S), self.name], timeout=STOP_GRACE_S + 60)
+        if code != 0:
+            raise StepFailed('docker stop failed: {}'.format(_tail(out + '\n' + err)))
+
+    def client(self, phase):
+        args = ['run', '--rm', '-i', '--network', self.name] + self.labels() + [
+            self.api_image, 'python', '-', 'client', phase, self.name]
+        code, out, err = self.docker.run(args, input=self.script, timeout=600)
+        lines = [line for line in out.strip().splitlines() if line.strip()]
+        try:
+            answer = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            answer = None
+        if code != 0 or not isinstance(answer, dict):
+            raise StepFailed('client {} failed (exit {}): {}'.format(phase, code, _tail(err + '\n' + out)))
+        return answer
+
+    def version(self, want):
+        got = self.client('meta').get('version')
+        if got != want:
+            raise StepFailed('/v1/meta reports {!r}, wanted {!r}'.format(got, want))
+
+    def snapshots(self):
+        code, out, _ = self.docker.run(['exec', self.name, 'find', DATA_PATH, '-path', '*snapshots*',
+                                        '-name', 'meta.json'], timeout=60)
+        return set(out.split()) if code == 0 else set()
+
+    def raft_listing(self):
+        _, out, err = self.docker.run(['exec', self.name, 'find', DATA_PATH + '/raft'], timeout=60)
+        return _tail(out + '\n' + err, 40)
+
+    def wait_snapshot(self, before):
+        deadline = self.clock() + SNAPSHOT_S
+        while True:
+            if self.snapshots() - before:
+                return
+            if self.clock() >= deadline:
+                raise StepFailed('no new Raft snapshot within {}s; {} holds: {}'.format(
+                    SNAPSHOT_S, DATA_PATH + '/raft', self.raft_listing()))
+            self.sleep(POLL_S)
+
+    def remove(self):
+        self.docker.run(['rm', '-f', self.name], timeout=120)
+        self.docker.run(['volume', 'rm', self.name])
+        self.docker.run(['network', 'rm', self.name])
+        left = []
+        for kind, listing in (('container', ['ps', '-aq']), ('volume', ['volume', 'ls', '-q']),
+                              ('network', ['network', 'ls', '-q'])):
+            code, out, _ = self.docker.run(listing + ['--filter', 'name=' + self.name,
+                                                      '--filter', 'label=' + LABEL_CHECK])
+            if code != 0 or out.strip():
+                left.append(kind)
+        self.result('the throwaway container, volume and network are removed', not left,
+                    'left: ' + ', '.join(left) + ' ' + self.name)
+
+    # the steps (S6)
+    def steps(self):
+        f, t = self.from_tag, self.to_tag
+
+        def step(name, action):
+            try:
+                action()
+            except StepFailed as exc:
+                self.result(name, False, exc.detail)
+                return False
+            self.result(name, True)
+            return True
+
+        state = {}
+
+        def first_start():
+            self.ensure_image(f)
+            self.create()
+            self.start(f)
+            self.version(f)
+
+        def write():
+            state['baseline'] = self.client('write')
+            if state['baseline'].get('count') != OBJECTS:
+                raise StepFailed('wrote {} objects, {} read back'.format(OBJECTS, state['baseline'].get('count')))
+
+        def upgrade():
+            self.stop()
+            code, out, err = self.docker.run(['rm', self.name])
+            if code != 0:
+                raise StepFailed('docker rm failed: {}'.format(_tail(out + '\n' + err)))
+            self.start(t)
+            self.version(t)
+
+        def same(after):
+            def check():
+                current = self.client('read')
+                difference = compare(state['baseline'], current)
+                if difference:
+                    raise StepFailed(difference)
+                if after:
+                    churned = [c for c in current.get('collections', []) if c.startswith(CHURN_PREFIX)]
+                    if churned:
+                        raise StepFailed('throwaway collections still exist: {}'.format(churned))
+            return check
+
+        def snapshot():
+            before = self.snapshots()
+            answer = self.client('churn')
+            if answer.get('churned') != CHURN:
+                raise StepFailed('churn answered {}'.format(answer))
+            self.wait_snapshot(before)
+
+        def restart():
+            self.stop()
+            code, out, err = self.docker.run(['start', self.name], timeout=120)
+            if code != 0:
+                raise StepFailed('docker start failed: {}'.format(_tail(out + '\n' + err)))
+            self.wait_ready()
+            self.version(t)
+
+        plan = (
+            ('{f} starts on a fresh volume and reports {f}', first_start),
+            ('data written on {f} reads back ({n} objects with vectors)', write),
+            ("{t} starts on {f}'s volume and reports {t}", upgrade),
+            ('after the upgrade the schema, count, objects and nearVector match', same(False)),
+            ('{t} takes a Raft snapshot after {c} collections are created and deleted', snapshot),
+            ('{t} restarts after the snapshot and reports {t}', restart),
+            ('after the restart the data matches and the throwaway collections are gone', same(True)),
+        )
+        for name, action in plan:
+            if not step(name.format(f=f, t=t, n=OBJECTS, c=CHURN), action):
+                return
+
+    def run(self):
+        self.cleanup_leftovers()
+        try:
+            self.steps()
+        finally:
+            self.remove()
+        return 1 if self.failed else 0
+
+
+def host_main(argv, docker=None, env=None, main_compose=None, out=sys.stdout):
+    import argparse
+    parser = argparse.ArgumentParser(prog='weaviate_upgrade.py')
+    parser.add_argument('command', choices=['run'])
+    parser.add_argument('--checkout', required=True)
+    parser.add_argument('--api-image', required=True)
+    parser.add_argument('--compose-json', required=True)
+    args = parser.parse_args(argv)
+    env = os.environ if env is None else env
+    compose = json.loads(Path(args.compose_json).read_text())
+    if main_compose is None:
+        def main_compose():
+            return git_main_compose(args.checkout)
+    try:
+        tags = resolve_tags(compose, env, main_compose)
+    except Refusal as exc:
+        out.write('FAIL\tthe upgrade path to the checkout\'s Weaviate\t{}\n'.format(_one_line(exc)))
+        return 1
+    f, source, t = tags
+    out.write('PASS\tupgrade path {} ({}) -> {} (checkout){}\n'.format(
+        f, source, t, ': same version' if f == t else ''))
+    out.flush()
+    script = Path(__file__).read_text()
+    return Run(docker or Docker(), args.api_image, compose, tags, script, out=out).run()
+
+
+# ── client mode, in the api image ────────────────────────────────────────────
+
+def _http_json(host, path):
+    import urllib.request
+    with urllib.request.urlopen('http://{}:8080{}'.format(host, path), timeout=60) as response:
+        return json.loads(response.read().decode())
+
+
+def _connect(host):
+    import weaviate
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return weaviate.connect_to_custom(http_host=host, http_port=8080, http_secure=False,
+                                              grpc_host=host, grpc_port=50051, grpc_secure=False)
+        except Exception:                          # noqa: BLE001 — gRPC can lag /ready
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
+def _vector(i):
+    return [math.sin(i + k) for k in range(DIMENSIONS)]
+
+
+def _read(host, client):
+    from weaviate.classes.query import MetadataQuery
+    schema = _http_json(host, '/v1/schema/' + COLLECTION)
+    projection = {
+        'class': schema.get('class'),
+        'properties': sorted([p.get('name'), p.get('dataType')] for p in schema.get('properties', [])),
+        'vectorizer': schema.get('vectorizer'),
+        'vectorIndexType': schema.get('vectorIndexType'),
+        'distance': (schema.get('vectorIndexConfig') or {}).get('distance'),
+    }
+    coll = client.collections.get(COLLECTION)
+    count = coll.aggregate.over_all(total_count=True).total_count
+    objects = {}
+    for i in range(OBJECTS):
+        key = str(uuid.UUID(int=i + 1))
+        obj = coll.query.fetch_object_by_id(key, include_vector=True)
+        if obj is None:
+            objects[key] = {'properties': None, 'vector': None}
+            continue
+        vector = obj.vector
+        if isinstance(vector, dict):
+            vector = vector.get('default', next(iter(vector.values()), None))
+        objects[key] = {'properties': json.loads(json.dumps(obj.properties, sort_keys=True, default=str)),
+                        'vector': list(vector) if vector is not None else None}
+    hits = coll.query.near_vector(near_vector=[math.cos(k) for k in range(DIMENSIONS)], limit=5,
+                                  return_metadata=MetadataQuery(distance=True)).objects
+    near = [[str(hit.uuid), hit.metadata.distance] for hit in hits]
+    collections = sorted(c.get('class') for c in _http_json(host, '/v1/schema').get('classes', []))
+    return {'schema': projection, 'count': count, 'objects': objects, 'near': near, 'collections': collections}
+
+
+def client_main(argv):
+    phase, host = argv[0], argv[1]
+    if phase == 'meta':
+        print(json.dumps({'version': _http_json(host, '/v1/meta').get('version')}))
+        return 0
+    from datetime import datetime, timedelta, timezone
+    from weaviate.classes.config import Configure, DataType, Property, VectorDistances
+    from weaviate.classes.data import DataObject
+    client = _connect(host)
+    try:
+        if phase == 'write':
+            # As weaviate_client._create_collection_sync creates a collection, with its defaults.
+            client.collections.create(
+                name=COLLECTION,
+                vectorizer_config=Configure.Vectorizer.text2vec_ollama(
+                    # Never called: every object carries its vector.
+                    api_endpoint='http://ollama:11434', model='nomic-embed-text',
+                    vectorize_collection_name=False),
+                vector_index_config=Configure.VectorIndex.hnsw(distance_metric=VectorDistances.COSINE,
+                                                               ef_construction=128, max_connections=64, ef=64),
+                properties=[
+                    Property(name='content', data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
+                    Property(name='source_file', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='source_type', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='chunk_index', data_type=DataType.INT, index_filterable=True),
+                    Property(name='chunk_strategy', data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
+                    Property(name='chunk_size', data_type=DataType.INT, index_filterable=True),
+                    Property(name='chunk_overlap', data_type=DataType.INT, index_filterable=True),
+                    Property(name='created_at', data_type=DataType.DATE, index_filterable=True),
+                ])
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            objects = [DataObject(uuid=uuid.UUID(int=i + 1), vector=_vector(i), properties={
+                'content': 'Upgrade check chunk {} of the Weaviate upgrade path.'.format(i),
+                'source_file': 'upgrade-{}.txt'.format(i % 3), 'source_type': 'txt',
+                'chunk_index': i, 'chunk_strategy': 'fixed', 'chunk_size': 400, 'chunk_overlap': 40,
+                'created_at': start + timedelta(days=i)}) for i in range(OBJECTS)]
+            outcome = client.collections.get(COLLECTION).data.insert_many(objects)
+            if outcome.has_errors:
+                print('insert errors: {}'.format(getattr(outcome, 'errors', outcome)), file=sys.stderr)
+                return 1
+            print(json.dumps(_read(host, client)))
+        elif phase == 'read':
+            print(json.dumps(_read(host, client)))
+        elif phase == 'churn':
+            for i in range(CHURN):
+                name = '{}{}'.format(CHURN_PREFIX, i)
+                client.collections.create(name=name, vectorizer_config=Configure.Vectorizer.none())
+                client.collections.delete(name)
+            print(json.dumps({'churned': CHURN}))
+        else:
+            print('unknown phase {!r}'.format(phase), file=sys.stderr)
+            return 2
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'client':
+        sys.exit(client_main(sys.argv[2:]))
+    sys.exit(host_main(sys.argv[1:]))
+```
+
 ### scripts/tests/test_lan_mode.py
 
 ````python
@@ -39385,6 +41306,1359 @@ class ImplementationNotes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+```
+
+### scripts/verify/26_external_ollama.sh
+
+```bash
+#!/usr/bin/env bash
+# External-Ollama mode (#673): SPECIFICATIONS.md §2.7 and §10.12.
+#
+# Every run runs test_external_ollama.py in the API image with no network, and
+# test_check_external_ollama.py on the host (the helper, with stub tools). The
+# external-mode checks need `stack.sh run --external-ollama`, on a host with a
+# native Ollama set up as README "External Ollama (native)" says (its models
+# pulled): no ollama service runs and the ollama-relay does, the api
+# container's check passes, /api/health/details reports the version and what
+# the shared Ollama has loaded, ingest proves Weaviate reaches the host's
+# Ollama through the ollama-relay (#966), the relay passes only the calls
+# SPECIFICATIONS.md §2.7 lists and refuses any other path with 403 (#972),
+# export with models is refused and
+# one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
+# questions return the fixture. Anywhere else they are skipped. Nothing here
+# pulls, loads or unloads a model in the host's Ollama.
+cd "$(dirname "$0")" && . ./lib.sh
+REPO_ROOT="$(cd ../.. && pwd)"
+FIX="${RAG_FIXTURES:-/tmp/rag-verify-fixtures}"
+[ -d "$FIX" ] || python3 ./fixtures.py "$FIX" >/dev/null
+require_stack
+C="${PREFIX}ExtOllama"
+OUT="$(mktemp)"
+trap 'rm -f "$OUT" /tmp/vfy_eo.json' EXIT
+
+section "External-Ollama units: settings, requests, health, import, export, helper"
+API_IMAGE="$(cd "$REPO_ROOT" && docker compose images -q api)"
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$API_IMAGE" python scripts/tests/test_external_ollama.py)
+check "test_external_ollama.py registered regression checks" $?
+
+python3 "$REPO_ROOT/scripts/tests/test_check_external_ollama.py"
+check "check-external-ollama.sh: the listener check and its exit status, with stub tools (test_check_external_ollama.py)" $?
+
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" != 1 ]; then
+  skip "external-Ollama mode on a native Ollama: helper, health, ingest, export, import, reindex" \
+    "run stack.sh run --external-ollama"
+  summary
+  exit $?
+fi
+
+section "The stack runs no Ollama of its own"
+services=$(cd "$REPO_ROOT" && docker compose ps --services 2>/dev/null | tr '\n' ' ')
+case " $services " in
+  *" ollama "*) false ;;
+  *) true ;;
+esac
+check "no ollama service runs in the project" $? "services: $services"
+running=$(cd "$REPO_ROOT" && docker compose ps --services --filter status=running 2>/dev/null | tr '\n' ' ')
+case " $running " in
+  *" ollama-relay "*) true ;;
+  *) false ;;
+esac
+check "the ollama-relay runs (the name ollama, forwarding to the host's Ollama, #966)" $? "running: $running"
+# #966: the name `ollama` is only the relay's network alias, so the api and
+# Weaviate must resolve it to the relay's address and nothing else (a leftover
+# ollama container on rag-internal would answer to the same name).
+relay_ip=$(cd "$REPO_ROOT" && docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' \
+  "$(docker compose ps -q ollama-relay)" 2>/dev/null | tr -s ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+for svc in api weaviate; do
+  resolved=$(cd "$REPO_ROOT" && docker compose exec -T "$svc" getent ahostsv4 ollama </dev/null 2>/dev/null \
+    | awk '{print $1}' | sort -u | tr '\n' ' ')
+  [ -n "$relay_ip" ] && [ "$resolved" = "$relay_ip" ]
+  check "$svc resolves ollama to the ollama-relay alone" $? "ollama: ${resolved:-nothing}; relay: ${relay_ip:-not found}"
+done
+_rag_require_lock_owner
+(cd "$REPO_ROOT" && docker compose exec -T api python -m ollama_check </dev/null) > "$OUT" 2>&1
+check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
+grep -q "^ollama-check: ok: reached Ollama " "$OUT"
+check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
+
+section "The ollama-relay forwards only the §2.7 calls (#972)"
+# From the api container, through the name `ollama`. The refused requests are
+# ones the host's Ollama would answer with something other than 403 (GET / is
+# 200 "Ollama is running", /api/embeddings and /api/show 200, a delete or copy
+# of a missing model 404), sent with methods or names that change nothing if
+# the relay forwarded them; the relay's own 403 is nginx's page.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'PY') > "$OUT" 2>&1
+import httpx
+from config import settings
+from services import ollama_client
+base = ollama_client._BASE
+missing = "rag-verify-no-such-model:972"
+allowed = [("GET", "/api/version", None), ("GET", "/api/tags", None), ("GET", "/api/ps", None)]
+refused = [("GET", "/", None),
+           ("POST", "/api/embeddings", {"model": settings.embed_model, "prompt": "x"}),
+           ("POST", "/api/show", {"model": settings.embed_model}),
+           ("DELETE", "/api/delete", {"model": missing}),
+           ("POST", "/api/copy", {"source": missing, "destination": missing + "-copy"}),
+           ("GET", "/api/pull", None), ("GET", "/api/push", None), ("GET", "/api/create", None),
+           ("GET", "/api/generate", None), ("GET", "/api/chat/x", None)]
+with httpx.Client(timeout=30) as http:
+    for kind, cases in (("allowed", allowed), ("refused", refused)):
+        for method, path, body in cases:
+            r = http.request(method, base + path, json=body)
+            relay = r.status_code == 403 and "nginx" in r.text
+            print(kind, method, path, r.status_code, "relay-403" if relay else "-")
+PY
+sed 's/^/  relay: /' "$OUT"
+bad=$(awk '$1 == "allowed" && $4 != 200' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^allowed ' "$OUT")" = 3 ]
+check "GET /api/version, /api/tags and /api/ps pass through the relay (200)" $? "${bad:-$(head -5 "$OUT")}"
+bad=$(awk '$1 == "refused" && $5 != "relay-403"' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^refused ' "$OUT")" = 10 ]
+check "every other path, model management included, gets the relay's own 403" $? "${bad:-$(head -5 "$OUT")}"
+
+section "Health in external mode"
+check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"
+api_get "/health/details" > /tmp/vfy_eo.json
+python3 - /tmp/vfy_eo.json <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+version = d["services"]["ollama"].get("version")
+r = d.get("resources") or {}
+ok = (isinstance(version, str) and version
+      and r.get("memory", {}).get("status") == "external"
+      and "recommended_minimum_gb" not in r.get("memory", {})
+      and isinstance(r.get("ollama_loaded"), list))
+print(version)
+sys.exit(0 if ok else 1)
+PY
+check "/health/details reports the Ollama version, memory 'external' with no advice, and what Ollama has loaded" $? \
+  "$(head -c 400 /tmp/vfy_eo.json)"
+
+section "Ingest: Weaviate embeds through the host's Ollama"
+drop_collection "$C"; drop_collection "${C}Back"; make_collection "$C"
+curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixed" \
+  -F "chunk_size=150" -F "min_chunk_size=40" -F "files=@$FIX/policies.txt" > /tmp/vfy_eo.json
+job=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "the fixture is ingested (Weaviate's text2vec-ollama embedded it)" "$(wait_for_job "/ingest/job/$job" 900)" "completed"
+count=$(api_get "/collections" | python3 -c "
+import json, sys
+print([c['object_count'] for c in json.load(sys.stdin)['collections'] if c['name'] == sys.argv[1]][0])" "$C" 2>/dev/null)
+[ -n "$count" ] && [ "$count" -gt 0 ]
+check "the collection holds the fixture's chunks" $? "count '$count'"
+
+section "Export and import"
+code=$(curl -s -m 120 -o /tmp/vfy_eo.json -w '%{http_code}' -X POST "$API/export" \
+  -H 'Content-Type: application/json' -d "{\"encryption\":\"none\",\"collection\":\"$C\",\"include_models\":true}")
+check_eq "an export with models is refused (400 MODELS_NOT_EXPORTABLE)" \
+  "$code $(jfield "['error']['code']" < /tmp/vfy_eo.json)" "400 MODELS_NOT_EXPORTABLE"
+api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$C\",\"include_models\":false}" > /tmp/vfy_eo.json
+ejob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "an export without models completes" "$(wait_for_job "/export/job/$ejob" 1800)" "completed"
+pkg=$(api_get "/export/job/$ejob" | jfield "['filename']")
+api_post "/import" "{\"filename\":\"$pkg\",\"on_conflict\":\"rename\"}" > /tmp/vfy_eo.json
+ijob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "the package imports back under a new name" "$(wait_for_job "/import/job/$ijob" 1800)" "completed"
+api_get "/import/job/$ijob" > /tmp/vfy_eo.json
+python3 -c "
+import json, sys
+notes = json.load(open('/tmp/vfy_eo.json')).get('notes') or []
+sys.exit(0 if any('reported by the external Ollama' in n for n in notes) else 1)"
+check "the import checked the embedding model through the external Ollama" $? "$(head -c 400 /tmp/vfy_eo.json)"
+imported=$(jfield "['collection']" < /tmp/vfy_eo.json)
+
+section "Reindex keeps the stored endpoint (http://ollama:${RAG_VERIFY_OLLAMA_PORT:-11434})"
+api_post "/tune/reindex" "{\"collection\":\"$C\"}" > /tmp/vfy_eo.json
+rjob=$(jfield "['job_id']" < /tmp/vfy_eo.json)
+check_eq "a reindex of the collection completes" "$([ -n "$rjob" ] && wait_for_job "/tune/job/$rjob" 1800 || echo "refused: $(head -c 200 /tmp/vfy_eo.json)")" "completed"
+
+if [ "$SKIP_SLOW" = "1" ]; then
+  skip "hnsw and semantic questions through the host's Ollama" "set RAG_SKIP_SLOW=0 to include model calls"
+else
+  section "Questions through the host's Ollama"
+  for mode in hnsw semantic; do
+    api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$mode\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":true,\"response_format\":\"end_user\"}" > /tmp/vfy_eo.json
+    python3 -c "
+import json, sys
+d = json.load(open('/tmp/vfy_eo.json'))
+sys.exit(0 if d.get('answer', '').strip() and any(c.get('source_file') == 'policies.txt' for c in d.get('citations') or []) else 1)"
+    check "a $mode question is answered and cites the fixture" $? "$(head -c 300 /tmp/vfy_eo.json)"
+  done
+fi
+
+drop_collection "$C"
+[ -z "${imported:-}" ] || drop_collection "$imported"
+[ -z "${pkg:-}" ] || rm -f "${RAG_EXPORTS_DIR:?}/$pkg"
+summary
+exit $?
+```
+
+### scripts/check-external-ollama.sh
+
+```bash
+#!/usr/bin/env bash
+#
+# Check an external Ollama for rag-docker (#673): README "External Ollama (native)".
+#
+#   bash scripts/check-external-ollama.sh                        # on the host, from anywhere
+#   bash scripts/check-external-ollama.sh --host-only            # only the listener check
+#   bash scripts/check-external-ollama.sh --host-only --port N   # the listener check on another port (default 11434)
+#
+# 1. On this host (macOS or Linux): what listens on TCP port 11434 (or --port N,
+#    as stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT, #954). Ollama has
+#    no authentication, so it should listen only where Docker reaches it:
+#    loopback (127.0.0.1, ::1) with Docker Desktop, and on Linux the docker0
+#    bridge address too, which is safe only with the README's firewall rule (it
+#    can't see firewall rules). Any other address, or a wildcard (0.0.0.0, ::,
+#    *), is a warning: other machines on your network may reach it. On macOS,
+#    lsof without root sees only this user's sockets.
+# 2. From inside the api container: `python -m ollama_check`, which reaches
+#    Ollama as the stack does and checks its version and the models. It uses
+#    COMPOSE_FILE when set, else docker-compose.yml with
+#    docker-compose.external-ollama.yml.
+#
+# Exit status: 0 every check passed; 3 passed, with warnings; 1 a problem;
+# 2 a usage error. It only reads: it never pulls, changes or unloads a model,
+# and never changes Ollama's settings. Windows: see the README's PowerShell
+# lines (not yet verified).
+set -uo pipefail
+
+usage() {
+  sed -n '5,7p' "${BASH_SOURCE[0]}" | sed 's/^#  //' >&2
+  exit 2
+}
+
+HOST_ONLY=0
+PORT=11434
+PORT_SET=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host-only) HOST_ONLY=1; shift ;;
+    --port) [ "$#" -ge 2 ] || usage; PORT="$2"; PORT_SET=1; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage ;;
+  esac
+done
+
+# --port only with --host-only (#959): the container check reaches the api's
+# own configured port, whatever --port says.
+[ "$PORT_SET" = 0 ] || [ "$HOST_ONLY" = 1 ] || usage
+
+case "$PORT" in ''|*[!0-9]*) usage ;; esac
+[ "${#PORT}" -le 5 ] || usage
+PORT=$((10#$PORT))
+{ [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || usage
+WARNINGS=0
+PROBLEMS=0
+say() { printf 'check-external-ollama: %s: %s\n' "$1" "$2"; }
+warn() { WARNINGS=$((WARNINGS + 1)); say warning "$1"; }
+problem() { PROBLEMS=$((PROBLEMS + 1)); say problem "$1"; }
+
+OS="$(uname -s)"
+
+# The docker0 bridge address on Linux (where Ollama listens for the containers),
+# or nothing.
+docker0_address() {
+  [ "$OS" = Linux ] || return 0
+  command -v ip >/dev/null 2>&1 || return 0
+  ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+# Each address something listens on at $PORT, one per line, brackets removed.
+listeners() {
+  case "$OS" in
+    Darwin)
+      lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null \
+        | awk -v p=":$PORT" 'NR > 1 { for (i = 1; i <= NF; i++) if (index($i, p) && substr($i, length($i) - length(p) + 1) == p) print $i }'
+      ;;
+    *)
+      ss -ltnH "sport = :$PORT" 2>/dev/null | awk '{print $4}'
+      ;;
+  esac | sed -e "s/:$PORT\$//" -e 's/^\[//' -e 's/\]$//' -e 's/%.*$//' | sort -u
+}
+
+host_check() {
+  local tool addresses address docker0 allowed
+  case "$OS" in
+    Darwin) tool=lsof ;;
+    Linux) tool=ss ;;
+    *) warn "the listener check runs on macOS and Linux only; on Windows use the README's PowerShell lines."
+       return 0 ;;
+  esac
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    warn "couldn't check what listens on port $PORT: '$tool' isn't installed."
+    return 0
+  fi
+  docker0="$(docker0_address)"
+  allowed="127.0.0.1 or ::1"
+  [ -z "$docker0" ] || allowed="$docker0 (docker0), 127.0.0.1 or ::1"
+  addresses="$(listeners)"
+  if [ -z "$addresses" ]; then
+    if [ "$OS" = Darwin ]; then
+      # Without root, lsof lists only this user's sockets.
+      problem "nothing listens on port $PORT that this user can see: start Ollama (README \"External Ollama (native)\"). Without root, lsof lists only your own processes' sockets, so an Ollama run by another user (for example with sudo brew services) isn't seen; check with: sudo lsof -nP -iTCP:$PORT -sTCP:LISTEN"
+    else
+      problem "nothing listens on port $PORT on this host: start Ollama (README \"External Ollama (native)\")."
+    fi
+    return 0
+  fi
+  while IFS= read -r address; do
+    case "$address" in
+      127.0.0.1|::1)
+        say ok "Ollama listens on $address:$PORT (loopback)" ;;
+      0.0.0.0|::|'*')
+        warn "Ollama listens on every address ($address:$PORT), so other machines on your network may reach it. Ollama has no authentication; bind it to $allowed (README \"External Ollama (native)\")." ;;
+      *)
+        if [ -n "$docker0" ] && [ "$address" = "$docker0" ]; then
+          say ok "Ollama listens on $address:$PORT (docker0); this keeps it off your network only with the firewall rule in README \"External Ollama (native)\" step 3 that drops port $PORT on other interfaces"
+        else
+          warn "Ollama listens on $address:$PORT, which other machines on your network may reach. Ollama has no authentication; bind it to $allowed (README \"External Ollama (native)\")."
+        fi ;;
+    esac
+  done <<< "$addresses"
+}
+
+host_check
+
+if [ "$HOST_ONLY" = 0 ]; then
+  cd "$(dirname "${BASH_SOURCE[0]}")/.." || { problem "couldn't open the repository folder."; exit 1; }
+  export COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml:docker-compose.external-ollama.yml}"
+  if ! docker compose exec -T api python -m ollama_check </dev/null; then
+    problem "the api container's check failed (above), or the api container isn't running."
+  fi
+fi
+
+if [ "$PROBLEMS" -gt 0 ]; then
+  exit 1
+elif [ "$WARNINGS" -gt 0 ]; then
+  exit 3
+fi
+exit 0
+```
+
+### scripts/tests/test_external_ollama.py
+
+```python
+"""External-Ollama mode (#673): SPECIFICATIONS.md §2.7, RAG_EXPORT_SPECIFICATIONS.md §6.3.
+
+The settings (RAG_EXTERNAL_OLLAMA, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE), the bodies
+of rag-docker's own Ollama requests in both modes (num_ctx on chat only,
+keep_alive everywhere) and the embedding endpoint (`/api/embed` only, #936),
+the tag-exact model check, the version and, in external
+mode, the memory report and what Ollama has loaded in /health/details, the
+start-up lines for missing models, import's check-only path and the refused
+export with models, `python -m ollama_check`, the overlay file and the base
+file's two settings, install-offline.sh's options, and suite 23's llm_split.py
+refusing in external mode.
+
+Runs with the API's dependencies, on the host (`~/.venvs/rag-api/bin/python`) or
+in the built API image with no network (`26_external_ollama.sh`):
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_external_ollama.py
+
+Ollama is answered by an httpx mock transport; nothing reaches a backend.
+"""
+import asyncio
+import contextlib
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, os.environ.get("RAG_TEST_API_DIR") or str(ROOT / "api"))
+
+import httpx
+import yaml
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import ollama_check
+from config import Settings, settings
+from main import app
+from auth import testing as auth_testing
+from services import importer, model_bundle, ollama_client, ollama_startup, system_info, telemetry
+from services import weaviate_client as wc
+from services.packager import PackageError
+
+REAL_ASYNC_CLIENT = httpx.AsyncClient
+REAL_CLIENT = httpx.Client
+
+
+def tagged(model):
+    return model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+
+
+class FakeOllama:
+    """An Ollama answering /api/tags, /api/version, /api/ps, /api/chat and the two
+    embedding endpoints, recording every request's path and JSON body."""
+
+    def __init__(self, models=None, down=False, version="0.40.18", loaded=None,
+                 ps_fails=False, embed_model_missing=False, empty_embeddings=False):
+        self.models = models
+        self.down = down
+        self.version = version
+        self.embed_model_missing = embed_model_missing
+        self.empty_embeddings = empty_embeddings
+        self.loaded = loaded if loaded is not None else []
+        self.ps_fails = ps_fails
+        self.requests = []
+
+    def __call__(self, request):
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        if self.down:
+            raise httpx.ConnectError("connection refused", request=request)
+        path = request.url.path
+        if path == "/api/tags":
+            models = self.models
+            if models is None:
+                models = [settings.answer_model, settings.build_model, settings.embed_model]
+            return httpx.Response(200, json={"models": [{"name": tagged(m)} for m in models]})
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": self.version})
+        if path == "/api/ps":
+            if self.ps_fails:
+                return httpx.Response(500)
+            return httpx.Response(200, json={"models": self.loaded})
+        if path == "/api/chat":
+            return httpx.Response(200, json={"message": {"content": "an answer"}})
+        if path == "/api/embeddings":
+            # Still answered, with another vector, so a test sees which one was asked.
+            return httpx.Response(200, json={"embedding": [0.1, 0.2, 0.3]})
+        if path == "/api/embed":
+            if self.embed_model_missing:
+                # Ollama's own JSON error for a model it doesn't have.
+                return httpx.Response(404, json={"error": f'model "{body["model"]}" not found, '
+                                                          "try pulling it first"})
+            if self.empty_embeddings:
+                return httpx.Response(200, json={"embeddings": []})
+            return httpx.Response(200, json={"embeddings": [[0.4, 0.5, 0.6]]})
+        return httpx.Response(404)
+
+    @contextlib.contextmanager
+    def serving(self):
+        def async_factory(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(self)
+            return REAL_ASYNC_CLIENT(*args, **kwargs)
+
+        def sync_factory(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(self)
+            return REAL_CLIENT(*args, **kwargs)
+
+        with patch.object(httpx, "AsyncClient", async_factory), \
+                patch.object(httpx, "Client", sync_factory):
+            yield self
+
+    def bodies(self, path):
+        return [body for _, p, body in self.requests if p == path]
+
+
+def external(on=True):
+    return patch.object(settings, "rag_external_ollama", on)
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for key in ("RAG_EXTERNAL_OLLAMA", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE"):
+            os.environ.pop(key, None)
+
+    def test_defaults(self):
+        s = Settings(_env_file=None)
+        self.assertIs(s.rag_external_ollama, False)
+        self.assertEqual(s.ollama_num_ctx, 2048)
+        self.assertEqual(s.ollama_keep_alive, "5m")
+
+    def test_external_is_exactly_true_or_false(self):
+        for value, want in (("true", True), ("false", False)):
+            os.environ["RAG_EXTERNAL_OLLAMA"] = value
+            self.assertIs(Settings(_env_file=None).rag_external_ollama, want)
+        for value in ("yes", "1", "True", ""):
+            with self.subTest(value=value):
+                os.environ["RAG_EXTERNAL_OLLAMA"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("RAG_EXTERNAL_OLLAMA must be exactly true or false", str(caught.exception))
+
+    def test_num_ctx_bounds(self):
+        for value in ("256", "2048", "1048576"):
+            os.environ["OLLAMA_NUM_CTX"] = value
+            self.assertEqual(Settings(_env_file=None).ollama_num_ctx, int(value))
+        for value in ("255", "1048577", "0", "-1"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_NUM_CTX"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_NUM_CTX must be 256 to 1048576", str(caught.exception))
+
+    def test_keep_alive_is_a_duration(self):
+        for value in ("5m", "1h30m", "300", "-1", "0", "500ms", "1.5h", "30s"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_KEEP_ALIVE"] = value
+                self.assertEqual(Settings(_env_file=None).ollama_keep_alive, value)
+        for value in ("", "5x", "m", "5 m", "forever", "5m;"):
+            with self.subTest(value=value):
+                os.environ["OLLAMA_KEEP_ALIVE"] = value
+                with self.assertRaises(ValidationError) as caught:
+                    Settings(_env_file=None)
+                self.assertIn("OLLAMA_KEEP_ALIVE must be a duration", str(caught.exception))
+
+
+class RequestBodyTests(unittest.TestCase):
+    """S3: the same bodies in both modes; num_ctx on chat only."""
+
+    def test_chat_carries_num_ctx_and_keep_alive_in_both_modes(self):
+        for on in (False, True):
+            with self.subTest(external=on), external(on), \
+                    patch.object(settings, "ollama_num_ctx", 4096), \
+                    patch.object(settings, "ollama_keep_alive", "10m"), FakeOllama().serving() as fake:
+                asyncio.run(ollama_client.chat("system", "user"))
+                asyncio.run(ollama_client.build_chat("system", "user"))
+                bodies = fake.bodies("/api/chat")
+                self.assertEqual([b["model"] for b in bodies], [settings.answer_model, settings.build_model])
+                for body in bodies:
+                    self.assertEqual(body["options"], {"num_ctx": 4096})
+                    self.assertEqual(body["keep_alive"], "10m")
+                    self.assertIs(body["stream"], False)
+
+    def test_keep_alive_in_seconds_is_sent_as_a_number(self):
+        # Ollama reads a keep_alive string as a Go duration, which needs a unit:
+        # "300" or "-1" as a string is refused (400) on every request (#940).
+        for value, sent in (("300", 300), ("-1", -1), ("0", 0), ("5m", "5m"), ("1h30m", "1h30m"),
+                            ("-1s", "-1s"), ("500ms", "500ms")):
+            with self.subTest(value=value), patch.object(settings, "ollama_keep_alive", value), \
+                    FakeOllama().serving() as fake:
+                asyncio.run(ollama_client.chat("system", "user"))
+                asyncio.run(ollama_client.build_chat("system", "user"))
+                asyncio.run(ollama_client.embed("a question"))
+                bodies = fake.bodies("/api/chat") + fake.bodies("/api/embed")
+                self.assertEqual(len(bodies), 3)
+                for body in bodies:
+                    self.assertEqual(body["keep_alive"], sent)
+                    self.assertIs(type(body["keep_alive"]), type(sent))
+
+    def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
+        # The endpoint and input Weaviate's text2vec-ollama uses (plus keep_alive,
+        # which doesn't change the vector), so the query vector is the unit-length
+        # one Weaviate makes for the same string; never /api/embeddings (#936).
+        for on in (False, True):
+            with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
+                vector = asyncio.run(ollama_client.embed("a question"))
+                self.assertEqual(vector, [0.4, 0.5, 0.6])
+                self.assertEqual(len(fake.requests), 1)
+                [body] = fake.bodies("/api/embed")
+                self.assertEqual(body, {"model": settings.embed_model, "input": "a question",
+                                        "keep_alive": ollama_client.keep_alive()})
+                self.assertNotIn("options", body)
+                self.assertEqual(fake.bodies("/api/embeddings"), [])
+
+    def test_a_missing_model_404_raises(self):
+        with FakeOllama(embed_model_missing=True).serving() as fake:
+            with self.assertRaises(httpx.HTTPStatusError) as caught:
+                asyncio.run(ollama_client.embed("x"))
+        self.assertEqual(caught.exception.response.status_code, 404)
+        self.assertEqual(len(fake.bodies("/api/embed")), 1)
+        self.assertEqual(fake.bodies("/api/embeddings"), [])
+
+    def test_another_error_raises(self):
+        paths = []
+
+        def failing(request):
+            paths.append(request.url.path)
+            return httpx.Response(500)
+        with patch.object(httpx, "AsyncClient",
+                          lambda *a, **k: REAL_ASYNC_CLIENT(*a, **{**k, "transport": httpx.MockTransport(failing)})):
+            with self.assertRaises(httpx.HTTPStatusError):
+                asyncio.run(ollama_client.embed("x"))
+        self.assertEqual(paths, ["/api/embed"])
+
+    def test_no_embeddings_gives_an_empty_vector(self):
+        # Ollama answers an empty input with no embeddings; the vector is empty, as
+        # /api/embeddings answered an empty prompt.
+        with FakeOllama(empty_embeddings=True).serving() as fake:
+            self.assertEqual(asyncio.run(ollama_client.embed("")), [])
+        self.assertEqual(fake.bodies("/api/embed"), [
+            {"model": settings.embed_model, "input": "", "keep_alive": ollama_client.keep_alive()}])
+
+    def test_version_and_ps_have_their_own_span_names(self):
+        names = []
+
+        @contextlib.contextmanager
+        def span(name, *args, **kwargs):
+            names.append(name)
+            yield
+
+        with patch.object(telemetry, "span", span), FakeOllama().serving():
+            asyncio.run(ollama_client.list_models())
+            asyncio.run(ollama_client.version())
+            asyncio.run(ollama_client.loaded_models())
+        self.assertEqual(names, ["ollama.models", "ollama.version", "ollama.ps"])
+        for name in names:
+            self.assertIn(name, telemetry.SPAN_NAMES)
+            self.assertIn(name, telemetry.DEPENDENCIES)
+
+    def test_only_reads_besides_chat_and_embeddings(self):
+        with external(), FakeOllama().serving() as fake:
+            asyncio.run(ollama_client.check_health())
+            asyncio.run(ollama_client.loaded_models())
+            asyncio.run(ollama_client.missing_models())
+            asyncio.run(ollama_client.version())
+        self.assertEqual({(m, p) for m, p, _ in fake.requests},
+                         {("GET", "/api/tags"), ("GET", "/api/version"), ("GET", "/api/ps")})
+
+
+class ModelCheckTests(unittest.TestCase):
+    def test_the_check_is_tag_exact(self):
+        with patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", ""), patch.object(settings, "answer_llm_model", ""), \
+                FakeOllama(models=["llama3.1:70b", "nomic-embed-text"]).serving():
+            result = asyncio.run(ollama_client.check_health())
+            self.assertEqual(result["llm"]["status"], "error")
+            self.assertEqual(result["build_llm"]["status"], "error")
+            self.assertEqual(result["embed"]["status"], "ok")
+            self.assertEqual(asyncio.run(ollama_client.missing_models()), ["llama3.1:8b"])
+
+    def test_a_name_without_a_tag_is_latest(self):
+        with patch.object(settings, "embed_model", "nomic-embed-text"), \
+                FakeOllama(models=["nomic-embed-text:v1.5", settings.answer_model, settings.build_model]).serving():
+            result = asyncio.run(ollama_client.check_health())
+        self.assertEqual(result["embed"]["status"], "error")
+
+    def test_required_models_are_distinct_and_tagged(self):
+        with patch.object(settings, "embed_model", "nomic-embed-text"), \
+                patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", ""), patch.object(settings, "answer_llm_model", "llama3.1:8b"):
+            self.assertEqual(ollama_client.required_models(), ["nomic-embed-text:latest", "llama3.1:8b"])
+
+    def test_missing_models_is_none_when_unreachable(self):
+        with FakeOllama(down=True).serving():
+            self.assertIsNone(asyncio.run(ollama_client.missing_models()))
+            self.assertIsNone(asyncio.run(ollama_client.version()))
+
+
+class HealthTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app, headers=auth_testing.headers(), raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+
+    def details(self, fake):
+        with fake.serving(), patch.object(wc, "check_health", AsyncMock(return_value=True)), \
+                patch.object(system_info, "_read_mem_total_gb", return_value=11.0):
+            return self.client.get("/health/details")
+
+    def test_the_version_is_reported_in_both_modes(self):
+        for on in (False, True):
+            with self.subTest(external=on), external(on):
+                response = self.details(FakeOllama(version="0.40.18"))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["services"]["ollama"]["version"], "0.40.18")
+
+    def test_an_unreadable_version_is_null_and_decides_nothing(self):
+        fake = FakeOllama(version=None)
+        response = self.details(fake)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["services"]["ollama"]["version"])
+
+    def test_container_mode_keeps_the_memory_advice(self):
+        with external(False):
+            body = self.details(FakeOllama()).json()
+        self.assertIn("recommended_minimum_gb", body["resources"]["memory"])
+        self.assertNotIn("ollama_loaded", body["resources"])
+
+    def test_external_mode_reports_what_ollama_has_loaded_without_the_advice(self):
+        loaded = [{"name": "someone-elses:7b", "model": "someone-elses:7b", "size": 5, "size_vram": 5,
+                   "expires_at": "2026-11-26T22:00:00Z", "digest": "abc"}]
+        with external():
+            response = self.details(FakeOllama(loaded=loaded))
+        self.assertEqual(response.status_code, 200, response.text)
+        resources = response.json()["resources"]
+        self.assertEqual(resources["memory"]["status"], "external")
+        self.assertNotIn("recommended_minimum_gb", resources["memory"])
+        self.assertNotIn("allocated_gb", resources["memory"])
+        self.assertEqual(resources["ollama_loaded"], [
+            {"name": "someone-elses:7b", "size": 5, "size_vram": 5, "expires_at": "2026-11-26T22:00:00Z"}])
+
+    def test_an_unreadable_ps_is_a_note_not_a_failure(self):
+        with external():
+            response = self.details(FakeOllama(ps_fails=True))
+        self.assertEqual(response.status_code, 200)
+        resources = response.json()["resources"]
+        self.assertIsNone(resources["ollama_loaded"])
+        self.assertIn("/api/ps", resources["ollama_loaded_note"])
+
+    def test_the_public_route_reads_only_the_model_list(self):
+        # The container healthcheck's route waits on nothing it doesn't use.
+        for on in (False, True):
+            with self.subTest(external=on), external(on), FakeOllama().serving() as fake, \
+                    patch.object(wc, "check_health", AsyncMock(return_value=True)):
+                response = self.client.get("/health")
+            self.assertEqual(response.json(), {"status": "ok"})
+            self.assertEqual({p for _, p, _ in fake.requests}, {"/api/tags"})
+
+    def test_a_missing_model_is_still_503_in_external_mode(self):
+        with external():
+            response = self.details(FakeOllama(models=[settings.embed_model]))
+            public = None
+            with FakeOllama(models=[settings.embed_model]).serving(), \
+                    patch.object(wc, "check_health", AsyncMock(return_value=True)):
+                public = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(public.status_code, 503)
+        self.assertEqual(public.json(), {"status": "degraded"})
+
+
+class StartupLogTests(unittest.TestCase):
+    def run_check(self, fake):
+        with fake.serving(), self.assertLogs("services.ollama_startup", "WARNING") as logs:
+            asyncio.run(ollama_startup.log_missing_models())
+        return [record.getMessage() for record in logs.records]
+
+    def test_external_mode_names_the_pull_on_the_ollama_host(self):
+        with external(), patch.object(settings, "llm_model", "llama3.1:8b"), \
+                patch.object(settings, "build_llm_model", "qwen2.5:7b"), patch.object(settings, "answer_llm_model", ""):
+            lines = self.run_check(FakeOllama(models=[settings.embed_model]))
+        self.assertEqual(lines, [
+            "Ollama model missing: llama3.1:8b. On the Ollama host, run: ollama pull llama3.1:8b",
+            "Ollama model missing: qwen2.5:7b. On the Ollama host, run: ollama pull qwen2.5:7b"])
+
+    def test_container_mode_names_the_container(self):
+        with external(False):
+            lines = self.run_check(FakeOllama(models=[settings.answer_model, settings.build_model]))
+        ref = tagged(settings.embed_model)
+        self.assertEqual(lines, [f"Ollama model missing: {ref}. Run: docker compose exec ollama ollama pull {ref}"])
+
+    def test_unreachable_is_one_line(self):
+        with external():
+            lines = self.run_check(FakeOllama(down=True))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("could not be reached", lines[0])
+        self.assertIn("scripts/check-external-ollama.sh", lines[0])
+
+    def test_nothing_missing_logs_nothing(self):
+        with FakeOllama().serving(), patch.object(ollama_startup._log, "warning") as warning:
+            asyncio.run(ollama_startup.log_missing_models())
+        warning.assert_not_called()
+
+
+class ImportTests(unittest.TestCase):
+    """S5.1: check, never install, never touch a store."""
+
+    def setUp(self):
+        self.pkg = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.pkg, ignore_errors=True))
+        self.manifest = {"embedding": {"model": settings.embed_model}}
+        # Any store access fails the test.
+        self.guards = [patch.object(model_bundle, name, side_effect=AssertionError(name + " was called"))
+                       for name in ("installed_state", "install_model", "is_installed", "export_model")]
+        for guard in self.guards:
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def ensure(self, fake):
+        with external(), fake.serving():
+            return importer._ensure_models(self.pkg, self.manifest)
+
+    def test_present_models_are_notes(self):
+        notes = self.ensure(FakeOllama())
+        self.assertIn(f"model '{tagged(settings.embed_model)}' reported by the external Ollama", notes)
+        self.assertIn(f"model '{tagged(settings.answer_model)}' reported by the external Ollama", notes)
+
+    def test_a_missing_embedding_model_is_refused_with_the_pull(self):
+        ref = tagged(settings.embed_model)
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(FakeOllama(models=[settings.answer_model]))
+        self.assertEqual(caught.exception.code, "EMBEDDING_MODEL_MISSING")
+        self.assertIn(f"On the Ollama host, run `ollama pull {ref}`", str(caught.exception))
+
+    def test_a_bundled_package_installs_nothing(self):
+        folder = self.pkg / "models" / "nomic-embed-text" / "latest"
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text("{}")
+        ref = tagged(settings.embed_model)
+        with patch.object(model_bundle, "bundled_models", return_value=[ref]):
+            with self.assertRaises(PackageError) as caught:
+                self.ensure(FakeOllama(models=[settings.answer_model]))
+            self.assertEqual(caught.exception.code, "EMBEDDING_MODEL_MISSING")
+            notes = self.ensure(FakeOllama())
+        self.assertIn("the package bundles models; with an external Ollama they are not installed", notes)
+
+    def test_a_missing_answer_model_is_a_note(self):
+        notes = self.ensure(FakeOllama(models=[settings.embed_model]))
+        ref = tagged(settings.answer_model)
+        self.assertIn(f"model '{ref}' is absent from the external Ollama; pull it there with "
+                      f"`ollama pull {ref}` before querying", notes)
+
+    def test_unreachable_is_import_failed(self):
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(FakeOllama(down=True))
+        self.assertEqual(caught.exception.code, "IMPORT_FAILED")
+        self.assertIn("scripts/check-external-ollama.sh", str(caught.exception))
+
+    def test_the_store_is_never_available_in_external_mode(self):
+        with tempfile.TemporaryDirectory() as store:
+            (Path(store) / "models").mkdir()
+            with patch.object(settings, "ollama_models_dir", store):
+                with external(False):
+                    self.assertTrue(model_bundle.store_available())
+                with external():
+                    self.assertFalse(model_bundle.store_available())
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        audit = tempfile.TemporaryDirectory()
+        self.addCleanup(audit.cleanup)
+        directory = patch.object(settings, "audit_dir", audit.name)
+        directory.start()
+        self.addCleanup(directory.stop)
+        self.client = TestClient(app, headers=auth_testing.headers(), raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+
+    def test_export_with_models_is_refused_in_external_mode(self):
+        with external(), patch.object(wc, "collection_exists", AsyncMock(side_effect=AssertionError("asked"))):
+            response = self.client.post("/export", json={"collection": "Anything", "include_models": True,
+                                                         "encryption": "none"})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "MODELS_NOT_EXPORTABLE")
+        self.assertIn("Export without models", response.json()["error"]["message"])
+
+    def test_without_models_it_goes_on_as_before(self):
+        with external(), patch.object(wc, "collection_exists", AsyncMock(return_value=False)):
+            response = self.client.post("/export", json={"collection": "Missing", "include_models": False,
+                                                         "encryption": "none"})
+        self.assertNotEqual(response.json().get("error", {}).get("code"), "MODELS_NOT_EXPORTABLE")
+
+    def test_container_mode_doesnt_refuse(self):
+        with external(False), patch.object(wc, "collection_exists", AsyncMock(return_value=False)):
+            response = self.client.post("/export", json={"collection": "Missing", "include_models": True,
+                                                         "encryption": "none"})
+        self.assertNotEqual(response.json().get("error", {}).get("code"), "MODELS_NOT_EXPORTABLE")
+
+
+class OllamaCheckTests(unittest.TestCase):
+    def run_check(self, fake, on=True):
+        out = io.StringIO()
+        with external(on), fake.serving():
+            with httpx.Client(timeout=5) as client:
+                status = ollama_check.run(client, out)
+        return status, out.getvalue().splitlines()
+
+    def test_all_good_is_0(self):
+        status, lines = self.run_check(FakeOllama(version="0.40.18"))
+        self.assertEqual(status, 0, lines)
+        self.assertTrue(all(line.startswith("ollama-check: ok: ") for line in lines), lines)
+        self.assertIn("ollama-check: ok: reached Ollama 0.40.18 at http://ollama:11434"
+                      if settings.ollama_host == "ollama" else "reached Ollama 0.40.18", "\n".join(lines))
+
+    def test_a_missing_model_names_its_pull(self):
+        status, lines = self.run_check(FakeOllama(models=[settings.embed_model]))
+        self.assertEqual(status, 1)
+        ref = tagged(settings.answer_model)
+        self.assertIn(f"ollama-check: problem: model {ref} is missing. On the Ollama host, run: ollama pull {ref}",
+                      lines)
+
+    def test_unreachable_is_1_with_the_platform_hint(self):
+        status, lines = self.run_check(FakeOllama(down=True))
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line and "docker0" in line for line in lines), lines)
+
+    def test_mode_off_is_a_problem(self):
+        status, lines = self.run_check(FakeOllama(), on=False)
+        self.assertEqual(status, 1)
+        self.assertTrue(lines[0].startswith(
+            "ollama-check: problem: external mode is off: start the stack with docker-compose.external-ollama.yml"),
+            lines[0])
+
+    def test_it_only_reads(self):
+        fake = FakeOllama()
+        self.run_check(fake)
+        self.assertEqual({(m, p) for m, p, _ in fake.requests}, {("GET", "/api/version"), ("GET", "/api/tags")})
+
+    @staticmethod
+    def resolving(*ips):
+        """socket.getaddrinfo answering `ips` (IPv4, one entry per socket type as glibc does), or failing when none."""
+        def fake_getaddrinfo(host, port, family=0, type=0, *args, **kwargs):
+            if not ips:
+                raise OSError(-2, "Name or service not known")
+            return [(2, 1, 6, "", (ip, port)) for ip in ips for _ in range(2)]
+        return patch.object(ollama_check.socket, "getaddrinfo", side_effect=fake_getaddrinfo)
+
+    def test_two_addresses_for_the_name_is_1_before_any_request(self):
+        # #966: a contained ollama container left running next to the relay.
+        fake = FakeOllama()
+        with self.resolving("172.21.0.3", "172.21.0.2"):
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertEqual(fake.requests, [])
+        problem = lines[-1]
+        self.assertTrue(problem.startswith(
+            f"ollama-check: problem: the name {settings.ollama_host} resolves to 2 addresses "
+            "(172.21.0.2, 172.21.0.3)"), problem)
+        self.assertIn("contained ollama container is still running", problem)
+        self.assertIn("docker compose down --remove-orphans", problem)
+        self.assertIn("without docker-compose.external-ollama.yml", problem)
+
+    def test_one_address_repeated_is_fine(self):
+        with self.resolving("172.21.0.2"):
+            status, lines = self.run_check(FakeOllama())
+        self.assertEqual(status, 0, lines)
+
+    def test_a_name_that_doesnt_resolve_is_left_to_the_request(self):
+        fake = FakeOllama(down=True)
+        with self.resolving():
+            status, lines = self.run_check(fake)
+        self.assertEqual(status, 1)
+        self.assertTrue(any("can't reach Ollama" in line for line in lines), lines)
+        self.assertFalse(any("resolves to" in line for line in lines), lines)
+
+    def test_it_resolves_ipv4_only(self):
+        with self.resolving("172.21.0.2") as gai:
+            self.run_check(FakeOllama())
+        gai.assert_called_once_with(settings.ollama_host, settings.ollama_port,
+                                    ollama_check.socket.AF_INET, ollama_check.socket.SOCK_STREAM)
+
+    def test_container_mode_doesnt_check_the_name(self):
+        with self.resolving("172.21.0.2", "172.21.0.3") as gai:
+            self.run_check(FakeOllama(), on=False)
+        gai.assert_not_called()
+
+
+class ReadmeSwitchTests(unittest.TestCase):
+    """README "External Ollama (native)" step 7 stops a running contained stack first (#966)."""
+
+    def test_step_7_says_down_before_up(self):
+        text = (ROOT / "README.md").read_text()
+        step = text[text.index("### 7. Turn it on and check"):text.index("### 8. Upgrading Ollama")]
+        down = step.index("docker compose down\n")
+        up = step.index("docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d")
+        self.assertLess(down, up)
+        self.assertIn("never add `-v`", step[:up])
+        self.assertIn("docker compose down --remove-orphans", step)
+
+
+def compose_yaml(path):
+    """A compose file, with the `!override` and `!reset` tags read as plain values."""
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def tagged_value(loader, tag_suffix, node):
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        return loader.construct_scalar(node)
+
+    Loader.add_multi_constructor("!", tagged_value)
+    return yaml.load((ROOT / path).read_text(), Loader=Loader)
+
+
+class ComposeFileTests(unittest.TestCase):
+    def test_the_overlay(self):
+        overlay = compose_yaml("docker-compose.external-ollama.yml")
+        text = (ROOT / "docker-compose.external-ollama.yml").read_text()
+        services = overlay["services"]
+        self.assertEqual(set(overlay), {"services"})
+        self.assertEqual(set(services), {"ollama", "ollama-relay", "api"})
+        self.assertEqual(services["ollama"], {"profiles": ["contained-ollama"]})
+        api = services["api"]
+        self.assertNotIn("extra_hosts", api)
+        self.assertEqual(api["environment"], {"RAG_EXTERNAL_OLLAMA": "true"})
+        self.assertEqual(api["depends_on"], {"weaviate": {"condition": "service_healthy"},
+                                             "ollama-relay": {"condition": "service_started"}})
+        # #966: Ollama on loopback refuses `Host: ollama`, so the name `ollama`
+        # is the relay, which reaches the host as host.docker.internal.
+        base = compose_yaml("docker-compose.yml")
+        self.assertEqual(services["ollama-relay"], {
+            "image": base["services"]["proxy"]["image"],
+            "extra_hosts": ["host.docker.internal:host-gateway"],
+            "environment": {"OLLAMA_RELAY_PORT": "11434"},
+            "volumes": ["./proxy/ollama-relay.conf.template:/etc/nginx/templates/default.conf.template:ro"],
+            "networks": {"rag-internal": {"aliases": ["ollama"]}},
+        })
+        self.assertEqual(base["services"]["proxy"]["image"], "nginx:1.29-alpine")
+        self.assertIn("depends_on: !override", text)
+        self.assertIn("volumes: !override", text)
+        self.assertEqual(api["volumes"], [m for m in base["services"]["api"]["volumes"] if m != "ollama_models:/ollama"])
+        self.assertIn("ollama_models:/ollama", base["services"]["api"]["volumes"])
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("0.0.0.0", code)
+
+    def test_the_relay_config(self):
+        """#966, #972: the relay listens on OLLAMA_RELAY_PORT and forwards only
+        the endpoints SPECIFICATIONS.md §2.7 lists (/api/chat, /api/embed,
+        /api/tags, /api/version, /api/ps) to the host's Ollama as
+        host.docker.internal on that port, streamed, with no body limit and
+        timeouts above the api's 300 s; every other path, model management
+        included, gets 403 from the relay itself."""
+        text = (ROOT / "proxy/ollama-relay.conf.template").read_text()
+        code = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(code, [
+            "server {",
+            "listen ${OLLAMA_RELAY_PORT};",
+            "location ~ ^/api/(chat|embed|tags|version|ps)$ {",
+            "proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};",
+            "proxy_http_version 1.1;",
+            'proxy_set_header Connection "";',
+            "proxy_buffering off;",
+            "proxy_request_buffering off;",
+            "client_max_body_size 0;",
+            "proxy_read_timeout 3600s;",
+            "proxy_send_timeout 3600s;",
+            "}",
+            "location / {",
+            "return 403;",
+            "}",
+            "}",
+        ])
+        # Only the port is filled in by the image's template step.
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", "\n".join(code))), {"OLLAMA_RELAY_PORT"})
+        # #972: the forwarded location's pattern takes the §2.7 calls and
+        # nothing else (Python's re and nginx's PCRE agree on this pattern).
+        pattern = re.compile(next(re.fullmatch(r"location ~ (\S+) \{", line).group(1)
+                                  for line in code if line.startswith("location ~ ")))
+        for path in ("/api/chat", "/api/embed", "/api/tags", "/api/version", "/api/ps"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("/", "/api/pull", "/api/delete", "/api/create", "/api/copy", "/api/push",
+                     "/api/embeddings", "/api/generate", "/api/show", "/api/chat/x"):
+            self.assertIsNone(pattern.search(path), path)
+
+    def test_the_base_file_keeps_the_contained_default_and_sets_the_two_options(self):
+        base = compose_yaml("docker-compose.yml")
+        api = base["services"]["api"]["environment"]
+        self.assertEqual((api["OLLAMA_HOST"], api["OLLAMA_PORT"]), ("ollama", 11434))
+        self.assertEqual((api["OLLAMA_NUM_CTX"], api["OLLAMA_KEEP_ALIVE"]), ("2048", "5m"))
+        self.assertNotIn("RAG_EXTERNAL_OLLAMA", api)
+        self.assertNotIn("extra_hosts", base["services"]["api"])
+        self.assertIn("ollama", base["services"])
+        self.assertEqual(base["services"]["weaviate"]["environment"]["TEXT2VEC_OLLAMA_APIENDPOINT"],
+                         "http://ollama:11434")
+        # Nothing rag-docker ships sets an Ollama server's own settings (#673).
+        for name in ("OLLAMA_NUM_PARALLEL", "OLLAMA_CONTEXT_LENGTH"):
+            self.assertNotIn(name, (ROOT / "docker-compose.yml").read_text())
+            self.assertNotIn(name, (ROOT / "docker-compose.external-ollama.yml").read_text())
+        self.assertEqual(Settings(_env_file=None).ollama_num_ctx, int(api["OLLAMA_NUM_CTX"]))
+        self.assertEqual(Settings(_env_file=None).ollama_keep_alive, api["OLLAMA_KEEP_ALIVE"])
+
+    def test_listed_after_lan_and_query_only_it_keeps_their_settings(self):
+        merged = {}
+        for path in ("docker-compose.yml", "docker-compose.lan.yml", "docker-compose.query-only.yml",
+                     "docker-compose.external-ollama.yml"):
+            env = (compose_yaml(path)["services"].get("api") or {}).get("environment") or {}
+            merged.update(env)
+        self.assertEqual((merged["RAG_EXTERNAL_OLLAMA"], merged["RAG_QUERY_ONLY"], merged["RAG_LAN_MODE"]),
+                         ("true", "true", "true"))
+
+
+INSTALL_STUBS = {
+    "docker": """#!/bin/bash
+printf 'docker %s\\n' "$*" >> "$STUB_LOG"
+if [ "$1 $2" = "compose config" ]; then
+  echo '{"services": {"ollama": {"environment": {"LLM_MODEL": "llama3.1:8b", "BUILD_LLM_MODEL": "", "ANSWER_LLM_MODEL": ""}}}}'
+fi
+if [ "$1 $2" = "compose ps" ]; then printf 'a\\nb\\nc\\nd\\ne\\n' | head -n "${STUB_RUNNING:-5}"; fi
+exit 0
+""",
+    "sleep": "#!/bin/bash\nexit 0\n",
+}
+
+
+class InstallOfflineTests(unittest.TestCase):
+    def run_install(self, *args, models_tarball=True, running=5):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+        bundle = folder / "bundle"
+        (bundle / "offline").mkdir(parents=True)
+        (bundle / "ollama").mkdir()
+        for name in ("install-offline.sh", "ollama/compose-models.sh", "ollama/models.sh"):
+            (bundle / name).write_text((ROOT / name).read_text())
+        (bundle / "offline/images.tar.gz").write_text("x")
+        if models_tarball:
+            (bundle / "offline/ollama_models.tar.gz").write_text("x")
+        stubs = folder / "bin"
+        stubs.mkdir()
+        for name, body in INSTALL_STUBS.items():
+            (stubs / name).write_text(body)
+            (stubs / name).chmod(0o755)
+        log = folder / "log"
+        env = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}", STUB_LOG=str(log),
+                   STUB_RUNNING=str(running))
+        env.pop("COMPOSE_FILE", None)
+        out = subprocess.run(["bash", str(bundle / "install-offline.sh"), *args], capture_output=True,
+                             text=True, timeout=120, env=env)
+        calls = log.read_text() if log.exists() else ""
+        return out, calls
+
+    def test_external_skips_the_weights_and_prints_the_pulls(self):
+        out, calls = self.run_install("--external-ollama", models_tarball=False, running=5)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("tar xzf", calls)
+        self.assertIn("docker compose up -d --no-build", calls)
+        self.assertIn("ollama pull llama3.1:8b", out.stdout)
+        self.assertIn("ollama pull nomic-embed-text", out.stdout)
+        self.assertIn("bash scripts/check-external-ollama.sh", out.stdout)
+
+    def test_external_waits_for_five_services(self):
+        # #966: the ollama-relay takes the ollama service's place.
+        out, _ = self.run_install("--external-ollama", models_tarball=False, running=4)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("only 4 of 5 services are running", out.stderr)
+
+    def test_without_it_the_weights_are_still_required_and_restored(self):
+        out, _ = self.run_install(models_tarball=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("offline/ollama_models.tar.gz missing", out.stderr)
+        out, calls = self.run_install()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("tar xzf /backup/ollama_models.tar.gz", calls)
+        self.assertNotIn("ollama pull", out.stdout)
+
+    def test_an_unknown_option_is_a_usage_error(self):
+        out, _ = self.run_install("--nope")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("Usage: bash install-offline.sh [--telemetry] [--external-ollama]", out.stderr)
+
+
+class LlmSplitRefusalTests(unittest.TestCase):
+    """Suite 23's helper pulls and deletes a model (#671), so in external-Ollama
+    mode it refuses before any request (#673). OLLAMA_PORT=1: a request that
+    slipped through would reach no Ollama and end in a ConnectError traceback."""
+
+    def test_it_refuses_in_external_mode_before_any_request(self):
+        api_dir = os.environ.get("RAG_TEST_API_DIR") or str(ROOT / "api")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RAG_", "OLLAMA_"))}
+        env.update({"PYTHONPATH": api_dir, "RAG_EXTERNAL_OLLAMA": "true",
+                    "RAG_LLM_SPLIT_COLLECTION": "VfyLlmSplit",
+                    "OLLAMA_HOST": "127.0.0.1", "OLLAMA_PORT": "1"})
+        out = subprocess.run([sys.executable, str(ROOT / "scripts/verify/llm_split.py")],
+                             capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("llm_split.py: refused in external-Ollama mode (RAG_EXTERNAL_OLLAMA=true)", out.stderr)
+        self.assertIn("rag-docker never writes models to it (#673)", out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(out.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+```
+
+### scripts/tests/test_check_external_ollama.py
+
+```python
+"""Host-only check of scripts/check-external-ollama.sh (#673).
+
+`uname`, `lsof`, `ss`, `ip` and `docker` are stubs on PATH that answer as macOS
+or Linux would, so the listener check's decisions and the exit status are
+checked without Ollama or Docker: loopback is fine, a wildcard or a LAN address
+is a warning (Ollama has no authentication), the docker0 address is fine on
+Linux (the line names the README's firewall rule it relies on), nothing
+listening is a problem (on macOS with lsof's own-user note), and the api
+container's check runs unless --host-only. Standard library only.
+
+Run: python3 scripts/tests/test_check_external_ollama.py
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'scripts/check-external-ollama.sh'
+
+LSOF_HEADER = 'COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME'
+
+
+def lsof_line(address, port=11434):
+    return 'ollama  4242 mike    3u  IPv4 0x1234567890abcdef      0t0  TCP {}:{} (LISTEN)'.format(address, port)
+
+
+def ss_line(address, port=11434):
+    return 'LISTEN 0      4096      {}:{}      0.0.0.0:*'.format(address, port)
+
+
+class HelperTests(unittest.TestCase):
+    def run_helper(self, os_name, listening, *args, docker0='172.17.0.1', tools=('lsof', 'ss', 'ip'),
+                   docker_status=0, compose_file=None, port=11434):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        log = folder / 'log'
+        stubs = {
+            'uname': 'echo {}'.format(os_name),
+            'docker': 'echo "docker $*" >> "{}"; echo "COMPOSE_FILE=$COMPOSE_FILE" >> "{}"; '
+                      'echo "ollama-check: ok: stub"; exit {}'.format(log, log, docker_status),
+        }
+        if 'lsof' in tools:
+            body = '\n'.join([LSOF_HEADER] + [lsof_line(a, port) for a in listening]) if listening else ''
+            stubs['lsof'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 1'
+        if 'ss' in tools:
+            body = '\n'.join(ss_line(a, port) for a in listening)
+            stubs['ss'] = 'cat <<\'EOF\'\n{}\nEOF'.format(body) if body else 'exit 0'
+        if 'ip' in tools:
+            stubs['ip'] = ('echo "4: docker0    inet {}/16 brd 172.17.255.255 scope global docker0"'.format(docker0)
+                           if docker0 else 'exit 1')
+        bin_dir = folder / 'bin'
+        bin_dir.mkdir()
+        for name, body in stubs.items():
+            path = bin_dir / name
+            path.write_text('#!/bin/bash\n' + body + '\n')
+            path.chmod(0o755)
+        # Only the stubs and the basic tools the script uses (no real lsof/ss/ip).
+        base = folder / 'base'
+        base.mkdir()
+        for tool in ('bash', 'sed', 'awk', 'sort', 'cut', 'head', 'cat', 'dirname', 'printf', 'grep', 'tr'):
+            for directory in ('/bin', '/usr/bin'):
+                if os.path.exists(os.path.join(directory, tool)):
+                    os.symlink(os.path.join(directory, tool), base / tool)
+                    break
+        env = {'PATH': '{}:{}'.format(bin_dir, base), 'HOME': str(folder)}
+        if compose_file:
+            env['COMPOSE_FILE'] = compose_file
+        out = subprocess.run(['bash', str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=env)
+        calls = log.read_text() if log.exists() else ''
+        return out, calls
+
+    def test_loopback_on_macos_passes_and_runs_the_container_check(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1', '[::1]'])
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('ok: Ollama listens on 127.0.0.1:11434 (loopback)', out.stdout)
+        self.assertIn('ok: Ollama listens on ::1:11434 (loopback)', out.stdout)
+        self.assertIn('docker compose exec -T api python -m ollama_check', calls)
+        self.assertIn('COMPOSE_FILE=docker-compose.yml:docker-compose.external-ollama.yml', calls)
+
+    # --port N (#954): stack.sh --external-ollama passes RAG_VERIFY_OLLAMA_PORT.
+    def test_another_port_is_checked_and_named(self):
+        for os_name in ('Darwin', 'Linux'):
+            with self.subTest(os=os_name):
+                out, calls = self.run_helper(os_name, ['127.0.0.1'], '--host-only', '--port', '11435', port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+        out, _ = self.run_helper('Linux', ['0.0.0.0'], '--host-only', '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 3, out.stdout)
+        self.assertIn('warning: Ollama listens on every address (0.0.0.0:11435)', out.stdout)
+
+    def test_a_listener_on_the_default_port_only_is_nothing_on_another(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', '--port', '11435')
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn('problem: nothing listens on port 11435', out.stdout)
+        self.assertIn('sudo lsof -nP -iTCP:11435 -sTCP:LISTEN', out.stdout)
+        self.assertNotIn('11434', out.stdout)
+
+    # #959: --port only with --host-only, in either order.
+    def test_port_needs_host_only(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--port', '11435', port=11435)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn('--host-only --port N', out.stderr)
+        self.assertEqual(out.stdout, '')
+        self.assertEqual(calls, '')
+        for args in (['--port', '11435', '--host-only'], ['--host-only', '--port', '11435']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], *args, port=11435)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('ok: Ollama listens on 127.0.0.1:11435 (loopback)', out.stdout)
+                self.assertEqual(calls, '')
+
+    def test_a_bad_port_is_a_usage_error(self):
+        for args in (['--port', 'abc'], ['--port', '0'], ['--port', '70000'], ['--port', '123456'],
+                     ['--port', ''], ['--port', '-1'], ['--port']):
+            with self.subTest(args=args):
+                out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', *args)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn('--port N', out.stderr)
+                self.assertEqual(out.stdout, '')
+                self.assertEqual(calls, '')
+
+    def test_a_wildcard_is_a_warning(self):
+        for os_name, address in (('Darwin', '*'), ('Linux', '0.0.0.0'), ('Linux', '[::]'), ('Linux', '*')):
+            with self.subTest(os=os_name, address=address):
+                out, _ = self.run_helper(os_name, [address], '--host-only')
+                self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+                self.assertIn('warning: Ollama listens on every address', out.stdout)
+                self.assertIn('Ollama has no authentication', out.stdout)
+
+    def test_a_lan_address_is_a_warning(self):
+        out, _ = self.run_helper('Darwin', ['192.168.1.20'], '--host-only')
+        self.assertEqual(out.returncode, 3)
+        self.assertIn('warning: Ollama listens on 192.168.1.20:11434, which other machines', out.stdout)
+        self.assertIn('bind it to 127.0.0.1 or ::1', out.stdout)
+
+    def test_docker0_is_allowed_on_linux_only(self):
+        out, _ = self.run_helper('Linux', ['172.17.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn('ok: Ollama listens on 172.17.0.1:11434 (docker0)', out.stdout)
+        # docker0 alone doesn't keep it off the LAN (#940's evaluation): the line says so.
+        self.assertIn('only with the firewall rule in README "External Ollama (native)" step 3 '
+                      'that drops port 11434 on other interfaces', out.stdout)
+        out, _ = self.run_helper('Darwin', ['172.17.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 3, out.stdout)
+
+    def test_the_warning_names_docker0_on_linux(self):
+        out, _ = self.run_helper('Linux', ['0.0.0.0'], '--host-only')
+        self.assertIn('bind it to 172.17.0.1 (docker0), 127.0.0.1 or ::1', out.stdout)
+
+    def test_nothing_listening_is_a_problem(self):
+        for os_name in ('Darwin', 'Linux'):
+            with self.subTest(os=os_name):
+                out, _ = self.run_helper(os_name, [], '--host-only')
+                self.assertEqual(out.returncode, 1)
+                self.assertIn('problem: nothing listens on port 11434', out.stdout)
+                # macOS lsof without root sees only this user's sockets (#940's evaluation).
+                note = "lsof lists only your own processes' sockets"
+                if os_name == 'Darwin':
+                    self.assertIn(note, out.stdout)
+                    self.assertIn('sudo lsof -nP -iTCP:11434 -sTCP:LISTEN', out.stdout)
+                else:
+                    self.assertNotIn(note, out.stdout)
+
+    def test_a_missing_tool_is_a_warning(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--host-only', tools=('ss', 'ip'))
+        self.assertEqual(out.returncode, 3)
+        self.assertIn("'lsof' isn't installed", out.stdout)
+
+    def test_host_only_skips_docker(self):
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], '--host-only')
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(calls, '')
+
+    def test_a_failed_container_check_is_a_problem(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], docker_status=1)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("problem: the api container's check failed", out.stdout)
+
+    def test_the_users_compose_file_is_kept(self):
+        mine = 'docker-compose.yml:docker-compose.lan.yml:docker-compose.external-ollama.yml'
+        out, calls = self.run_helper('Darwin', ['127.0.0.1'], compose_file=mine)
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn('COMPOSE_FILE=' + mine + '\n', calls)
+
+    def test_usage(self):
+        out, _ = self.run_helper('Darwin', ['127.0.0.1'], '--nope')
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('check-external-ollama.sh', out.stderr)
+
+    def test_it_never_writes(self):
+        text = SCRIPT.read_text()
+        code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+        for refused in ('ollama pull', 'ollama rm', 'ollama stop', '/api/pull', '/api/delete', 'OLLAMA_HOST=',
+                        'launchctl', 'systemctl'):
+            with self.subTest(refused=refused):
+                self.assertNotIn(refused, code)
+
+
+if __name__ == '__main__':
+    unittest.main()
 ```
 
 ### scripts/tests/test_auth.py
@@ -41274,9 +44548,11 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(httpx.ConnectError):
             asyncio.run(ollama_client.list_models())
         health = asyncio.run(ollama_client.check_health())
-        # `same_model` is a flag beside the three models (#671).
+        # `same_model` is a flag beside the three models (#671); `version` is the
+        # running Ollama's, None when it can't be read (#673).
         self.assertEqual({model["status"] for model in health.values() if isinstance(model, dict)}, {"error"})
-        self.assertEqual(set(health), {"llm", "build_llm", "embed", "same_model"})
+        self.assertEqual(set(health), {"llm", "build_llm", "embed", "same_model", "version"})
+        self.assertIsNone(health["version"])
 
 
 class MfaUnitTests(unittest.TestCase):
@@ -47264,6 +50540,8 @@ python3 "$REPO_ROOT/scripts/tests/test_tailwind_output.py"
 check "the built UI CSS keeps the Tailwind 4 rules the migration relies on (#773)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_pin.py"
 check "the Weaviate pin is the same everywhere and Dependabot leaves it alone (#530)" $?
+python3 "$REPO_ROOT/scripts/tests/test_weaviate_upgrade.py"
+check "the Weaviate upgrade-path helper's host tests pass, with a fake docker (#805)" $?
 python3 "$REPO_ROOT/scripts/tests/test_upgrade_backup.py"
 check "the README's 1.1.0 backup and rollback commands check before they write, and pin alpine (#679)" $?
 python3 "$REPO_ROOT/scripts/tests/test_backup_scripts.py"
@@ -47394,8 +50672,15 @@ verify_service_inventory() {
     "$RAG_INFRA_TMP/vfy_compose.json" "$RAG_INFRA_TMP/vfy_running_services" "$RAG_INFRA_TMP/vfy_all_services" \
     --mode "${RAG_VERIFY_TELEMETRY:-0}" --project "${COMPOSE_PROJECT_NAME:-}" --profiles "${COMPOSE_PROFILES:-}"
 }
-verify_service_inventory
-check "exact configured and running service inventory for verification mode" $?
+# External-Ollama mode (#954) has no ollama service, so this inventory doesn't
+# apply there; each inventory check below skips in that mode.
+INVENTORY_SKIP="external-Ollama mode: there is no ollama service, so the default mode's inventory doesn't apply; suite 26 checks that none runs, and the before-release container run checks the inventory (#954)"
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "exact configured and running service inventory for verification mode" "$INVENTORY_SKIP"
+else
+  verify_service_inventory
+  check "exact configured and running service inventory for verification mode" $?
+fi
 unhealthy=$( (cd "$REPO_ROOT" && docker compose ps --format '{{.Status}}') | grep -c 'unhealthy' || true)
 check_eq "no service reports unhealthy" "$unhealthy" "0"
 
@@ -47423,25 +50708,49 @@ check "health reports the build model, the same as the answer model by default, 
 # affects overall_ok, but the report itself must be right: the configured
 # recommendation, and a flip to below_recommended -- with a note -- once the
 # recommendation exceeds what's actually allocated.
-check_eq "the recommended minimum defaults to 12.0 GB" \
-  "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
-# Whether this machine meets it depends on its Docker allocation, so check the
-# status agrees with the allocation /health/details reports, not that it is 'ok'.
-python3 -c "
+# In external-Ollama mode /health/details reports memory 'external', with no
+# allocation or recommendation (#673): the two checks of the default-mode report
+# skip, the external report is checked instead, and the override below takes the
+# allocation from the API container's own report (#981).
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "the recommended minimum defaults to 12.0 GB" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  skip "the memory status agrees with the reported allocation" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  python3 -c "
+import json, os
+m = (json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json')).get('resources') or {}).get('memory') or {}
+ok = m.get('status') == 'external' and 'allocated_gb' not in m and 'recommended_minimum_gb' not in m
+raise SystemExit(0 if ok else 1)"
+  check "in external-Ollama mode the memory report is 'external', with no allocation or recommendation (#673)" $?
+  (cd "$REPO_ROOT" && docker compose exec -T api python3 -c "
+import json
+from config import settings
+from services import system_info
+print(json.dumps({'resources': {'memory': system_info.memory_info(settings.recommended_memory_gb)}}))
+") > "$RAG_INFRA_TMP/vfy_mem_alloc.json"
+  mem_alloc="$RAG_INFRA_TMP/vfy_mem_alloc.json"
+else
+  check_eq "the recommended minimum defaults to 12.0 GB" \
+    "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
+  # Whether this machine meets it depends on its Docker allocation, so check the
+  # status agrees with the allocation /health/details reports, not that it is 'ok'.
+  python3 -c "
 import json, os
 m = json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json'))['resources']['memory']
 want = 'ok' if m['allocated_gb'] >= m['recommended_minimum_gb'] * 0.95 else 'below_recommended'
 raise SystemExit(0 if m['status'] == want else 1)"
-check "the memory status agrees with the reported allocation" $?
+  check "the memory status agrees with the reported allocation" $?
+  mem_alloc="$RAG_INFRA_TMP/vfy_health.json"
+fi
 
 # Raise the recommendation past the actual allocation (in-process only --
 # neither the running server nor docker-compose.yml is touched) and confirm
 # the status flips and a note is attached. The override comes from the
-# allocation /health/details reported, never a constant: a fixed 13 GB stayed 'ok' on
+# allocation /health/details reported (in external-Ollama mode, the API
+# container's own report, #981), never a constant: a fixed 13 GB stayed 'ok' on
 # any host giving Docker 12.35 GB or more (#536).
 python3 "$REPO_ROOT/scripts/tests/test_memory_override.py"
 check "the memory override always exceeds the reported allocation (#536)" $?
-mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$RAG_INFRA_TMP/vfy_health.json")
+mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$mem_alloc")
 (cd "$REPO_ROOT" && docker compose exec -T api env RECOMMENDED_MEMORY_GB="$mem_override" python3 -c "
 import json
 from config import Settings
@@ -47506,8 +50815,12 @@ elif [ "${RAG_ALLOW_RESTART:-0}" = "1" ]; then
   # Wait up to twice the limit, so a slow restart is still timed (#130).
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   restart_timing_check "$restart_limit" "$elapsed"
-  verify_service_inventory
-  check "exact service inventory survives restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives restart" $?
+  fi
   api_get "/collections" > "$RAG_INFRA_TMP/vfy_after.json"
   python3 -c "
 import json,sys,os
@@ -47598,8 +50911,12 @@ ENDPY
   elapsed=$(wait_healthy_timed "$started" $((restart_limit * 2)))
   [ -n "$elapsed" ]
   check "healthy again after a restart from the snapshot (took ${elapsed:-unknown}s)" $? "not healthy after $((restart_limit * 2))s"
-  verify_service_inventory
-  check "exact service inventory survives snapshot restart" $?
+  if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+    skip "exact service inventory survives snapshot restart" "$INVENTORY_SKIP"
+  else
+    verify_service_inventory
+    check "exact service inventory survives snapshot restart" $?
+  fi
   # Weaviate logs the snapshot it started from on "raft node constructed".
   restored=$( (cd "$REPO_ROOT" && docker compose -p "$project" logs weaviate 2>/dev/null) | python3 -c "
 import json, sys
@@ -49321,8 +52638,11 @@ print(d['status'] + ('-stored' if d['files_completed'] >= 1 else ''))" 2>/dev/nu
     api_get "/ingest/job/$none_job" > /tmp/vfy_restart_none_before.json
     # The running jobs' upload staging, which the restart kills in place (#377).
     staged=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/ingest-* 2>/dev/null' | sort)
+    # Each killed ingest holds its own staging until its worker ends, so both are there (#483).
+    staged_count=$(printf '%s' "$staged" | grep -c .)
     check "the interrupted ingests have ingest-* staging for the restart to sweep" \
-      "$([ -n "$staged" ] && echo 0 || echo 1)" "no /app/uploads/ingest-* while the jobs ran"
+      "$([ "$staged_count" -ge 2 ] && echo 0 || echo 1)" \
+      "$staged_count /app/uploads/ingest-* while the jobs ran, need one per killed ingest (2): ${staged:-none}"
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -49694,6 +53014,10 @@ check "a failed metrics write keeps the answer; metrics.jsonl is bounded and rel
 check "citation scores convert each metric's distance, best first; missing reads as null (#376)" $?
 (cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/citation_score.py)
 check "real Weaviate: cosine, dot and l2-squared scores, and a recreated collection's new metric (#376)" $?
+# hnsw and flat query vectors are the ones Weaviate makes (/api/embed, #936): the
+# embedding model is real, the reformulation and answer controlled.
+(cd "$REPO_ROOT" && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py)
+check "hnsw and flat query vectors match Weaviate's (/api/embed): dot and l2-squared collections return their own fixture, scores as semantic's (#936)" $?
 
 drop_collection "$C"; make_collection "$C"
 curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixed" \
@@ -49945,6 +53269,208 @@ if failures:
     print("FAIL " + "; ".join(failures), flush=True)
     sys.exit(1)
 print("PASS citation scores convert by each collection's metric, best first", flush=True)
+```
+
+### scripts/verify/query_embedding.py
+
+```python
+"""The API's query vectors are the ones Weaviate makes, on a real Ollama and Weaviate (#936).
+
+Inside the disposable API container (`03_query.sh`):
+
+    docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/query_embedding.py
+
+Weaviate's text2vec-ollama embeds documents (and `semantic`/`hybrid` questions)
+through Ollama's `/api/embed`, which returns unit-length vectors; the API embeds
+`hnsw`/`flat` questions itself. This first reports, for one text, the norms of
+Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine (step 1 of
+#936, on the verify project's Ollama; in external-Ollama mode the relay refuses
+`/api/embeddings`, #972, and only `/api/embed`'s norm is shown), and fails only
+if `/api/embed`'s vector isn't unit length. Then it creates an owned `dot`
+collection (flat index) and an owned `l2-squared` collection (hnsw index), each
+with its own three fixtures, embedded by Weaviate, and checks that:
+
+- the vector the API makes for a fixture's text matches the one Weaviate stored
+  for a probe object holding only that text (deleted before the questions);
+- a known question returns its own fixture first in the `hnsw` and `flat` modes;
+- each `hnsw`/`flat` citation's score equals the `semantic` mode's for the same
+  chunk (a query vector of another length would change `dot` and `l2-squared`
+  scores).
+
+The question's reformulation and the answer are controlled (no answer-model
+work); the embedding model is real. Its collections are deleted at the end,
+pass or fail.
+"""
+import asyncio
+import math
+import os
+import sys
+import tempfile
+import uuid
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from fastapi.testclient import TestClient
+
+from config import settings
+from main import app
+from auth import testing as auth_testing  # a real session in a temporary store (#25)
+from services import ollama_client
+from services import weaviate_client as wc
+
+prefix = os.environ.get("RAG_TEST_PREFIX", "Vfy") + "QEmbed" + uuid.uuid4().hex[:8]
+
+# metric -> (index type, fixtures, a known question about the second fixture).
+# Lowercase and under 200 characters, so a citation's excerpt is the whole text.
+CASES = {
+    "dot": ("flat", [
+        "the cafeteria opens at seven in the morning and serves breakfast until ten.",
+        "employees must submit travel expense reports within thirty days of returning.",
+        "the parking garage is closed on weekends for cleaning and repairs.",
+    ], "how long do i have to file a travel expense report?"),
+    "l2-squared": ("hnsw", [
+        "the library lends laptops to students for up to two weeks at a time.",
+        "fire drills happen on the first monday of every month at noon.",
+        "the gym pool is heated to twenty-eight degrees all year round.",
+    ], "when are the monthly fire drills held?"),
+}
+
+client = TestClient(app, headers=auth_testing.headers())
+created = []
+failures = []
+
+
+def norm(vector):
+    return math.sqrt(sum(v * v for v in vector))
+
+
+def cosine(a, b):
+    return sum(x * y for x, y in zip(a, b)) / (norm(a) * norm(b))
+
+
+def report(ok, message):
+    print(("PASS " if ok else "FAIL ") + message, flush=True)
+    if not ok:
+        failures.append(message)
+
+
+def step_one():
+    """Both endpoints' vectors for one text on the running Ollama (informational,
+    except that /api/embed must be unit length)."""
+    text = "who approves overtime?"
+    with httpx.Client(timeout=120.0) as http:
+        embed = http.post(f"{ollama_client._BASE}/api/embed",
+                          json={"model": settings.embed_model, "input": text})
+        embed.raise_for_status()
+        unit = embed.json()["embeddings"][0]
+        try:
+            legacy = http.post(f"{ollama_client._BASE}/api/embeddings",
+                               json={"model": settings.embed_model, "prompt": text})
+            legacy.raise_for_status()
+            raw = legacy.json()["embedding"]
+            print(f"INFO {settings.embed_model}: /api/embeddings norm {norm(raw):.4f}, "
+                  f"/api/embed norm {norm(unit):.4f}, cosine {cosine(raw, unit):.6f}", flush=True)
+        except Exception as error:  # noqa: BLE001
+            print(f"INFO /api/embeddings didn't answer: {error!r}; /api/embed norm {norm(unit):.4f}",
+                  flush=True)
+    report(abs(norm(unit) - 1) <= 1e-3, f"/api/embed returns a unit-length vector (norm {norm(unit):.6f})")
+
+
+def create(name, metric, index_type, fixtures):
+    response = client.post("/collections", json={"name": name, "index_type": index_type,
+                                                  "distance_metric": metric})
+    assert response.status_code == 201, response.text
+    created.append(name)
+    coll = wc.get_client().collections.get(name)
+    for i, text in enumerate(fixtures):
+        # Weaviate embeds it (/api/embed); a citation needs source_file and chunk_index.
+        coll.data.insert(properties={"content": text, "source_file": "query-embedding.txt",
+                                     "chunk_index": i})
+    return coll
+
+
+def stored_vector_matches(coll, metric, text):
+    """Weaviate embeds an object's text properties joined by spaces, each preceded by
+    its name (the collection's properties have vectorize_property_name on), so the
+    probe has only `content` and its stored vector is Ollama's /api/embed vector of
+    `content <text>`. The API's vector for that same string must match it: the same
+    endpoint, input and normalisation (the API also sends `keep_alive`, which doesn't
+    change the vector). (The bare text differs, cosine about 0.97, by
+    design: a question is embedded without a property name, as Weaviate's own
+    near_text does; the score checks below cover that.) The probe is deleted before
+    any question is asked."""
+    probe = coll.data.insert(properties={"content": text})
+    try:
+        vector = coll.query.fetch_object_by_id(probe, include_vector=True).vector
+        stored = vector.get("default") if isinstance(vector, dict) else vector
+    finally:
+        coll.data.delete_by_id(probe)
+    mine = asyncio.run(ollama_client.embed("content " + text))
+    ok = (stored is not None and len(stored) == len(mine)
+          and cosine(stored, mine) >= 0.9999 and abs(norm(stored) - norm(mine)) <= 1e-3)
+    detail = ("no stored vector" if stored is None else
+              f"cosine {cosine(stored, mine):.6f}, norms {norm(stored):.4f} and {norm(mine):.4f}")
+    report(ok, f"{metric}: the API's vector for a fixture's document string is the one Weaviate stored ({detail})")
+
+
+def ask(name, question, mode):
+    with patch("services.rag_pipeline.ollama.chat", new=AsyncMock(return_value=question)):
+        response = client.post("/query", json={"collection": name, "question": question,
+                                               "retrieval_mode": mode, "top_k": 3,
+                                               "include_citations": True})
+    if response.status_code != 200:
+        return None, f"{response.status_code} {response.text[:300]}"
+    return response.json()["citations"], None
+
+
+def check_queries(name, metric, fixtures, question):
+    semantic, error = ask(name, question, "semantic")
+    if error:
+        report(False, f"{metric}, semantic mode: {error}")
+        return
+    expected = {c["excerpt"]: c["score"] for c in semantic}
+    for mode in ("hnsw", "flat"):
+        citations, error = ask(name, question, mode)
+        label = f"{metric} collection, {mode} mode"
+        if error:
+            report(False, f"{label}: {error}")
+            continue
+        first = citations[0]["excerpt"] if citations else None
+        report(first == fixtures[1], f"{label}: its own fixture comes first ({first!r})")
+        got = {c["excerpt"]: c["score"] for c in citations}
+        ok = (set(got) == set(expected)
+              and all(isinstance(got[k], (int, float)) and isinstance(expected[k], (int, float))
+                      and abs(got[k] - expected[k]) <= 1e-3 for k in got))
+        report(ok, f"{label}: scores as the semantic mode's ({sorted(got.values(), reverse=True)} "
+                   f"vs {sorted(expected.values(), reverse=True)})")
+
+
+with tempfile.TemporaryDirectory(prefix="query-embedding-") as directory, \
+        patch.object(settings, "upload_dir", directory):
+    try:
+        step_one()
+        for metric, (index_type, fixtures, question) in CASES.items():
+            name = prefix + ("Dot" if metric == "dot" else "L2")
+            coll = create(name, metric, index_type, fixtures)
+            stored_vector_matches(coll, metric, fixtures[0])
+            check_queries(name, metric, fixtures, question)
+    except Exception as error:  # noqa: BLE001
+        failures.append(f"unexpected error: {error!r}")
+    finally:
+        for name in created:
+            try:
+                if wc._collection_exists_sync(name):
+                    response = client.delete("/collections/" + name + "?confirm=true")
+                    if response.status_code != 200:
+                        failures.append(f"cleanup {name}: {response.status_code} {response.text}")
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"cleanup {name}: {error!r}")
+        wc.close_client()
+
+if failures:
+    print("FAIL " + "; ".join(failures), flush=True)
+    sys.exit(1)
+print("PASS hnsw and flat query vectors are Weaviate's: own fixtures first, scores as semantic's", flush=True)
 ```
 
 ### scripts/verify/12_persistence.sh
@@ -50480,11 +54006,11 @@ sys.exit(0 if ok else 1)
 ENDPY
       check "hard stop settles generation with a plain reason and retained pairs" $?
       pid2=$(python3 -c "import json;print(json.load(open('/tmp/vfy_gen2_post.json'))['pairs'][0]['pair_id'])")
-      _rag_require_lock_owner
-      code=$(curl -s -m 1920 -o /tmp/vfy_gen2_regen.json -w '%{http_code}' -X POST \
-        "$API/goldstandard/regenerate" -H 'Content-Type: application/json' \
-        -d "{\"session_id\":\"$SID2\",\"pair_id\":\"$pid2\"}")
-      check_eq "regeneration succeeds after startup settlement" "$code" "200"
+      # The settlement unblocked regeneration unless it answers 409. A 502
+      # PAIR_GENERATION_FAILED is the model's reply being unusable, which the API
+      # says to try again, so only that answer is tried again, 3 attempts at most (#483).
+      regeneration_retry_check "regeneration succeeds after startup settlement" \
+        "$SID2" "$pid2" /tmp/vfy_gen2_regen.json
       api_get "/goldstandard/session/$SID2" > /tmp/vfy_gen2_final.json
       python3 - "$pid2" <<'ENDPY'
 import json,sys
@@ -50577,8 +54103,15 @@ check "test_batch_recovery_fixture.py registered regression checks" $?
 # then the real pulled embedding model copied through a temporary package.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_model_bundle.py)
 check "bundled-model install safety, E21 install and E22 EMBEDDING_MODEL_MISSING" $?
-(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
-check "real embedding model exported, installed and refused when mismatched" $?
+# External-Ollama mode (#959): the api mounts no model store, so the real
+# embedding model can't be exported or installed there.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "real embedding model exported, installed and refused when mismatched" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers it (#954)"
+else
+  (cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/model_integrity.py)
+  check "real embedding model exported, installed and refused when mismatched" $?
+fi
 # The package listing reads each manifest without decompressing the package (#383).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_package_listing.py)
 check "the package listing reads only up to each manifest (#383, #451)" $?
@@ -50746,6 +54279,13 @@ sys.exit(0 if model and coll.get("embedding_model") == model == man["embedding"]
 ENDPY
 check "E30: a matching collection records its stored model in collection.json and the manifest" $? "$(tail -1 /tmp/vfy_e30_match.txt)"
 
+# E30's mismatch exports ask for models, which external-Ollama mode refuses
+# before the mismatch check (MODELS_NOT_EXPORTABLE, suite 26), so they skip
+# there (#954). The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E30: exports of mismatched collections refuse with the re-embedding remedy and leave nothing behind" \
+    "external-Ollama mode: these exports ask for models, which external mode refuses first (MODELS_NOT_EXPORTABLE, checked by suite 26); the before-release container run covers them (#954)"
+else
 # Collections the API would never create: an equal-width vector from another
 # model's name, a named-vector schema, and no vectorizer. Each export must fail
 # with the re-embedding remedy and leave nothing in the exports folder.
@@ -50795,6 +54335,7 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
 done
 e30_collections drop >/dev/null 2>&1
 check "E30: mismatch fixtures removed" $?
+fi
 
 # ── corruption is detected ───────────────────────────────────────────────────
 python3 - "$EXPORTS/$PKG" <<'ENDPY'
@@ -50842,6 +54383,10 @@ check "invalid retrieval imports preserve live collections and settings" $?
 # with a warning or note; other invalid saved settings fail the export early.
 python3 ./legacy_retrieval.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
 check "E28: legacy ef is cleared on export and import; invalid saved settings fail early" $?
+# Saved ingest settings the API would refuse to save fail the export before any
+# chunk is read, publishing nothing, through the real export job (E52, #919).
+python3 ./ingest_settings_export.py "$API" "$C" "$EXPORTS" "$REPO_ROOT"
+check "E52: invalid saved ingest settings fail the export early, publishing nothing" $?
 
 # ── evaluation metadata is validated before mutation (E23) ──────────────────
 # Add one evaluation sidecar to a copy of the package and re-sign the manifest,
@@ -51413,6 +54958,12 @@ drop_collection "$iname"
 # Runs the importer inside the API process with its settings patched. E26 copies
 # the embedding model into a temporary store and damages the copy; the live
 # model store is only read. E27 uses the live store and a namespaced answer LLM name.
+# External-Ollama mode (#959): the api mounts no model store to copy or read.
+# The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "E26, E27: models on import, damaged and namespaced" \
+    "external-Ollama mode: the api mounts no model store (#673); the before-release container run covers them (#954)"
+else
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PKG") > /tmp/vfy_models.json 2>/tmp/vfy_models.err <<'ENDPY'
 import json, shutil, sys, tempfile, uuid
 from pathlib import Path
@@ -51491,6 +55042,7 @@ check_eq "E27 the import notes the namespaced model" "$(m e27_note)" "True"
 check_eq "the live model store was only read" "$(m live_untouched)" "True"
 [ -s /tmp/vfy_models.json ] || sed 's/^/      /' /tmp/vfy_models.err | tail -5
 e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" != "$C" ] && drop_collection "$e27c"
+fi
 
 # ── a model installed from a bundle is reported by Ollama (#452) ─────────────
 # The only suite step that writes to the verify model copy. It installs the
@@ -51500,6 +55052,12 @@ e27c=$(m e27_collection); [ -n "$e27c" ] && [ "$e27c" != "None" ] && [ "$e27c" !
 # that one manifest is written. It runs only when both the api and ollama
 # containers mount rag-verify-ollama-models, never the live volume; stack.sh's
 # copy sync removes anything left behind on the next `up`.
+# External-Ollama mode (#954): there is no ollama container or model copy to
+# install into. The block below is not indented: it holds a heredoc.
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "a model installed from a bundle is reported by Ollama's /api/tags (#452)" \
+    "external-Ollama mode: no ollama container mounts the verify model copy, and rag-docker never writes a model in an external Ollama (#673); the before-release container run covers it (#954)"
+else
 alias_mounts=$(cd "$REPO_ROOT" && for mount in api:/ollama ollama:/root/.ollama; do
   docker inspect -f "{{range .Mounts}}{{if eq .Destination \"${mount#*:}\"}}{{.Name}}{{end}}{{end}}" \
     "$(docker compose ps -q "${mount%%:*}")" 2>/dev/null
@@ -51546,16 +55104,17 @@ finally:
 print(json.dumps(out))
 ENDPY
   al() { python3 -c "import json,sys;print(json.load(open('/tmp/vfy_alias.json')).get(sys.argv[1]))" "$1" 2>/dev/null; }
+  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
   check_eq "the throwaway model name isn't reported before it is installed" "$(al reported_before)" "False"
   check_eq "a model installed from a bundle into the verify model copy is reported by Ollama's /api/tags" "$(al reported_after)" "True"
   check_eq "the throwaway model's manifest is removed afterwards" "$(al removed)" "True"
   check_eq "the embedding model's own files are left unchanged" "$(al embed_untouched)" "True"
   check_eq "the temporary bundle folder is removed" "$(al bundle_removed)" "True"
   [ -s /tmp/vfy_alias.json ] || sed 's/^/      /' /tmp/vfy_alias.err | tail -5
-  [ "$(al error)" = None ] || printf '      %s\n' "$(al error)"
 else
   check "the install-then-report check runs only on the verify model copy" 1 \
     "api and ollama must both mount rag-verify-ollama-models; found: '${alias_mounts}'"
+fi
 fi
 
 # ── tuning ───────────────────────────────────────────────────────────────────
@@ -51875,6 +55434,12 @@ print(d['status'] + ('-writing' if d['chunks_written'] > 0 else ''))" 2>/dev/nul
     # the restart kills it there.
     builds_during=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c 'ls -d /app/uploads/export-* 2>/dev/null' | sort)
     killed=$(comm -13 <(printf '%s\n' "$builds_before") <(printf '%s\n' "$builds_during") | grep '^/app/uploads/export-' || true)
+    # Reviewer-added (#945): a killed model install's blob copy in the model
+    # store, and a look-alike the sweep must keep, for the restart to sweep.
+    mcopy=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945aa.partial
+    mlook=/ollama/models/blobs/sha256-$(printf '0%.0s' $(seq 1 64)).vfy945a.partial
+    (cd "$REPO_ROOT" && docker compose exec -T api sh -c 'test -d /ollama/models/blobs && printf x > "$1" && printf x > "$2"' sh "$mcopy" "$mlook")
+    mplanted=$?
     _rag_require_lock_owner
     (cd "$REPO_ROOT" && docker compose restart --timeout 0 api) >/dev/null 2>&1
     for _ in $(seq 1 90); do [ "$(api_code "$API/health")" = "200" ] && break; sleep 2; done
@@ -51910,6 +55475,11 @@ ENDPY
       "$([ "$left" = checked ] && echo 0 || echo 1)" "still there: $left"
     check "the restart sweep keeps completed packages" "$([ -f "$EXPORTS/$PKG" ] && echo 0 || echo 1)" \
       "$EXPORTS/$PKG is gone"
+    mleft=$(cd "$REPO_ROOT" && docker compose exec -T api sh -c \
+      'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo "${p##*/}"; fi; done; rm -f "$@"' sh "$mcopy" "$mlook")
+    check "the restart removes an interrupted model install's blob copy and keeps a look-alike (#945)" \
+      "$([ "$mplanted" = 0 ] && [ "$mleft" = "${mlook##*/}" ] && echo 0 || echo 1)" \
+      "planted: $mplanted; still there: ${mleft:-nothing}"
   fi
 
   # An import killed part-way reads `failed` with INTERRUPTED (#309): the same
@@ -51964,6 +55534,7 @@ fi
 # originals, the package and the metrics must all land under the stored name.
 SC="$(printf %s "${PREFIX:0:1}" | tr '[:lower:]' '[:upper:]')${PREFIX:1}Spelling"
 SL="$(printf %s "${SC:0:1}" | tr '[:upper:]' '[:lower:]')${SC:1}"
+spsid=""
 drop_collection "$SC"
 api_post "/collections" "{\"name\":\"$SL\"}" > /tmp/vfy_sp_create.json
 check_eq "#372: creating '$SL' answers the stored name" \
@@ -52005,9 +55576,50 @@ else
   spc=$(api_get "/metrics/latency?collection=$SC&history_limit=0" | jfield "['total_records']")
   check "#372: the metrics filter finds the query under both spellings" \
     "$([ -n "$spl" ] && [ "$spl" -ge 1 ] && [ "$spl" = "$spc" ] && echo 0 || echo 1)" "lowercase=$spl stored=$spc"
+  # A gold-standard session generated under the lowercase spelling is filed
+  # under the stored name, so an export of the stored name carries it (#472).
+  api_post "/goldstandard/generate" "{\"collection\":\"$SL\",\"sample_size\":1}" > /tmp/vfy_sp_gen.json
+  spsid=$(jfield "['session_id']" < /tmp/vfy_sp_gen.json)
+  check "#472: a generation under '$SL' starts" "$([ -n "$spsid" ] && echo 0 || echo 1)" \
+    "$(head -c 300 /tmp/vfy_sp_gen.json)"
+  if [ -n "$spsid" ]; then
+    # The packager exports a session whatever its status, so any terminal
+    # status will do: one bad model reply mustn't fail the #472 checks.
+    spstatus=$(wait_for_job "/goldstandard/session/$spsid" 900)
+    case "$spstatus" in completed|failed|partial|cancelled) spdone=0 ;; *) spdone=1 ;; esac
+    check "#472: the generation under '$SL' ends" "$spdone" "status=$spstatus"
+    check_eq "#472: the session is recorded under '$SC'" \
+      "$(api_get "/goldstandard/session/$spsid" | jfield "['collection']")" "$SC"
+    api_post "/export" "{\"encryption\":\"none\",\"collection\":\"$SC\",\"include_models\":false}" > /tmp/vfy_sp_gexp.json
+    spgjob=$(jfield "['job_id']" < /tmp/vfy_sp_gexp.json)
+    check_eq "#472: the export of '$SC' after the generation completes" \
+      "$(wait_for_job "/export/job/$spgjob" 1800)" "completed"
+    spgpkg=$(api_get "/export/job/$spgjob" | jfield "['filename']")
+    python3 - "$EXPORTS/$spgpkg" "$spsid" "$SC" <<'ENDPY'
+import json, sys, tarfile
+pkg, sid, stored = sys.argv[1:]
+want = "goldstandard/%s.json" % sid          # under the package's top folder
+try:
+    with tarfile.open(pkg) as t:
+        member = next(m for m in t.getmembers()
+                      if m.isfile() and (m.name == want or m.name.endswith("/" + want)))
+        session = json.load(t.extractfile(member))
+except Exception as exc:                      # noqa: BLE001 -- reported as the failure
+    print("cannot read %s from %s: %s %s" % (want, pkg, type(exc).__name__, exc)); sys.exit(1)
+ok = session.get("session_id") == sid and session.get("collection") == stored
+print("session_id=%s collection=%s" % (session.get("session_id"), session.get("collection")))
+sys.exit(0 if ok else 1)
+ENDPY
+    check "#472: the export of '$SC' carries the session generated under '$SL'" $? \
+      "package $spgpkg"
+    [ -n "$spgpkg" ] && [ "$spgpkg" != "None" ] && rm -f "$EXPORTS/$spgpkg"
+  fi
 fi
 [ -n "$sppkg" ] && rm -f "$EXPORTS/$sppkg"
 drop_collection "$SC"
+# The session file outlives its collection by design (spec §8 rule 4).
+[ -z "$spsid" ] || (cd "$REPO_ROOT" && docker compose exec -T api \
+  rm -f "/app/uploads/goldstandard_sessions/$spsid.json") >/dev/null 2>&1 || true
 
 # ── downloading a package, and expiry (#677) ─────────────────────────────────
 # A full download through the proxy deletes a package exported here; an
@@ -52651,6 +56263,10 @@ Kinds, by the import check that refuses them:
   records, PACKAGE_CORRUPT:  badline baduuid badprops novector wrongwidth countup countdown
 The record kinds re-sign `chunks.jsonl` in the manifest, so the digests still match and only
 the record decides; `countup`/`countdown` change only the manifest, which is not digested.
+
+Every member of the package is checked before anything is extracted, on every Python (#490):
+an absolute name, a `..` in a name, or a member that is neither a regular file nor a
+directory (a link, a device, a FIFO) refuses the package, and nothing is written.
 """
 import hashlib
 import io
@@ -52665,11 +56281,27 @@ KINDS = ("nongzip", "truncated", "symlink", "hardlink", "dotdot", "twodirs", "no
          "wrongwidth", "countup", "countdown")
 
 
+def unsafe(member):
+    """Why a package member may not be extracted, or None (#490): an absolute name, a `..`
+    component, or anything but a regular file or a directory (a link, a device, a FIFO)."""
+    if member.name.startswith("/"):
+        return "an absolute name"
+    if ".." in pathlib.PurePosixPath(member.name).parts:
+        return "a '..' in its name"
+    if not (member.isfile() or member.isdir()):
+        return "not a regular file or a directory"
+    return None
+
+
 def extract(src, work):
     with tarfile.open(src) as tar:
+        for member in tar.getmembers():
+            reason = unsafe(member)
+            if reason:
+                sys.exit(f"{src.name}: refused member '{member.name}': {reason}; nothing was written")
         if hasattr(tarfile, "data_filter"):
             tar.extractall(work, filter="data")
-        else:                                   # the suite's own package, before 3.9.17
+        else:                                   # before 3.9.17: every member was checked above
             tar.extractall(work)
     return next(p for p in work.iterdir() if p.is_dir())
 
@@ -56215,6 +59847,170 @@ jobs:
         with:
           path: ${{ runner.temp }}/ollama-models
           key: ${{ steps.models.outputs.key }}
+
+  # External-Ollama mode (#673) on Linux, as README "External Ollama (native)"
+  # sets it up there: the pinned native Ollama (the release the README says it
+  # was tested with), its release asset checked by sha256 against the digest the
+  # release publishes before anything is extracted, and installed as the
+  # release's install script would (binary, user, systemd unit; the script
+  # itself fetches the binary unchecked, so it isn't run). It is bound to the
+  # docker0 address with a systemd drop-in, never 0.0.0.0, and its models
+  # pulled, as a user would; rag-docker itself never pulls into it. Then
+  # `stack.sh up --external-ollama` and suite 26, with
+  # RAG_SKIP_SLOW=1 as the job above. The native model store is cached by
+  # release and model names.
+  external-ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      RAG_SKIP_SLOW: '1'
+      OLLAMA_VERSION: 0.40.18
+      # The published sha256 of ollama-linux-amd64.tar.zst in the v0.40.18 release.
+      OLLAMA_SHA256: b82649006cb5b54ed1237fa2d1a26a7f939a4fd03150033759acbff7ff315adf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The suites run this PR's code; leave no token in its git config.
+          persist-credentials: false
+
+      # The names the contained stack would pull, read from the base file
+      # before any overlay is in play.
+      - name: Read the model names
+        id: models
+        run: |
+          names=$(bash ollama/compose-models.sh) \
+            || { echo "could not read the model names (ollama/compose-models.sh)" >&2; exit 1; }
+          names=$(echo $names)
+          [ -n "$names" ] || { echo "no model names from ollama/compose-models.sh" >&2; exit 1; }
+          echo "models: $names"
+          {
+            echo "names=$names"
+            echo "key=native-ollama-$OLLAMA_VERSION-${names// /-}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install native Ollama
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q zstd
+          tarball="$RUNNER_TEMP/ollama-linux-amd64.tar.zst"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/ollama-linux-amd64.tar.zst"
+          echo "$OLLAMA_SHA256  $tarball" | sha256sum -c -
+          zstd -dc "$tarball" | sudo tar -xf - -C /usr/local
+          rm -f "$tarball"
+          id ollama >/dev/null 2>&1 || sudo useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
+          printf '%s\n' '[Unit]' 'Description=Ollama Service' 'After=network-online.target' '' \
+            '[Service]' 'ExecStart=/usr/local/bin/ollama serve' 'User=ollama' 'Group=ollama' \
+            'Restart=always' 'RestartSec=3' '' '[Install]' 'WantedBy=default.target' \
+            | sudo tee /etc/systemd/system/ollama.service
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now ollama
+          ollama --version
+
+      # README "External Ollama (native)", Linux: the docker0 address only.
+      - name: Bind Ollama to the docker0 address
+        id: bind
+        run: |
+          addr=$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1 | head -1)
+          [ -n "$addr" ] || { echo "no docker0 address" >&2; exit 1; }
+          sudo mkdir -p /etc/systemd/system/ollama.service.d
+          printf '[Service]\nEnvironment="OLLAMA_HOST=%s:11434"\n' "$addr" \
+            | sudo tee /etc/systemd/system/ollama.service.d/rag-docker.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart ollama
+          for i in $(seq 1 60); do
+            curl -fs "http://$addr:11434/api/version" && break
+            sleep 1
+          done
+          curl -fs "http://$addr:11434/api/version"
+          echo "addr=$addr" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the native models
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/native-models
+          key: ${{ steps.models.outputs.key }}
+
+      - name: Pull the models into the native Ollama
+        env:
+          NAMES: ${{ steps.models.outputs.names }}
+          ADDR: ${{ steps.bind.outputs.addr }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          store=/usr/share/ollama/.ollama/models
+          if [ "$HIT" = true ]; then
+            sudo mkdir -p "$store"
+            sudo cp -a "$RUNNER_TEMP/native-models/." "$store/"
+            sudo chown -R ollama:ollama /usr/share/ollama/.ollama
+            rm -rf "$RUNNER_TEMP/native-models"
+            sudo systemctl restart ollama
+            sleep 3
+          fi
+          for model in $NAMES; do
+            OLLAMA_HOST="$ADDR:11434" ollama pull "$model"
+          done
+          OLLAMA_HOST="$ADDR:11434" ollama list
+
+      - name: Start the verify project in external-Ollama mode
+        run: |
+          bash scripts/verify/stack.sh up --external-ollama | tee "$RUNNER_TEMP/stack-up.log"
+          grep '^export ' "$RUNNER_TEMP/stack-up.log" > "$RUNNER_TEMP/verify-env.sh"
+          . "$RUNNER_TEMP/verify-env.sh"
+          sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$RUNNER_TEMP/verify-env.sh" \
+            | while read -r var; do printf '%s=%s\n' "$var" "${!var}"; done >> "$GITHUB_ENV"
+
+      - name: Run the external-Ollama suite
+        run: bash scripts/verify/all.sh 26_external_ollama
+
+      - name: Collect the compose logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/verify-logs"
+          sudo journalctl -u ollama --no-pager > "$RUNNER_TEMP/verify-logs/ollama.log" 2>&1 || true
+          cd /
+          env -u COMPOSE_FILE docker compose -p rag-verify ps -a > "$RUNNER_TEMP/verify-logs/ps.txt" 2>&1 || true
+          env -u COMPOSE_FILE docker compose -p rag-verify logs --no-color --timestamps > "$RUNNER_TEMP/verify-logs/compose.log" 2>&1 || true
+
+      - name: Upload the compose logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compose-logs-external-ollama
+          path: ${{ runner.temp }}/verify-logs
+
+      - name: Remove the verify project
+        if: always()
+        run: bash scripts/verify/stack.sh down
+
+      # On a cache miss: the native store's models/ tree, once every model is
+      # listed. A failure here fails only this step.
+      - name: Copy the native models out for the cache
+        id: export
+        if: always() && steps.models.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          NAMES: ${{ steps.models.outputs.names }}
+          ADDR: ${{ steps.bind.outputs.addr }}
+        run: |
+          listed=$(OLLAMA_HOST="$ADDR:11434" ollama list | awk 'NR > 1 {print $1}')
+          for model in $NAMES; do
+            case "$model" in *:*) want=$model ;; *) want=$model:latest ;; esac
+            printf '%s\n' "$listed" | grep -qx "$want" || { echo "$model isn't listed; not caching" >&2; exit 1; }
+          done
+          rm -rf "$RUNNER_TEMP/native-models"
+          sudo cp -a /usr/share/ollama/.ollama/models "$RUNNER_TEMP/native-models"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/native-models"
+
+      - name: Save the native models
+        if: always() && steps.export.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/native-models
+          key: ${{ steps.models.outputs.key }}
 ```
 
 ### scripts/tests/test_ci_workflow.py
@@ -56227,7 +60023,10 @@ copies, run by `01_infrastructure.sh`.
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
-disposable verify project, the compose logs artifact and the model cache. Also
+disposable verify project, the compose logs artifact and the model cache, in
+the `verify` job; and the `external-ollama` job (#673), which installs the
+pinned native Ollama from its release asset checked by sha256, binds
+it to the docker0 address and runs suite 26 in `stack.sh up --external-ollama`. Also
 checks the README badge and the copies embedded in IMPLEMENTATION.md. The
 workflow's real run is the pull request's own; this keeps its rules from
 drifting. Standard library only; no Docker or stack needed.
@@ -56255,6 +60054,28 @@ echo '{"name": "rag-docker", "services": {"ollama": {"environment": {"LLM_MODEL"
 
 def workflow():
     return (ROOT / WORKFLOW).read_text()
+
+
+def job(text, name):
+    """One job's lines, from its `  <name>:` line to the next job or the end."""
+    lines = text.splitlines()
+    start = lines.index('  {}:'.format(name))
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if re.match(r'^  [A-Za-z0-9_-]+:\s*$', line) or (line and not line.startswith((' ', '#'))):
+            break
+        block.append(line)
+    while block and (not block[-1].strip() or block[-1].lstrip().startswith('#')):
+        block.pop()
+    return '\n'.join(block) + '\n'
+
+
+def verify_job():
+    return job(workflow(), 'verify')
+
+
+def external_job():
+    return job(workflow(), 'external-ollama')
 
 
 def code(text):
@@ -56303,10 +60124,14 @@ class TriggerAndPermissionTests(unittest.TestCase):
                          ['on:', '  pull_request:', '    branches: [develop, main]'])
         self.assertNotIn('pull_request_target', text)
 
-    def test_one_job_on_ubuntu_latest_with_a_timeout(self):
+    def test_two_jobs_on_ubuntu_latest_with_a_timeout(self):
         text = workflow()
-        self.assertEqual(re.findall(r'^    runs-on: (.*)$', text, re.M), ['ubuntu-latest'])
-        self.assertRegex(text, r'(?m)^    timeout-minutes: \d+$')
+        self.assertEqual(re.findall(r'^  ([A-Za-z0-9_-]+):\s*$', text.split('\njobs:\n', 1)[1], re.M),
+                         ['verify', 'external-ollama'])
+        self.assertEqual(re.findall(r'^    runs-on: (.*)$', text, re.M), ['ubuntu-latest', 'ubuntu-latest'])
+        for name in ('verify', 'external-ollama'):
+            with self.subTest(job=name):
+                self.assertRegex(job(text, name), r'(?m)^    timeout-minutes: \d+$')
 
     def test_least_privilege_and_no_secrets(self):
         text = workflow()
@@ -56324,13 +60149,14 @@ class TriggerAndPermissionTests(unittest.TestCase):
                 self.assertRegex(value, r'^actions/[a-z-]+(/[a-z-]+)?@[0-9a-f]{40} # v\d+\.\d+\.\d+$')
 
     def test_checkout_leaves_no_credentials(self):
-        _, step = step_with(workflow(), 'actions/checkout@')
-        self.assertIn('persist-credentials: false', step)
+        for text in (verify_job(), external_job()):
+            _, step = step_with(text, 'actions/checkout@')
+            self.assertIn('persist-credentials: false', step)
 
 
 class SuiteTests(unittest.TestCase):
     def test_skip_slow_on_the_verify_project_never_the_live_stack(self):
-        text = code(workflow())
+        text = code(verify_job())
         self.assertRegex(text, r"(?m)^      RAG_SKIP_SLOW: '1'$")
         for refused in ('RAG_VERIFY_LIVE', 'stack.sh run'):
             with self.subTest(refused=refused):
@@ -56338,7 +60164,7 @@ class SuiteTests(unittest.TestCase):
         self.assertIsNone(re.search(r'docker compose[^\n]* up\b', text), 'docker compose up is used')
 
     def test_up_suite_logs_upload_down_in_order(self):
-        text = workflow()
+        text = verify_job()
         order = [step_with(text, needle)[0] for needle in (
             'bash scripts/verify/stack.sh up', 'bash scripts/verify/all.sh',
             'docker compose -p rag-verify logs', 'actions/upload-artifact@',
@@ -56346,7 +60172,7 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_logs_upload_and_down_always_run(self):
-        text = workflow()
+        text = verify_job()
         for needle in ('docker compose -p rag-verify logs', 'actions/upload-artifact@',
                        'bash scripts/verify/stack.sh down'):
             with self.subTest(step=needle):
@@ -56357,7 +60183,7 @@ class ModelCacheTests(unittest.TestCase):
     def test_key_is_the_models_the_entrypoint_pulls(self):
         # The names ollama/compose-models.sh resolves from the ollama service's LLM
         # settings, which the entrypoint pulls (#671).
-        text = workflow()
+        text = verify_job()
         _, step = step_with(text, 'id: models')
         self.assertIn('names=$(bash ollama/compose-models.sh) \\\n', step)
         self.assertIn('|| { echo "could not read the model names (ollama/compose-models.sh)" >&2; exit 1; }', step)
@@ -56376,7 +60202,7 @@ class ModelCacheTests(unittest.TestCase):
                          'ollama-models-llama3.1:8b-nomic-embed-text')
 
     def test_restored_before_start_and_saved_only_after_a_miss(self):
-        text = workflow()
+        text = verify_job()
         restore, restore_step = step_with(text, 'actions/cache/restore@')
         start, _ = step_with(text, 'bash scripts/verify/stack.sh up')
         export, export_step = step_with(text, 'id: export')
@@ -56389,6 +60215,76 @@ class ModelCacheTests(unittest.TestCase):
             self.assertIn('key: ${{ steps.models.outputs.key }}', step)
         self.assertIn("steps.cache.outputs.cache-hit != 'true'", export_step)
         self.assertIn('/copy/models', export_step)
+        self.assertIn("steps.export.outcome == 'success'", save_step)
+
+
+class ExternalOllamaJobTests(unittest.TestCase):
+    """The external-Ollama job (#673): README "External Ollama (native)" on Linux."""
+
+    def test_pins_the_tested_release_and_checks_its_binary(self):
+        text = external_job()
+        self.assertRegex(text, r"(?m)^      OLLAMA_VERSION: 0\.40\.18$")
+        # The release asset's published digest; the install script isn't used, since it
+        # fetches the binary without a checksum (#940's evaluation).
+        self.assertRegex(text, r"(?m)^      OLLAMA_SHA256: [0-9a-f]{64}$")
+        self.assertNotIn('install.sh', code(text))
+        self.assertNotIn('OLLAMA_INSTALL_SHA256', text)
+        _, step = step_with(text, 'name: Install native Ollama')
+        self.assertIn('https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/'
+                      'ollama-linux-amd64.tar.zst', step)
+        self.assertIn('echo "$OLLAMA_SHA256  $tarball" | sha256sum -c -', step)
+        self.assertNotIn('ollama.com/download', step)
+        # The check comes before anything is extracted, and nothing is piped into a shell.
+        self.assertLess(step.index('sha256sum -c -'), step.index('tar -xf'))
+        self.assertLess(step.index('sha256sum -c -'), step.index('systemctl enable --now ollama'))
+        self.assertNotRegex(code(text), r'\|[ \t]*(sudo[ \t]+)?(ba)?sh\b')
+        self.assertIn('0.40.18', (ROOT / 'README.md').read_text())
+
+    def test_the_pinned_digest_is_the_one_the_readme_gives(self):
+        digest = re.search(r"(?m)^      OLLAMA_SHA256: ([0-9a-f]{64})$", external_job()).group(1)
+        self.assertIn(digest, (ROOT / 'README.md').read_text())
+
+    def test_binds_ollama_to_docker0_never_every_address(self):
+        text = code(external_job())
+        _, step = step_with(text, 'name: Bind Ollama to the docker0 address')
+        self.assertIn('ip -4 -o addr show docker0', step)
+        self.assertIn('Environment="OLLAMA_HOST=%s:11434"', step)
+        self.assertNotIn('0.0.0.0', text)
+
+    def test_up_external_suite_logs_upload_down_in_order(self):
+        text = external_job()
+        order = [step_with(text, needle)[0] for needle in (
+            'name: Install native Ollama', 'name: Bind Ollama', 'name: Pull the models',
+            'bash scripts/verify/stack.sh up --external-ollama',
+            'bash scripts/verify/all.sh 26_external_ollama',
+            'docker compose -p rag-verify logs', 'actions/upload-artifact@',
+            'bash scripts/verify/stack.sh down')]
+        self.assertEqual(order, sorted(order))
+        for needle in ('docker compose -p rag-verify logs', 'actions/upload-artifact@',
+                       'bash scripts/verify/stack.sh down'):
+            with self.subTest(step=needle):
+                self.assertIn('if: always()', step_with(text, needle)[1])
+        self.assertRegex(code(text), r"(?m)^      RAG_SKIP_SLOW: '1'$")
+        for refused in ('RAG_VERIFY_LIVE', 'stack.sh run'):
+            with self.subTest(refused=refused):
+                self.assertNotIn(refused, code(text))
+
+    def test_native_model_cache_by_release_and_names(self):
+        text = external_job()
+        _, names = step_with(text, 'id: models')
+        self.assertIn('names=$(bash ollama/compose-models.sh)', names)
+        self.assertIn('echo "key=native-ollama-$OLLAMA_VERSION-${names// /-}"', names)
+        restore, restore_step = step_with(text, 'actions/cache/restore@')
+        pull, _ = step_with(text, 'name: Pull the models')
+        export, export_step = step_with(text, 'id: export')
+        save, save_step = step_with(text, 'actions/cache/save@')
+        down, _ = step_with(text, 'bash scripts/verify/stack.sh down')
+        self.assertLess(restore, pull)
+        self.assertLess(down, export)
+        self.assertLess(export, save)
+        for step in (restore_step, save_step):
+            self.assertIn('key: ${{ steps.models.outputs.key }}', step)
+        self.assertIn("steps.cache.outputs.cache-hit != 'true'", export_step)
         self.assertIn("steps.export.outcome == 'success'", save_step)
 
 
@@ -56755,11 +60651,17 @@ volume, and starts the stack without building or pulling.
 #
 # Install this project on a machine with NO internet access.
 #
-#   bash install-offline.sh
+#   bash install-offline.sh [--telemetry] [--external-ollama]
 #
 # Run it from inside the extracted bundle directory. It loads the pre-built
 # Docker images, restores the Ollama model weights into the project's volume,
 # and starts the stack without building or pulling anything.
+#
+# --external-ollama (#673) installs for an Ollama on this host instead of the
+# stack's own (README "External Ollama (native)"): the model weights aren't
+# restored (rag-docker never writes to an Ollama it doesn't run), the stack
+# starts with docker-compose.external-ollama.yml, and the `ollama pull` lines
+# for the models are printed, to run on the Ollama host.
 #
 # Requires only Docker Desktop (running) on the target Mac.
 
@@ -56767,11 +60669,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 [ -f offline/images.tar.gz ] || { echo "ERROR: offline/images.tar.gz missing. This is the source-only package, not the offline bundle (see package-offline.sh)." >&2; exit 1; }
-[ -f offline/ollama_models.tar.gz ] || { echo "ERROR: offline/ollama_models.tar.gz missing." >&2; exit 1; }
 
 TELEMETRY=0
-if [ "${1:-}" = --telemetry ]; then TELEMETRY=1; shift; fi
-[ "$#" = 0 ] || { echo "Usage: bash install-offline.sh [--telemetry]" >&2; exit 2; }
+EXTERNAL=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --telemetry) TELEMETRY=1; shift ;;
+    --external-ollama) EXTERNAL=1; shift ;;
+    *) echo "Usage: bash install-offline.sh [--telemetry] [--external-ollama]" >&2; exit 2 ;;
+  esac
+done
+[ "$EXTERNAL" = 1 ] || [ -f offline/ollama_models.tar.gz ] \
+  || { echo "ERROR: offline/ollama_models.tar.gz missing." >&2; exit 1; }
 if [ "$TELEMETRY" = 1 ]; then
   # Validate bytes against tracked platform identities before docker load sees them.
   COLLECTOR_STAGE="$(mktemp -d)"
@@ -56781,12 +60690,19 @@ if [ "$TELEMETRY" = 1 ]; then
   export COMPOSE_FILE="$PWD/docker-compose.yml:$PWD/docker-compose.telemetry.yml:$COLLECTOR_STAGE/offline.yml"
   export COMPOSE_PROFILES=telemetry
 fi
+if [ "$EXTERNAL" = 1 ]; then
+  # Last, after telemetry's files when both are given.
+  export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}:$PWD/docker-compose.external-ollama.yml"
+fi
 
 docker info >/dev/null 2>&1 || { echo "ERROR: Docker is not running. Start Docker Desktop and retry." >&2; exit 1; }
 
 echo "==> Loading Docker images (no network used)"
 docker load -i offline/images.tar.gz
 
+if [ "$EXTERNAL" = 1 ]; then
+  echo "==> External Ollama: the model weights are not restored (#673)"
+else
 echo "==> Restoring Ollama model weights"
 # `compose run` resolves the project's ollama_models volume for us, so this does
 # not depend on the directory name. The ollama image ships tar and was just
@@ -56796,6 +60712,7 @@ RESTORE_PULL=""
 docker compose run --rm --no-deps ${RESTORE_PULL:+$RESTORE_PULL} --entrypoint sh \
   -v "$PWD/offline:/backup:ro" \
   ollama -c 'tar xzf /backup/ollama_models.tar.gz -C /root/.ollama && ls /root/.ollama'
+fi
 
 echo "==> Starting the stack (--no-build: nothing is compiled or pulled)"
 if [ "$TELEMETRY" = 1 ]; then
@@ -56805,16 +60722,39 @@ else
 fi
 
 echo
-echo "Waiting for services to report healthy..."
+# Five services, six with telemetry. With an external Ollama (#673) the
+# ollama-relay takes the ollama service's place (#966).
+EXPECTED=$((5 + TELEMETRY))
+if [ "$EXTERNAL" = 1 ]; then
+  echo "Waiting for the $EXPECTED services to be running (docker compose up has already waited for weaviate and api to report healthy)..."
+else
+  echo "Waiting for the $EXPECTED services to be running (docker compose up has already waited for weaviate, ollama and api to report healthy)..."
+fi
+running=0
 for i in $(seq 1 60); do
   running=$(docker compose ps --services --filter status=running | wc -l | tr -d ' ')
-  [ "$running" = "$((5 + TELEMETRY))" ] && break
+  [ "$running" = "$EXPECTED" ] && break
   sleep 5
 done
 docker compose ps
+if [ "$running" != "$EXPECTED" ]; then
+  echo "ERROR: only $running of $EXPECTED services are running after 5 minutes. See 'docker compose ps' above, and 'docker compose logs <service>' for one that isn't running." >&2
+  exit 1
+fi
 
 echo
-echo "If the requested services are up, open http://localhost:8080"
+echo "The requested services are up: open http://localhost:8080"
+if [ "$EXTERNAL" = 1 ]; then
+  echo "On the Ollama host, pull the models rag-docker uses (it never pulls them itself):"
+  # Read from the base file alone: the overlay leaves the ollama service out,
+  # and its settings are where the model names are.
+  for model in $(COMPOSE_FILE="$PWD/docker-compose.yml" COMPOSE_PROFILES= bash ollama/compose-models.sh); do
+    echo "  ollama pull $model"
+  done
+  echo "Then check the setup:"
+  echo "  bash scripts/check-external-ollama.sh"
+  exit 0
+fi
 echo "Verify the models were restored (no download should occur):"
 echo "  docker compose exec ollama ollama list"
 ```
@@ -59655,6 +63595,28 @@ class LifecycleTests(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 ```
 
+### api/services/folder_sync.py
+
+```python
+"""Folder fsync shared by the API's atomic saves (#488)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def sync_folder(path: Path) -> None:
+    """fsync a folder, so a rename into it survives a power loss (#445).
+
+    The descriptor is closed even when the fsync fails; the error propagates.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+```
+
 ### api/services/settings_store.py
 
 ```python
@@ -59665,8 +63627,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
+
+from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
 
 log = logging.getLogger(__name__)
 
@@ -59674,14 +63639,10 @@ log = logging.getLogger(__name__)
 # One lock also covers collection names that map to the same sanitized path.
 _write_lock = threading.Lock()
 
-
-def _sync_folder(path: Path) -> None:
-    """fsync a folder, so a rename into it survives a power loss (#445)."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+# The temporary names publish makes: "." + the saved file's name (a safe name,
+# A-Z, a-z, 0-9 and _, plus ".json") + "." + tempfile's 8 random characters
+# (a-z, 0-9 and _) + ".tmp" (#488).
+_LEFTOVER = re.compile(r"\.[A-Za-z0-9_]+\.json\.[a-z0-9_]{8}\.tmp")
 
 
 def publish(path: Path, config: dict) -> None:
@@ -59690,8 +63651,9 @@ def publish(path: Path, config: dict) -> None:
     Serialize the whole transaction within this API process. Exclusive temporary
     names ensure even independent processes cannot rename each other's payloads.
     A later successful save may supersede this value after atomic replacement.
-    The folder is fsynced after the replacement (#445); if that fails, the save
-    raises with the new value already in place.
+    The temporary file is fsynced before the replacement (#488), and the folder
+    after it (#445); if the folder's fsync fails, the save raises with the new
+    value already in place.
     """
     with _write_lock:
         payload = json.dumps(config, indent=2, sort_keys=True)
@@ -59703,6 +63665,8 @@ def publish(path: Path, config: dict) -> None:
             ) as output:
                 temporary = Path(output.name)
                 output.write(payload)
+                output.flush()
+                os.fsync(output.fileno())
             temporary.replace(path)
             temporary = None
             _sync_folder(path.parent)
@@ -59712,6 +63676,26 @@ def publish(path: Path, config: dict) -> None:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     log.warning("Could not remove settings temporary file %s", temporary)
+
+
+def remove_interrupted_saves(folder: Path) -> None:
+    """Remove the temporary files of saves a crash interrupted in `folder` (#488).
+
+    The saved files are whole: a save replaces one only once its temporary file
+    is complete. Called once at startup, before any request, so no save is in
+    progress. Only the names publish makes, at the top of the folder, are
+    removed; a link is removed without following it, and a leftover that can't
+    be removed is logged and kept. A missing folder is not created; an error
+    listing the folder is the sweep failing, which the caller logs.
+    """
+    if not folder.is_dir():
+        return
+    for leftover in folder.iterdir():
+        if _LEFTOVER.fullmatch(leftover.name):
+            try:
+                leftover.unlink()
+            except OSError:
+                log.exception("Could not remove interrupted settings write %s", leftover)
 ```
 
 ### scripts/tests/test_settings_implementation.py
@@ -59750,6 +63734,7 @@ import errno
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -59759,7 +63744,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api'))
+API_DIR = os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api')
+sys.path.insert(0, API_DIR)
 from config import settings
 from services import ingest_config, retrieval_config, settings_store
 
@@ -60040,6 +64026,158 @@ class SettingsPersistenceTests(unittest.TestCase):
                     service.save({**old, 'unserializable': object()})
                 self.assertEqual(service.load(old['collection']), old)
                 self.assertEqual(list(service._dir().glob('*.tmp')), [])
+
+    def test_the_temporary_file_is_fsynced_before_the_replacement(self):
+        # #488: like the registry save, the temporary file is on disk before it
+        # replaces the saved settings.
+        for service in SERVICES:
+            with self.subTest(service=service.__name__), self.fixture(service):
+                old, attempted, _ = self.values(service)
+                service.save(old)
+                events = []
+                with self.recorded(events):
+                    service.save(attempted)
+                names = [event[0] for event in events]
+                self.assertEqual(names.count('replace'), 1, events)
+                self.assertIn('fsync file', names[:names.index('replace')], events)
+                self.assertEqual(service.load(old['collection']), attempted)
+
+    def test_a_failed_temporary_file_sync_preserves_old_value(self):
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'injected file sync fault')
+            return real_fsync(fd)
+
+        for service in SERVICES:
+            with self.subTest(service=service.__name__):
+                self.assert_failure_preserves_old_value(service,
+                    patch.object(os, 'fsync', side_effect=fsync), OSError)
+
+    def test_the_startup_sweep_removes_only_interrupted_saves(self):
+        # #488: only the temporary names publish makes, at the top of the folder.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            folder = base / 'ingest_configs'
+            folder.mkdir()
+            outside = base / 'outside.json'
+            outside.write_text('keep')
+            removed = ['.A.json.abcd_123.tmp', '.Some_Name_2.json.zz9_x0yq.tmp']
+            for name in removed:
+                (folder / name).write_text('{"chunk_')
+            (folder / '.B.json.linkleft.tmp').symlink_to(outside)
+            kept = ['A.json', '.A.json.abc.tmp', '.A.json.abcdefgh.tmpx', 'A.json.abcdefgh.tmp',
+                    '.A-b.json.abcdefgh.tmp', '.A.json.ABCDEFGH.tmp', '.A.txt.abcdefgh.tmp']
+            for name in kept:
+                (folder / name).write_text('keep')
+            (folder / 'sub').mkdir()
+            (folder / 'sub' / '.C.json.abcdefgh.tmp').write_text('keep')
+            stuck = folder / '.D.json.abcdefgh.tmp'
+            stuck.mkdir()
+            with self.assertLogs('services.settings_store', 'ERROR') as logs:
+                settings_store.remove_interrupted_saves(folder)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                             sorted(kept + ['sub', stuck.name]))
+            self.assertIn(str(stuck), '\n'.join(logs.output))
+            self.assertEqual(outside.read_text(), 'keep')
+            self.assertEqual((folder / 'sub' / '.C.json.abcdefgh.tmp').read_text(), 'keep')
+            missing = base / 'retrieval_configs'
+            settings_store.remove_interrupted_saves(missing)
+            self.assertFalse(missing.exists())
+
+    def test_startup_removes_interrupted_settings_saves(self):
+        # #488: a real lifespan run, in a child process with the backend sweeps
+        # mocked, removes leftovers in both settings folders and keeps the saves.
+        script = """
+import asyncio, sys
+from unittest.mock import AsyncMock, patch
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = Path(directory) / 'uploads'
+            saved, leftovers = [], []
+            for name in ('ingest_configs', 'retrieval_configs'):
+                folder = uploads / name
+                folder.mkdir(parents=True)
+                (folder / 'Kept.json').write_text('{"collection": "Kept"}')
+                saved.append(folder / 'Kept.json')
+                leftovers.append(folder / '.Kept.json.k1x9_q2z.tmp')
+                leftovers[-1].write_text('{"coll')
+            env = {**os.environ, 'UPLOAD_DIR': str(uploads),
+                   'EXPORTS_DIR': str(Path(directory) / 'exports'),
+                   'SOURCES_DIR': str(Path(directory) / 'sources')}
+            result = subprocess.run([sys.executable, '-c', script, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('SERVING', result.stdout, result.stderr)
+            self.assertEqual([p for p in leftovers if p.exists()], [], result.stderr)
+            self.assertEqual([p.read_text() for p in saved], ['{"collection": "Kept"}'] * 2)
+
+    def test_a_failed_settings_sweep_is_logged_and_startup_carries_on(self):
+        # Reviewer-added (#488): each folder's sweep failing is logged alone; the
+        # other folder's sweep, the later sweeps and startup carry on.
+        script = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+failing = sys.argv[2]
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+from services import ingest_config, retrieval_config
+module = {'ingest_configs': ingest_config, 'retrieval_configs': retrieval_config}[failing]
+staging = AsyncMock(return_value=[])
+async def run():
+    with patch.object(module, 'remove_interrupted_saves',
+                      side_effect=OSError(5, 'injected settings sweep fault')), \\
+         patch.object(wc, 'sweep_staging', new=staging), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+    print('LATER SWEEPS RAN' if staging.await_count == 1 else 'LATER SWEEPS SKIPPED')
+asyncio.run(run())
+"""
+        messages = {'ingest_configs': 'Startup sweep of interrupted ingest settings writes failed',
+                    'retrieval_configs': 'Startup sweep of interrupted retrieval settings writes failed'}
+        for failing, other in (('ingest_configs', 'retrieval_configs'),
+                               ('retrieval_configs', 'ingest_configs')):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                uploads = Path(directory) / 'uploads'
+                leftovers = {}
+                for name in (failing, other):
+                    folder = uploads / name
+                    folder.mkdir(parents=True)
+                    leftovers[name] = folder / '.Kept.json.k1x9_q2z.tmp'
+                    leftovers[name].write_text('{"coll')
+                env = {**os.environ, 'UPLOAD_DIR': str(uploads),
+                       'EXPORTS_DIR': str(Path(directory) / 'exports'),
+                       'SOURCES_DIR': str(Path(directory) / 'sources')}
+                result = subprocess.run([sys.executable, '-c', script, API_DIR, failing],
+                                        capture_output=True, text=True, timeout=120,
+                                        cwd=API_DIR, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('SERVING', result.stdout, result.stderr)
+                self.assertIn('LATER SWEEPS RAN', result.stdout, result.stderr)
+                self.assertIn(messages[failing], result.stderr)
+                self.assertNotIn(messages[other], result.stderr)
+                self.assertIn('injected settings sweep fault', result.stderr)
+                self.assertTrue(leftovers[failing].exists(), result.stderr)
+                self.assertFalse(leftovers[other].exists(), result.stderr)
 
 
 if __name__ == '__main__':
@@ -61304,6 +65442,9 @@ class ModelTagFolderTests(unittest.TestCase):
             self.stack.enter_context(patch.object(settings, key, str(value)))
         self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
         self.stack.enter_context(patch.object(importer, '_log'))
+        # Contained-mode bundling and install: suite 05 runs this file in the API
+        # container, which has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        self.stack.enter_context(patch.object(settings, 'rag_external_ollama', False))
         self.manifests = {model: self.put_model(model) for model in ('foo:a', 'foo:b', 'bar:x')}
 
     def put_model(self, model):
@@ -62655,6 +66796,9 @@ async function runTransferPageTests(browser, base, reporter) {
     assert.ok(!(await text(page)).includes('AGE-SECRET-KEY'), 'the key is shown as text');
   }, { hold: ['GET /api/packages'] }]);
   cases.push(['import encryption: a key file read that ends after another package was chosen is dropped (#860)', async page => {
+    // The #860 fix was already in develop when this case was added, so it
+    // passes without new code: it guards that fix, through the held-read
+    // harness below (#864), rather than testing a new one.
     // A second package encrypted with its own key, so the key file input stays
     // shown when the selection moves to it.
     const OTHER = 'ragpkg-vfytransfera-20261021-0000-dddd2222.tar.gz.age';
@@ -65920,6 +70064,121 @@ if __name__ == '__main__':
     sys.exit(run(*sys.argv[1:]))
 ```
 
+### scripts/verify/ingest_settings_export.py
+
+```python
+"""Live E52 acceptance: invalid saved ingest settings fail the export (#515, #919).
+
+Writes the collection's saved ingest settings file directly in the API
+container, as an older API or a hand edit could leave it (the API's own save
+refuses these values), then checks through the real export job that each
+invalid file fails the export with an error naming the collection, the failing
+field and the Chunking Configuration page, that no package is published, and
+that the refused export leaves the saved file as it was written (#932). The
+collection's saved settings file is restored on exit.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import urllib.request
+
+# The suite's session (#25); found beside this file however the file is loaded.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auth_headers  # noqa: E402
+
+# Each invalid saved file and what its error must name: JSON that isn't an
+# object, a field of the wrong type and an invalid value, as E52 lists them.
+CASES = [([], 'not a JSON object'),
+         ({'chunk_size': 'invalid'}, 'chunk_size'),
+         ({'chunk_size': 0}, 'chunk_size')]
+
+READ = ('import json, sys\n'
+        'from services import ingest_config\n'
+        'p = ingest_config._path(sys.argv[1])\n'
+        'print(json.dumps(p.read_text() if p.exists() else None))\n')
+WRITE = ('import sys\n'
+         'from services import ingest_config\n'
+         'ingest_config._path(sys.argv[1]).write_text(sys.argv[2])\n')
+REMOVE = ('import sys\n'
+          'from services import ingest_config\n'
+          'ingest_config._path(sys.argv[1]).unlink(missing_ok=True)\n')
+
+
+def run(api, collection, exports, repo_root):
+    exports = Path(exports)
+    failures = []
+
+    def request(path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(api.rstrip('/') + path, data=data,
+                                     headers={'Content-Type': 'application/json', **auth_headers.headers()})
+        with urllib.request.urlopen(req, timeout=60) as response:
+            return json.load(response)
+
+    def wait(path, timeout=900):
+        deadline = time.monotonic() + timeout
+        while True:
+            job = request(path)
+            if job['status'] in ('failed', 'completed'):
+                return job
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'{path} timed out: {job}')
+            time.sleep(0.5)
+
+    def in_api(code, *args):
+        """Runs `code` in the API container, where the saved settings live."""
+        return subprocess.run(['docker', 'compose', 'exec', '-T', 'api', 'python', '-c', code,
+                               collection, *args], cwd=repo_root, check=True,
+                              capture_output=True, text=True).stdout
+
+    def expect(name, ok, detail=''):
+        print(('PASS ' if ok else 'FAIL ') + name + ('' if ok else f'  -- {detail}'))
+        if not ok:
+            failures.append(name)
+
+    def listing():
+        return sorted(p.name for p in exports.iterdir())
+
+    def saved_file():
+        """The saved settings file's text, or None when there is none."""
+        return json.loads(in_api(READ).strip().splitlines()[-1])
+
+    saved = saved_file()
+    try:
+        for value, needle in CASES:
+            # Bypasses the save contract, which refuses these values.
+            in_api(WRITE, json.dumps(value))
+            written = saved_file()
+            before = listing()
+            job = wait('/export/job/' + request('/export', {'collection': collection, 'encryption': 'none',
+                                                            'include_models': False})['job_id'])
+            error = job.get('error') or ''
+            expect(f'invalid saved ingest settings {value!r}: export fails', job['status'] == 'failed', job)
+            expect(f'invalid saved ingest settings {value!r}: the error names the collection, '
+                   f'{needle!r} and the Chunking Configuration page',
+                   f"'{collection}'" in error and needle in error
+                   and 'Chunking Configuration page' in error, error)
+            expect(f'invalid saved ingest settings {value!r}: no package or staging is left',
+                   listing() == before, sorted(set(listing()) ^ set(before)))
+            after = saved_file()
+            expect(f'invalid saved ingest settings {value!r}: the saved settings file is unchanged',
+                   after == written, {'written': written, 'after': after})
+    finally:
+        if saved is None:
+            in_api(REMOVE)
+        else:
+            in_api(WRITE, saved)
+    print(f'{len(failures)} invalid saved ingest settings check(s) failed')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(run(*sys.argv[1:]))
+```
+
 ### scripts/verify/llm_sanity.py
 
 ```python
@@ -66158,6 +70417,7 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
+    "ollama.version", "ollama.ps",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
@@ -67852,6 +72112,8 @@ class TelemetryTests(unittest.TestCase):
                                                                      recover=lambda:(order.append('recover') or [])),
                                     # The export package sweep (#677), a task cancelled at shutdown.
                                     package_retention=SimpleNamespace(sweeper=lambda:asyncio.sleep(3600)),
+                                    # The start-up model check (#673), a task cancelled at shutdown.
+                                    ollama_startup=SimpleNamespace(log_missing_models=lambda:asyncio.sleep(3600)),
                                     audit=SimpleNamespace(record=lambda *args,**kwargs:order.append('audit'),
                                                           login_flusher=lambda:asyncio.sleep(3600),
                                                           flush_logins=lambda:order.append('flush')))
@@ -70814,7 +75076,8 @@ class Offline(unittest.TestCase):
 
 class Installer(unittest.TestCase):
     def test_default_and_optional_commands_and_missing_payload(self):
-        for mode in ('default', 'optional', 'containerd', 'wrong-loaded', 'missing'):
+        # telemetry-timeout: 5 of 6 services run on every poll; slow-start: 4, 5, then 6.
+        for mode in ('default', 'optional', 'containerd', 'wrong-loaded', 'missing', 'telemetry-timeout', 'slow-start'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 for sub in ('scripts', 'telemetry', 'offline', 'bin'):
@@ -70828,7 +75091,7 @@ class Installer(unittest.TestCase):
                 (root/'telemetry/image.json').write_text(json.dumps({'config_ids':{'arm64':identity}}))
                 (root/'offline/images.tar.gz').touch()
                 (root/'offline/ollama_models.tar.gz').touch()
-                if mode in ('optional', 'containerd', 'wrong-loaded'):
+                if mode in ('optional', 'containerd', 'wrong-loaded', 'telemetry-timeout', 'slow-start'):
                     target = root/'offline/collector.tar'
                     archive(target, config, layer)
                     (root/'offline/collector.json').write_text(json.dumps({'architecture':'arm64',
@@ -70854,11 +75117,20 @@ elif a[:2]==['image','save']:
    data=b'wrong'; item=tarfile.TarInfo('config'); item.size=len(data)
    tar.addfile(item,io.BytesIO(data))
 elif a[:2]==['compose','ps'] and '--services' in a:
- for i in range(int(os.environ['TEST_COUNT'])): print('service'+str(i))
+ with open(os.environ['TEST_LOG']) as f: polls=sum(1 for x in f if json.loads(x)[:2]==['compose','ps'] and '--services' in json.loads(x))
+ counts=os.environ['TEST_COUNT'].split(',')
+ for i in range(int(counts[min(polls,len(counts))-1])): print('service'+str(i))
 """)
                 stub.chmod(0o755)
+                sleep = root/'bin/sleep'
+                sleep.write_text(r"""#!/usr/bin/env python3
+import json,os,sys
+with open(os.environ['TEST_LOG'],'a') as f: f.write(json.dumps(['sleep']+sys.argv[1:])+'\n')
+""")
+                sleep.chmod(0o755)
                 env = {**os.environ, 'PATH':str(root/'bin')+os.pathsep+os.environ['PATH'],
-                       'TEST_LOG':str(root/'calls'), 'TEST_ID':identity if mode=='optional' else 'sha256:'+'b'*64, 'TEST_CONFIG':identity, 'TEST_MODE':mode, 'TEST_COUNT':'5' if mode=='default' else '6'}
+                       'TEST_LOG':str(root/'calls'), 'TEST_ID':identity if mode in ('optional', 'telemetry-timeout', 'slow-start') else 'sha256:'+'b'*64, 'TEST_CONFIG':identity, 'TEST_MODE':mode,
+                       'TEST_COUNT':{'default':'5', 'telemetry-timeout':'5', 'slow-start':'4,5,6'}.get(mode, '6')}
                 run = subprocess.run(['bash', str(root/'install-offline.sh'), *([] if mode=='default' else ['--telemetry'])],
                                      env=env, text=True, capture_output=True)
                 calls = [json.loads(x) for x in (root/'calls').read_text().splitlines()]
@@ -70870,10 +75142,23 @@ elif a[:2]==['compose','ps'] and '--services' in a:
                     self.assertNotEqual(run.returncode,0)
                     self.assertFalse(any(x[0]=='load' or x[:2]==['compose','up'] for x in calls))
                     continue
+                polls = calls.count(['compose','ps','--services','--filter','status=running'])
+                if mode == 'telemetry-timeout':
+                    # One service still missing after 60 polls fails the install (#937).
+                    self.assertEqual(run.returncode,1,run.stdout+run.stderr)
+                    self.assertEqual((polls, calls.count(['sleep','5'])), (60, 60))
+                    self.assertEqual(calls[-1],['compose','ps'])
+                    self.assertIn('ERROR: only 5 of 6 services are running after 5 minutes.',run.stderr)
+                    self.assertNotIn('http://localhost:8080',run.stdout)
+                    continue
                 self.assertEqual(run.returncode,0,run.stderr)
+                if mode == 'slow-start':
+                    # The wait stops at the first poll that sees every service (#937).
+                    self.assertEqual((polls, calls.count(['sleep','5'])), (3, 2))
+                    self.assertIn('The requested services are up: open http://localhost:8080',run.stdout.splitlines())
                 up = next(x for x in calls if x[:2]==['compose','up'])
                 restore = next(x for x in calls if x[:2]==['compose','run'])
-                if mode in ('optional', 'containerd', 'wrong-loaded'):
+                if mode in ('optional', 'containerd', 'wrong-loaded', 'slow-start'):
                     self.assertIn('--pull',up); self.assertIn('never',up)
                     self.assertIn('--pull=never',restore)
                 else:
@@ -71498,6 +75783,7 @@ Disposable directories only; nothing reaches a backend. The lifespan case runs
 in a child process, so the module stores of this process stay unbound.
 """
 import asyncio
+import gc
 import io
 import json
 import os
@@ -72356,6 +76642,8 @@ class StartTests(StoreTestCase):
     def test_an_export_cancelled_before_its_worker_runs_is_settled(self):
         # #529: a task ended before its worker thread started frees the slot and
         # the registration, then reads failed with the #521 message, error_code null.
+        # Cancelled before its first step, it never handed its worker to the
+        # executor, so no worker can come late and it keeps no bookkeeping (#926).
         module, store, calls = self.harness("export")
         name = "Vfy529Queued"
         seen = []
@@ -72380,7 +76668,8 @@ class StartTests(StoreTestCase):
                 await asyncio.sleep(0.01)
             return job_id
 
-        with patch.object(store, "_changed", side_effect=spy):
+        with patch.object(store, "_changed", side_effect=spy), \
+                self.assertLogs("services.exporter", "WARNING") as logs:
             job_id = asyncio.run(run())
         record = self.on_disk("export", job_id)
         self.assertEqual(record["status"], "failed")
@@ -72391,6 +76680,53 @@ class StartTests(StoreTestCase):
         self.assertIsNone(exporter.active_job_for(name))
         self.assertEqual(collection_writes.active_jobs(name), [])
         self.assertEqual(calls, [])
+        self.assertNotIn(job_id, exporter._abandoned)
+        self.assertNotIn(job_id, exporter._started)
+        warned = [r for r in logs.records if "cancelled before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)
+        self.assertIsNone(warned[0].exc_info)
+
+    def test_an_export_cancelled_after_its_worker_was_submitted_is_settled(self):
+        # #529, #926: a task cancelled once its worker is waiting in the executor
+        # is settled the same way and keeps an _abandoned entry, so a worker whose
+        # thread then starts late finds its job settled and runs nothing.
+        module, store, calls = self.harness("export")
+        name = "Vfy926Queued"
+        real = asyncio.to_thread
+        handed = asyncio.Event()             # the worker is waiting in the executor
+
+        async def queued(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                handed.set()
+                await asyncio.Event().wait()     # queued: no thread ever takes it
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            before = asyncio.all_tasks()
+            job_id = await exporter.start_export_job(name)
+            (task,) = asyncio.all_tasks() - before - {asyncio.current_task()}
+            await asyncio.wait_for(handed.wait(), 10)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=queued):
+            job_id = asyncio.run(run())
+        self.addCleanup(exporter._abandoned.discard, job_id)
+        record = self.on_disk("export", job_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], "CancelledError: the export was cancelled before it "
+                                          "finished. Start the export again.")
+        self.assertIsNone(record.get("error_code"))
+        self.assertIsNone(exporter.active_job_for(name))
+        self.assertEqual(collection_writes.active_jobs(name), [])
+        self.assertEqual(calls, [])
+        self.assertIn(job_id, exporter._abandoned)
         # a worker that starts late finds its job settled and does nothing
         exporter._worker(job_id, name, False)
         self.assertEqual(calls, [])
@@ -72430,10 +76766,11 @@ class StartTests(StoreTestCase):
         self.release_export(name, job_id)
 
     def test_an_export_whose_task_fails_before_its_worker_runs_is_settled(self):
-        # #529: a task that ends with an error before its worker runs (to_thread
-        # itself raised, as when the executor is shut down) is settled like a
-        # cancelled one: slot and registration freed, then failed, error_code null,
-        # and the error names the exception's type.
+        # #529, #926: a task that ends with an error before its worker runs
+        # (to_thread itself raised, as when the executor is shut down) is settled
+        # like a cancelled one: slot and registration freed, then failed,
+        # error_code null. The error is the exception's own type and message, and
+        # the warning carries its traceback.
         module, store, calls = self.harness("export")
         name = "Vfy529Refused"
         real = asyncio.to_thread
@@ -72455,16 +76792,58 @@ class StartTests(StoreTestCase):
                 await asyncio.sleep(0.01)
             return job_id
 
-        with patch.object(asyncio, "to_thread", side_effect=refusing):
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.exporter", "WARNING") as logs:
             job_id = asyncio.run(run())
+        # A marked task whose to_thread raised keeps its entry: a documented
+        # leftover (#926), cleared here.
+        self.assertIn(job_id, exporter._abandoned)
         self.addCleanup(exporter._abandoned.discard, job_id)
         record = self.on_disk("export", job_id)
         self.assertEqual(record["status"], "failed")
-        self.assertEqual(record["error"], "RuntimeError: the export was cancelled before it "
-                                          "finished. Start the export again.")
+        self.assertEqual(record["error"], "RuntimeError: cannot schedule new futures after shutdown")
         self.assertIsNone(record.get("error_code"))
+        warned = [r for r in logs.records if "failed before it started" in r.getMessage()]
+        self.assertEqual(len(warned), 1, logs.output)
+        self.assertIsInstance(warned[0].exc_info[1], RuntimeError)
+        self.assertEqual(str(warned[0].exc_info[1]), "cannot schedule new futures after shutdown")
         self.assertIsNone(exporter.active_job_for(name))
         self.assertEqual(collection_writes.active_jobs(name), [])
+        self.assertEqual(calls, [])
+
+    def test_a_failed_pre_worker_export_task_is_not_reported_as_unretrieved(self):
+        # #926: the done callback retrieves the task's exception, so asyncio
+        # doesn't also report "Task exception was never retrieved" for a task
+        # nobody awaits, as the route's task isn't; the warning carries it.
+        module, store, calls = self.harness("export")
+        name = "Vfy926Unretrieved"
+        reported = []
+        real = asyncio.to_thread
+
+        async def refusing(fn, *args, **kwargs):
+            if getattr(fn, "__name__", "") == "_worker":
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            return await real(fn, *args, **kwargs)
+
+        async def run():
+            asyncio.get_running_loop().set_exception_handler(
+                lambda _loop, context: reported.append(context))
+            job_id = await exporter.start_export_job(name)   # the task is never awaited
+            for _ in range(500):
+                if store[job_id]["status"] in jobstore.TERMINAL:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
+            gc.collect()                     # a task reports an unretrieved exception when freed
+            return job_id
+
+        with patch.object(asyncio, "to_thread", side_effect=refusing), \
+                self.assertLogs("services.exporter", "WARNING"):
+            job_id = asyncio.run(run())
+        self.addCleanup(exporter._abandoned.discard, job_id)
+        self.assertEqual(self.on_disk("export", job_id)["error"],
+                         "RuntimeError: cannot schedule new futures after shutdown")
+        self.assertEqual([c.get("message") for c in reported], [])
         self.assertEqual(calls, [])
 
     def test_an_export_that_runs_to_the_end_leaves_no_bookkeeping(self):
