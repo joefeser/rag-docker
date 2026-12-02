@@ -151,6 +151,17 @@ def supports_name(model: str) -> bool:
     return True
 
 
+def has_temporary_copy_tag(model: str) -> bool:
+    """Whether split_ref() refuses the model for its tag's shape alone.
+
+    Its name is a simple component and its tag has the shape of an interrupted
+    install's temporary manifest copy (<tag>.<8 characters>.partial, #982). The
+    importer words that refusal on its own rather than as a namespaced model (#992).
+    """
+    name, _, tag = model.partition(":")
+    return bool(_COMPONENT.fullmatch(name) and _MANIFEST_PARTIAL.fullmatch(tag or DEFAULT_TAG))
+
+
 def installed_state(model: str) -> str:
     """'present', 'absent' or 'corrupt'.
 
