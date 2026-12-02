@@ -425,6 +425,13 @@ class ImporterModelIntegrityTests(BundleFixture):
         self.assertIn("Couldn't reach Ollama", str(caught.exception))
         self.assert_temporary_copy_wording(str(caught.exception))
 
+    def test_temporary_copy_tag_optional_llm_when_ollama_is_unreachable_is_a_note_in_its_own_words(self):
+        notes = self.ensure(llm_model=self.TEMP_TAG_MODEL,
+                            ollama_reports=lambda model: True if model == self.model else None)
+        unchecked = [note for note in notes if "wasn't checked" in note]
+        self.assertEqual(len(unchecked), 1, notes)
+        self.assert_temporary_copy_wording(unchecked[0])
+
     def test_symlinked_manifest_path_is_corrupt_not_an_import_error(self):
         models.install_model(self.pkg, self.model)
         mp = models.manifest_path(self.model)

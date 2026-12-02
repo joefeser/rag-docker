@@ -16072,6 +16072,11 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
                 continue
             if reported is None:
                 if not required:
+                    if temp:
+                        notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
+                                     f"reached to confirm it is there; its {_TEMP_TAG}: "
+                                     "use another tag for it")
+                        continue
                     notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
                                  "reached to confirm it is there")
                     continue
