@@ -587,7 +587,7 @@ class DeclaredCountTests(unittest.TestCase):
         self.assertIsNone(self.declared(data[:len(data) - EOCD.size]))
         self.assertIsNone(self.declared(data[:len(data) - 5]))
 
-    def test_a_zip64_locator_naming_several_disks_gives_none(self):
+    def test_a_zip64_locator_naming_several_disks_is_bad(self):
         data = bytearray(zip64(zip_bytes(entries(5))))
         locator = len(data) - EOCD.size - 20
         data[locator + 16:locator + 20] = struct.pack("<L", 2)

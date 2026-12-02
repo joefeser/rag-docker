@@ -1323,6 +1323,13 @@ def _zip_directory(path: Path) -> _ZipDirectory | None:
     record, so data prepended to the archive is allowed for. The central
     directory itself is never read.
 
+    The plain end record's directory offset field isn't read: zipfile takes
+    a gap between it and the directory's start as data prepended to the
+    archive, so a wrong offset can't be told from that here. zipfile's
+    member reads refuse it as ARCHIVE_UNREADABLE (#976;
+    test_a_directory_offset_that_doesnt_match_the_file_is_unreadable,
+    test_a_wrong_offset_doesnt_hide_an_understated_count).
+
     None when there is no such record or the file can't be read: zipfile then
     decides, as before. _BadDirectory when the record is there but its ZIP64
     locator or record doesn't hold together, which zipfile refuses too.
