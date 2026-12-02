@@ -33060,8 +33060,9 @@ that in each of the four modes the citation scores are numbers, highest first.
 Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
 SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
 container with the embedding model real and the reformulation and answer controlled. It reports,
-for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine,
-and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine
+(in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s norm
+is shown), and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
 index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
 embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
 probe object holding only that text (deleted before the questions); and, for a known question in
