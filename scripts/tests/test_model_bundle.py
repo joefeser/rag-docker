@@ -739,6 +739,81 @@ class InterruptedInstallSweepTests(BundleFixture):
                 self.assertEqual(models.split_ref(f'm:{tag}'), ('m', tag))
                 self.assertTrue(models.supports_name(f'm:{tag}'))
 
+    def test_a_model_folder_that_vanishes_after_listing_is_skipped(self):
+        # #982: lstat is inside the same guard as the listing; a folder removed
+        # between the listing and its lstat is skipped and the others are swept.
+        library = self.library()
+        gone = library / 'a'
+        self.write(gone / self.manifest_copy_name('aaaaaaaa'))
+        other = self.write(library / 'b' / self.manifest_copy_name('bbbbbbbb'))
+        lstat = Path.lstat
+        def vanish(path, *args, **kwargs):
+            if path.name == 'a' and path.parent.name == models.NAMESPACE:
+                raise FileNotFoundError('removed after the listing')
+            return lstat(path, *args, **kwargs)
+        with patch.object(Path, 'lstat', vanish), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'b/{other.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue((gone / self.manifest_copy_name('aaaaaaaa')).exists())
+        self.assertFalse(other.exists())
+
+    def test_a_temporary_shaped_tag_is_never_installed_or_exported(self):
+        # #982: every store path for such a tag is refused, so an install from a
+        # package that carries one writes nothing the sweep would then remove.
+        tag = 'latest.k2x_9q0a.partial'
+        model = f'review-model:{tag}'
+        shaped = self.pkg / 'models' / 'review-model' / tag
+        (shaped / 'blobs').mkdir(parents=True)
+        (shaped / 'manifest.json').write_bytes(self.manifest_bytes)
+        for digest, data in zip(self.digests, self.contents):
+            (shaped / 'blobs' / digest.replace(':', '-')).write_bytes(data)
+        self.assertEqual(models.bundled_models(self.pkg),
+                         ['review-model:latest', f'review-model:{tag}'])
+        calls = {
+            'install_model': lambda: models.install_model(self.pkg, model),
+            'manifest_path': lambda: models.manifest_path(model),
+            'model_ref': lambda: models.model_ref(model),
+            'installed_state': lambda: models.installed_state(model),
+            'bundled_source': lambda: models.bundled_source(self.pkg, model),
+            'export_model': lambda: models.export_model(model, self.root / 'stage'),
+        }
+        for name, call in calls.items():
+            with self.subTest(call=name), self.assertRaisesRegex(ValueError, 'temporary copy'):
+                call()
+        self.assertFalse(models.is_installed(model))
+        self.assertFalse(models.supports_name(model))
+        self.assertFalse(self.store.exists() and list(self.store.rglob('*')))
+        self.assertFalse((self.root / 'stage').exists())
+
+    def test_every_tag_split_ref_accepts_survives_the_sweep(self):
+        # #982: the refusal and the sweep agree. A manifest under any tag that
+        # split_ref accepts is kept; only the refused shapes would be removed.
+        # The upper-case variants use 'y.' so they don't share a file with a refused
+        # name on a case-insensitive file system (macOS).
+        accepted = ('latest', '3.8b', 'x.partial', 'x.abcdefg.partial', 'x.abcdefghi.partial',
+                    'y.ABCDEFGH.partial', 'x.abc-efgh.partial', 'y.abcdefgh.Partial',
+                    'x.abcdefgh.partial.1', 'x.abcdefgh.partials', 'x.abcdefgh_partial',
+                    'abcdefgh.partial')
+        refused = ('x.abcdefgh.partial', 'a.b.c.abcdefgh.partial', 'x.________.partial',
+                   'X-1.00000000.partial', 'latest.k2x_9q0a.partial', 'x..abcdefgh.partial')
+        manifests = []
+        for tag in accepted:
+            with self.subTest(tag=tag):
+                path = models.manifest_path(f'm:{tag}')
+                manifests.append(self.write(path, b'{"real": "manifest"}'))
+        for tag in refused:
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'temporary copy'):
+                models.split_ref(f'm:{tag}')
+            # What the refusal protects against: the sweep removes a file of that name.
+            self.write(self.library() / 'm' / tag)
+        removed = models.sweep_interrupted_installs()
+        self.assertEqual(sorted(removed), sorted(f'm/{tag} (0 MB)' for tag in refused))
+        for path in manifests:
+            with self.subTest(kept=path.name):
+                self.assertEqual(path.read_bytes(), b'{"real": "manifest"}')
+
 
 class InstallCheckGuardTests(unittest.TestCase):
     """05_transfer.sh's install-then-report check (#452) refuses a models dir other
