@@ -65,7 +65,15 @@ The run commands, from the main checkout (`<main>`), with "Machine setup" in `re
 - Container mode: `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged [suites]`.
 - External-Ollama mode: `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged <all | suites>`: `all` for the full run, suite names for the other runs. Set `RAG_VERIFY_OLLAMA_PORT=11500` in every external command: only `--external-ollama all` refuses the default 11434, so a run with suite names would otherwise use the shared Ollama.
 
-Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the mode of the previous evaluation's full run, or container mode when the patch itself changes a file that the rules above send to container mode (run the selector on the patch's own file list), so a patched check that skips in external-Ollama mode runs. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
+Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the mode of the previous evaluation's full run, or container mode when the patch itself changes a file that the rules above send to container mode (run the selector on the patch's own file list, as below), so a patched check that skips in external-Ollama mode runs. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
+
+On the patch-only path, set `$files` to the patch's own file list first, then run the selector above on it. This replaces whatever `$files` held before (the whole PR's list, from the path check), so the patch's own files alone decide whether it forces container mode:
+
+```bash
+files=$(git -C <bundle>/worktree diff --name-only --no-renames <previous-sha> <reviewed-sha>)
+```
+
+`<previous-sha>` is the previous reviewed head. The two SHAs, with no dots, give the patch's change: the reviewed head is that head plus exactly the patch, with `develop` unchanged. `--no-renames` lists a renamed file's old and new paths, as in the path check, so the selector matches either.
 
 ## The fast path (Markdown-only PRs)
 
