@@ -812,6 +812,7 @@ else `LLM_MODEL`); the build LLM is neither checked nor installed (#671):
 | Model absent, package bundles it | install into the `ollama_models` volume, then verify it appears in `ollama list` before proceeding. If Ollama doesn't report it: the embedding model fails `EMBEDDING_MODEL_MISSING`, the LLM `IMPORT_FAILED`. If Ollama can't be reached, either fails `IMPORT_FAILED`, saying so rather than calling the model missing |
 | Model absent, package does not bundle it | fail with `EMBEDDING_MODEL_MISSING`, naming the model and stating that it must be pulled or a `with-models` package used |
 | Namespaced model name (`user/model`) | it has no path in the model store, so it can't be checked or installed from a package. If Ollama reports it, note that its files weren't checked and continue. If not: the embedding model fails `EMBEDDING_MODEL_MISSING`, saying to pull it; the LLM gets a note. If Ollama can't be reached, the embedding model fails `IMPORT_FAILED`, saying so rather than calling the model missing; the LLM gets a note |
+| Model tag shaped like an interrupted install's temporary copy (`<tag>.<8 characters>.partial`, #982) | it has no path in the model store either, and is handled as a namespaced name, except that every note and error says the tag has that shape and to use another tag, never to pull it (#992) |
 
 **With an external Ollama** (`RAG_EXTERNAL_OLLAMA=true`, SPECIFICATIONS §2.7,
 #673) rag-docker runs no Ollama of its own and never writes to the one it uses,

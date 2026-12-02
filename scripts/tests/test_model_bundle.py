@@ -380,6 +380,51 @@ class ImporterModelIntegrityTests(BundleFixture):
         self.assertIn("Couldn't reach Ollama", str(caught.exception))
         self.assertIn('someone/embedder', str(caught.exception))
 
+    # A tag shaped like an interrupted install's temporary copy is refused by
+    # split_ref() (#982). The importer says so in its own words and never says to
+    # pull it: the startup sweep would remove its manifest (#992).
+    TEMP_TAG_MODEL = 'review-model:latest.k2x_9q0a.partial'
+
+    def assert_temporary_copy_wording(self, message):
+        self.assertIn(self.TEMP_TAG_MODEL, message)
+        self.assertIn('temporary copy', message)
+        self.assertIn('another tag', message)
+        self.assertNotIn('namespaced', message)
+        self.assertNotIn('pull', message)
+
+    def test_temporary_copy_tag_reported_by_ollama_is_a_note_in_its_own_words(self):
+        self.assertTrue(models.has_temporary_copy_tag(self.TEMP_TAG_MODEL))
+        self.assertFalse(models.has_temporary_copy_tag('someone/embedder'))
+        self.assertFalse(models.has_temporary_copy_tag('phi3.5:3.8b'))
+        notes = self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=True)
+        reported = [note for note in notes if 'reported by Ollama' in note]
+        self.assertEqual(len(reported), 1, notes)
+        self.assert_temporary_copy_wording(reported[0])
+
+    def test_temporary_copy_tag_embedding_absent_is_missing_without_a_pull_hint(self):
+        from services.packager import PackageError
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=False)
+        self.assertEqual(caught.exception.code, 'EMBEDDING_MODEL_MISSING')
+        self.assertEqual(caught.exception.detail['model'], self.TEMP_TAG_MODEL)
+        self.assert_temporary_copy_wording(str(caught.exception))
+
+    def test_temporary_copy_tag_optional_llm_absent_is_a_note_in_its_own_words(self):
+        notes = self.ensure(llm_model=self.TEMP_TAG_MODEL,
+                            ollama_reports=lambda model: model == self.model)
+        absent = [note for note in notes if 'is absent' in note]
+        self.assertEqual(len(absent), 1, notes)
+        self.assert_temporary_copy_wording(absent[0])
+
+    def test_temporary_copy_tag_embedding_when_ollama_is_unreachable_says_so(self):
+        from services.packager import PackageError
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=None)
+        self.assertEqual(caught.exception.code, 'IMPORT_FAILED')
+        self.assertEqual(caught.exception.detail, {'model': self.TEMP_TAG_MODEL})
+        self.assertIn("Couldn't reach Ollama", str(caught.exception))
+        self.assert_temporary_copy_wording(str(caught.exception))
+
     def test_symlinked_manifest_path_is_corrupt_not_an_import_error(self):
         models.install_model(self.pkg, self.model)
         mp = models.manifest_path(self.model)
