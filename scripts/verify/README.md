@@ -372,9 +372,13 @@ it never installs Ollama or pulls a model, and the model copy isn't used. The gu
 network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
 `host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
 a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
-loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
+loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`, `/api/embed`, `/api/tags`,
+`/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
+included, with 403 (#972). The suite
 checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
-(a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
+(a contained `ollama` container left running would answer to it too, #966), that the relay passes `/api/version`,
+`/api/tags` and `/api/ps` and answers other paths (`/`, `/api/embeddings`, `/api/show`, model management) with its
+own 403 (#972), `python -m ollama_check` in the api
 container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
@@ -394,7 +398,11 @@ reason, and the before-release container run covers them: `01_infrastructure`'s 
 repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
 (they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
 mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
-store), and all of `23_llm_split`. The rest of each suite runs.
+store), and all of `23_llm_split`. `01_infrastructure`'s two checks of the default-mode memory report (the 12.0 GB
+recommended minimum, and the status against the allocation) skip there too, since `/health/details` reports memory
+`external` with no allocation or recommendation (#673): the suite checks that external report in their place, and its
+override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
+suite runs.
 
 ## Continuous integration
 
@@ -706,20 +714,25 @@ and 21 refused before any member is read, folders, unsupported files, macOS meta
 leaving the archive all counted, the count per ZIP and winning over damage, 5,001 entries
 refused at the default; the count the ZIP declares in its end-of-central-directory record (after
 an archive comment, or in the ZIP64 record) refused before zipfile opens it, and winning over a
-damaged central directory, a record that understates the count refused once loaded, a missing
-record still `ARCHIVE_UNREADABLE`, and the record reader's results, zipfile's own ZIP64 output
-and `stage_uploads` included (#928); the ratio rule (under 1 MiB exempt, exactly the ratio
-accepted), a declared ratio refused before anything is read, a stored member and gzip output not
-counted toward the ratio, a member refused while read within a block of passing the ratio, the
-expansion cap winning over the ratio and the ratio over an earlier unreadable member; the count
-winning over the declared total, and the total over the ratio while a member is read (#534);
-members whose path leaves the archive validated (a corrupt one refuses the ZIP, an encrypted one
-makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in `skipped`; and
-`detail.members` bounded to the ten members the message names, with `members_omitted` (0 at
-exactly ten). `02_ingest.sh` runs it in the API container, checks that the API takes
-`MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`, then sends
-`zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros, Deflate)
-through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
+damaged central directory, a missing record still `ARCHIVE_UNREADABLE`, and the record reader's
+results, zipfile's own ZIP64 output and `stage_uploads` included (#928); the central directory's
+own headers counted where zipfile reads them (after an archive comment, in the ZIP64 layout,
+with data prepended, folders, extra fields and member comments) and only until they pass the
+cap, so a record that understates the count is refused before zipfile opens it, 2,000 entries
+declaring one stopping at the 21st header and 20 declaring one accepted, a directory starting
+before the file and a broken ZIP64 record refused `ARCHIVE_UNREADABLE` before zipfile opens it,
+and a damaged header within the cap left to zipfile (#947); the ratio rule (under 1 MiB exempt,
+exactly the ratio accepted), a declared ratio refused before anything is read, a stored member
+and gzip output not counted toward the ratio, a member refused while read within a block of
+passing the ratio, the expansion cap winning over the ratio and the ratio over an earlier
+unreadable member; the count winning over the declared total, and the total over the ratio while
+a member is read (#534); members whose path leaves the archive validated (a corrupt one refuses
+the ZIP, an encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in
+`skipped`; and `detail.members` bounded to the ten members the message names, with
+`members_omitted` (0 at exactly ten). `02_ingest.sh` runs it in the API container, checks that
+the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`,
+then sends `zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros,
+Deflate) through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
 `ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
 
 `scripts/tests/test_json_ingest.py` (#295) checks that ordinary JSON becomes readable
@@ -1147,7 +1160,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
-| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports, so the status flips to `below_recommended` on any host (#536) |
+| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
 | `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
@@ -1220,7 +1233,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
-| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
@@ -1764,8 +1777,9 @@ that in each of the four modes the citation scores are numbers, highest first.
 Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
 SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
 container with the embedding model real and the reformulation and answer controlled. It reports,
-for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine,
-and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine
+(in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s norm
+is shown), and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
 index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
 embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
 probe object holding only that text (deleted before the questions); and, for a known question in

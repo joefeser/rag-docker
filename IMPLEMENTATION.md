@@ -441,13 +441,17 @@ services:
 # - the ollama service is left out (profile contained-ollama, never enabled);
 # - api and weaviate reach the host's Ollama under the same name, ollama, which
 #   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
-#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated,
-#   reindex keeps working and moving between the modes needs nothing;
+#   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
+#   reindex keeps working; moving between the modes needs only a
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
 # - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
-#   network and forwards each request to the host as host.docker.internal,
-#   through host-gateway (#966). Ollama on loopback refuses a request whose Host
-#   isn't a local name (localhost, *.local, *.internal, ...), so `ollama`
-#   straight to the host gets 403; the relay's Host is host.docker.internal:11434.
+#   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
+#   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
+#   other path, model management included, gets 403 (#972). Ollama on loopback
+#   refuses a request whose Host isn't a local name (localhost, *.local,
+#   *.internal, ...), so `ollama` straight to the host gets 403; the relay's
+#   Host is host.docker.internal:11434.
 #   It publishes no port. Its config: proxy/ollama-relay.conf.template;
 # - the api no longer waits for, or mounts the model store of, an ollama
 #   service, and runs with RAG_EXTERNAL_OLLAMA=true: it checks the models through
@@ -966,14 +970,17 @@ http {
 # Desktop) answers 403 to a request whose Host header isn't a local name
 # (localhost, *.local, *.internal, ...), so `Host: ollama:11434` is refused.
 # The api and Weaviate keep reaching `http://ollama:<port>` (the relay's network
-# alias), the address every collection stores, and the relay forwards each
-# request to the host as host.docker.internal (host-gateway), which Ollama
-# accepts: nothing stored changes. It listens only on the compose network; no
-# port is published.
+# alias), the address every collection stores, and the relay forwards the
+# endpoints rag-docker calls (SPECIFICATIONS.md §2.7) to the host as
+# host.docker.internal (host-gateway), which Ollama accepts: nothing stored
+# changes. Every other path, model management included, is refused with 403
+# (#972). It listens only on the compose network; no port is published.
 server {
     listen ${OLLAMA_RELAY_PORT};
 
-    location / {
+    # The only calls rag-docker makes (SPECIFICATIONS.md §2.7): /api/chat and
+    # /api/embed, and the reads /api/tags, /api/version and /api/ps.
+    location ~ ^/api/(chat|embed|tags|version|ps)$ {
         # Host becomes host.docker.internal:<port> (nginx's $proxy_host).
         proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};
         proxy_http_version 1.1;
@@ -986,6 +993,13 @@ server {
         # Above the api's longest Ollama timeout (300 s, a chat request).
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+    }
+
+    # Every other path, model management included (/api/pull, /api/delete,
+    # /api/create, /api/copy, /api/push), is refused here and never reaches the
+    # host's Ollama, which is shared with other apps (#972).
+    location / {
+        return 403;
     }
 }
 ```
@@ -5422,11 +5436,13 @@ def keep_alive() -> int | str:
 
 @telemetry.traced("ollama.embed")
 async def embed(text: str) -> list[float]:
-    """The query vector for `text`: `/api/embed`, the endpoint and body Weaviate's
-    text2vec-ollama uses, so it is the unit-length vector Weaviate stores for the
-    same text (#936). `/api/embeddings` returns the model's raw vector, not unit
-    length, which put `dot` and `l2-squared` scores on another scale. An empty
-    `embeddings` (an empty text) gives `[]`."""
+    """The query vector for `text`: `/api/embed`, the endpoint and input Weaviate's
+    text2vec-ollama uses (plus `keep_alive`, which doesn't change the vector), so it
+    is the unit-length vector Weaviate makes for the same string (#936): Weaviate
+    stores a document's vector for `content <text>` (the property name first) and
+    embeds a question bare, as its own `near_text` does. `/api/embeddings` returns
+    the model's raw vector, not unit length, which put `dot` and `l2-squared` scores
+    on another scale. An empty `embeddings` (an empty text) gives `[]`."""
     # keep_alive only: the embedding model keeps its own context (num_ctx), as
     # Weaviate's own embedding calls do (#673).
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -6991,7 +7007,7 @@ import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 from services import batch_write, collection_writes, jobstore
 from config import settings
@@ -8263,23 +8279,49 @@ def _declared_ratio_member(members: list[tuple[zipfile.ZipInfo, str | None]]) ->
     return None
 
 
-# The end-of-central-directory record and the ZIP64 records before it (#928).
+# The end-of-central-directory record and the ZIP64 records before it (#928),
+# and one central directory file header (#947).
 _EOCD = struct.Struct("<4s4H2LH")          # 22 bytes, signature PK\x05\x06
 _ZIP64_LOCATOR = struct.Struct("<4sLQL")   # 20 bytes, signature PK\x06\x07
 _ZIP64_EOCD = struct.Struct("<4sQ2H2L4Q")  # 56 bytes, signature PK\x06\x06
+_CENTRAL_HEADER = struct.Struct("<4s24x3H12x")  # 46 bytes, signature PK\x01\x02
 _MAX_ZIP_COMMENT = 0xFFFF
 
 
-def _declared_entries(path: Path) -> int | None:
-    """The entry total a ZIP declares, read from its end only (#928), or None.
+class _ZipDirectory(NamedTuple):
+    """What a ZIP's end record says about its central directory (#928, #947)."""
+    entries: int  # the entry total it declares
+    start: int    # where zipfile reads the directory from (its start_dir)
+    size: int     # the directory's size in bytes
+
+
+class _BadDirectory(Exception):
+    """A ZIP's end record was found, but its ZIP64 records don't hold together."""
+
+
+def _zip_directory(path: Path) -> _ZipDirectory | None:
+    """Where a ZIP's central directory is and the entry total it declares,
+    read from the ZIP's end only (#928, #947), or None.
 
     Finds the end-of-central-directory record as zipfile does: the last 22
     bytes when the archive has no comment, otherwise the last occurrence of
     its signature in the last 22 + 65,535 bytes. When a ZIP64 locator comes
-    just before it, the ZIP64 record's total is the count, whatever the
-    record's 16-bit field says. The central directory itself is never read.
-    None when there is no such record or it doesn't hold together: zipfile
-    then decides, as before.
+    just before it, the ZIP64 record's total, size and offset are used,
+    whatever the end record's fields say. The directory starts where zipfile
+    starts reading it: its size before the end record, or before the ZIP64
+    record, so data prepended to the archive is allowed for. The central
+    directory itself is never read.
+
+    The plain end record's directory offset field isn't read: zipfile takes
+    a gap between it and the directory's start as data prepended to the
+    archive, so a wrong offset can't be told from that here. zipfile's
+    member reads refuse it as ARCHIVE_UNREADABLE (#976;
+    test_a_directory_offset_that_doesnt_match_the_file_is_unreadable,
+    test_a_wrong_offset_doesnt_hide_an_understated_count).
+
+    None when there is no such record or the file can't be read: zipfile then
+    decides, as before. _BadDirectory when the record is there but its ZIP64
+    locator or record doesn't hold together, which zipfile refuses too.
     """
     try:
         with open(path, "rb") as f:
@@ -8300,22 +8342,23 @@ def _declared_entries(path: Path) -> int | None:
                     return None
                 pos = start + found
                 record = tail[found:found + _EOCD.size]
-            total = _EOCD.unpack(record)[4]
+            _, _, _, _, total, dir_size, _, _ = _EOCD.unpack(record)
+            plain = _ZipDirectory(total, pos - dir_size, dir_size)
 
             if pos < _ZIP64_LOCATOR.size:
-                return total
+                return plain
             f.seek(pos - _ZIP64_LOCATOR.size)
             locator = f.read(_ZIP64_LOCATOR.size)
             if locator[:4] != b"PK\x06\x07":
-                return total
+                return plain
             _, disk, reloff, disks = _ZIP64_LOCATOR.unpack(locator)
             if disk != 0 or disks > 1:
-                return None
+                raise _BadDirectory
             # Where the ZIP64 record sits when nothing comes between it and
             # the locator.
             place = pos - _ZIP64_LOCATOR.size - _ZIP64_EOCD.size
             if reloff > place:
-                return None
+                raise _BadDirectory
             f.seek(reloff)
             data = f.read(_ZIP64_EOCD.size)
             extra = place - reloff
@@ -8325,15 +8368,61 @@ def _declared_entries(path: Path) -> int | None:
                 data = f.read(_ZIP64_EOCD.size)
                 extra = 0
             if len(data) != _ZIP64_EOCD.size or data[:4] != b"PK\x06\x06":
-                return None
+                raise _BadDirectory
             (_, record_size, _, _, _, _, _, entries, dir_size,
              dir_offset) = _ZIP64_EOCD.unpack(data)
             if (dir_offset + dir_size != reloff
                     or record_size + 12 != _ZIP64_EOCD.size + extra):
-                return None
-            return entries
+                raise _BadDirectory
+            # The ZIP64 record's own position: at reloff, or at its place
+            # when data is prepended.
+            return _ZipDirectory(entries, place - extra - dir_size, dir_size)
     except OSError:
         return None
+
+
+def _counted_entries(path: Path, directory: _ZipDirectory, limit: int) -> int:
+    """The central directory's entries, counted as zipfile would load them,
+    stopping at the first one past limit (#947).
+
+    Walks the file headers from the directory's start as zipfile's own loop
+    does, while the bytes used are fewer than the directory's size, holding
+    one 46-byte header at a time and skipping its name, extra field and
+    comment by their lengths. So at most limit + 1 headers are read, however
+    many the directory holds or its record declares. A header that doesn't
+    fit in what is left of the directory, or has the wrong signature, is
+    damage: the count so far is returned and zipfile decides, as it does
+    when the file can't be read.
+    """
+    count = used = 0
+    try:
+        with open(path, "rb") as f:
+            f.seek(directory.start)
+            while used < directory.size and count <= limit:
+                if directory.size - used < _CENTRAL_HEADER.size:
+                    break
+                header = f.read(_CENTRAL_HEADER.size)
+                if len(header) != _CENTRAL_HEADER.size:
+                    break
+                signature, name, extra, comment = _CENTRAL_HEADER.unpack(header)
+                if signature != b"PK\x01\x02":
+                    break
+                count += 1
+                skip = name + extra + comment
+                used += _CENTRAL_HEADER.size + skip
+                f.seek(skip, 1)
+    except OSError:
+        pass
+    return count
+
+
+def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
+    return _rejected(
+        "ARCHIVE_UNREADABLE",
+        f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
+        f"It may be truncated (for example an incomplete download or copy) or corrupt. "
+        f"{remedy}",
+        safe_name)
 
 
 def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
@@ -8351,10 +8440,15 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     in a worker thread: it can take seconds, and on the event loop it stalled
     every other request.
 
-    Before that, a ZIP with more than max_zip_members entries is refused (#28):
-    first on the total it declares, before zipfile opens it and loads its
-    central directory (#928), then on the entries zipfile loaded, since zipfile
-    reads every entry the directory holds whatever the total says.
+    Before that, a ZIP with more than max_zip_members entries is refused (#28),
+    three times. First on its declared entry count, before zipfile opens it
+    and loads its central directory (#928). Then, still before zipfile opens
+    it, on the directory's own file headers, counted where zipfile would read
+    them and only until the count passes the cap, so a ZIP whose declared
+    entry count understates its entries is refused without the directory
+    being loaded either; a directory whose location doesn't fit the file is
+    refused as damaged (#947). Last, as a backstop, on the entries zipfile
+    loaded.
     After the declared total, each member's declared sizes are checked against
     the ratio cap, and while reading, the bytes it actually decompresses. Members
     whose path leaves the archive are validated and counted like the others, so
@@ -8365,31 +8459,39 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
     both reach it through stage_uploads (#928).
     """
     remedy = "Re-create the zip and upload it again."
-    # The total the ZIP declares, before zipfile loads its central directory
-    # (#928): an oversized list is refused without that memory. Unreadable
-    # (None): zipfile decides below, as before.
-    declared = _declared_entries(dest)
-    if declared is not None and declared > settings.max_zip_members:
-        raise _too_many_members(safe_name, declared)
+    # The entry count, before zipfile loads the central directory, so an
+    # oversized list is refused without that memory. No end record (None):
+    # zipfile decides below, as before.
+    try:
+        directory = _zip_directory(dest)
+    except _BadDirectory:
+        raise _unreadable(safe_name, remedy) from None
+    if directory is not None:
+        # The declared entry count (#928).
+        if directory.entries > settings.max_zip_members:
+            raise _too_many_members(safe_name, directory.entries)
+        # A directory that would start before the file's first byte (#947).
+        if directory.start < 0:
+            raise _unreadable(safe_name, remedy)
+        # The directory's own headers, which the declared entry count may
+        # understate, counted only until they pass the cap (#947).
+        counted = _counted_entries(dest, directory, settings.max_zip_members)
+        if counted > settings.max_zip_members:
+            raise _too_many_members(safe_name, counted)
     try:
         archive = zipfile.ZipFile(dest, "r")
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         # ValueError: a member name flagged UTF-8 that isn't valid UTF-8 raises
         # UnicodeDecodeError while the directory is read. The archive can't be
         # read, and the codec's text is not sent (#657).
-        raise _rejected(
-            "ARCHIVE_UNREADABLE",
-            f"'{safe_name}' is damaged and can't be read, so nothing from it was imported. "
-            f"It may be truncated (for example an incomplete download or copy) or corrupt. "
-            f"{remedy}",
-            safe_name) from exc
+        raise _unreadable(safe_name, remedy) from exc
 
     with archive as z:
         entries = z.infolist()
         # Every entry counts, folders and members that are never extracted
-        # included, before anything is read (#28). Checked again here: zipfile
-        # loads every entry the central directory holds, so a declared total
-        # that understates them is caught now, once they are in memory (#928).
+        # included, before anything is read (#28). Checked again here, as a
+        # backstop: zipfile loads every entry the central directory holds, and
+        # the count above already stopped at the cap (#928, #947).
         if len(entries) > settings.max_zip_members:
             raise _too_many_members(safe_name, len(entries))
 
@@ -15921,6 +16023,12 @@ def _ollama_reports(model: str) -> bool | None:
         return None
 
 
+# A model tag split_ref() refuses because the startup sweep would take it for an
+# interrupted install's temporary manifest copy (#982); worded on its own (#992).
+_TEMP_TAG = ("tag has the shape of an interrupted install's temporary copy "
+             "(<tag>.<8 characters>.partial)")
+
+
 def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     """Spec §6.3. The embedding model is the one that decides the import.
 
@@ -15929,6 +16037,7 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     Absent, bundled       -> install, then verify Ollama actually reports it.
     Absent, unbundled     -> EMBEDDING_MODEL_MISSING.
     Namespaced name       -> ask Ollama; it can't be checked or installed here.
+    Temporary-copy tag    -> the same, worded as such: use another tag (#992).
     The LLM is this instance's answer model; the build model is neither checked
     nor installed (#671).
     """
@@ -15952,27 +16061,55 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
             # `user/model` and the like have no path in the store layout that
             # bundles use. Refusing every import over the name would block
             # packages that don't bundle models at all, so defer to Ollama.
+            temp = model_bundle.has_temporary_copy_tag(model)
             reported = _ollama_reports(model)
             if reported:
+                if temp:
+                    notes.append(f"model '{model}' reported by Ollama; its {_TEMP_TAG}, "
+                                 "so its files weren't checked: use another tag for it")
+                    continue
                 notes.append(f"model '{model}' reported by Ollama; a namespaced "
                              "model's files can't be checked, so they weren't")
                 continue
             if reported is None:
                 if not required:
+                    if temp:
+                        notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
+                                     f"reached to confirm it is there; its {_TEMP_TAG}: "
+                                     "use another tag for it")
+                        continue
                     notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
                                  "reached to confirm it is there")
                     continue
+                if temp:
+                    raise PackageError(
+                        "IMPORT_FAILED",
+                        f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
+                        f"there. Its {_TEMP_TAG}: use another tag for it. Check that the "
+                        f"ollama service is running, then import again.",
+                        {"model": model})
                 raise PackageError(
                     "IMPORT_FAILED",
                     f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
                     f"there. A namespaced model can only be checked through Ollama. "
                     f"Check that the ollama service is running, then import again.",
                     {"model": model})
+            if not required and temp:
+                notes.append(f"model '{model}' is absent; its {_TEMP_TAG}, which can't be "
+                             "installed from a package: use another tag for it before querying")
+                continue
             if not required:
                 notes.append(f"model '{model}' is absent; a namespaced model can't be "
                              "installed from a package, so pull it before querying")
                 continue
             pkg_model = (manifest.get("embedding") or {}).get("model")
+            if temp:
+                raise PackageError(
+                    "EMBEDDING_MODEL_MISSING",
+                    f"This instance does not have the embedding model '{model}'. Its "
+                    f"{_TEMP_TAG}, which can't be installed from a package. Use another "
+                    f"tag for it.",
+                    {"model": model, "package_model": pkg_model, "bundled": bundled})
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING",
                 f"This instance does not have the embedding model '{model}'. It is "
@@ -16834,6 +16971,10 @@ _READ_SIZE = 1024 * 1024
 # The name _publish() gives a blob's temporary copy: the blob's name, a dot,
 # mkstemp's 8 characters from a-z0-9_, then ".partial" (#945).
 _BLOB_PARTIAL = re.compile(r"sha256-[0-9a-f]{64}\.[a-z0-9_]{8}\.partial")
+# The name _publish() gives a manifest's temporary copy, beside the manifest in
+# its model's folder: the tag (a _COMPONENT), a dot, the same 8 characters, then
+# ".partial" (#969).
+_MANIFEST_PARTIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}\.partial")
 
 
 def _root() -> Path:
@@ -16846,6 +16987,11 @@ def split_ref(model: str) -> tuple[str, str]:
     tag = tag or DEFAULT_TAG
     if not _COMPONENT.fullmatch(name) or not _COMPONENT.fullmatch(tag):
         raise ValueError("Model name and tag must be simple path components")
+    # The startup sweep removes a manifest with such a name as a killed install's
+    # temporary copy, so a model under that tag would be uninstalled (#982).
+    if _MANIFEST_PARTIAL.fullmatch(tag):
+        raise ValueError("Model tag has the shape of an interrupted install's temporary "
+                         "copy (<tag>.<8 characters>.partial)")
     return name, tag
 
 
@@ -16930,6 +17076,17 @@ def supports_name(model: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def has_temporary_copy_tag(model: str) -> bool:
+    """Whether split_ref() refuses the model for its tag's shape alone.
+
+    Its name is a simple component and its tag has the shape of an interrupted
+    install's temporary manifest copy (<tag>.<8 characters>.partial, #982). The
+    importer words that refusal on its own rather than as a namespaced model (#992).
+    """
+    name, _, tag = model.partition(":")
+    return bool(_COMPONENT.fullmatch(name) and _MANIFEST_PARTIAL.fullmatch(tag or DEFAULT_TAG))
 
 
 def installed_state(model: str) -> str:
@@ -17065,35 +17222,71 @@ def _publish(path: Path, write, *, replace: bool = True) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def sweep_interrupted_installs() -> list[str]:
-    """Remove the blob copies that installs killed before publishing left (#945).
+def _remove_partial(entry: Path, pattern: re.Pattern) -> int | None:
+    """Remove `entry` when its name is `pattern` and it is a regular file.
 
-    A hard kill skips `_publish()`'s cleanup and leaves a full-size
-    `<blob>.<random>.partial` in the live blobs folder. Startup only, before any
-    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only that exact
-    name, only a regular file, and never through a link; Ollama's own files,
-    the manifests and anything in a sub-folder are kept. Nothing is read or
-    removed with an external Ollama or an unmounted store, and a missing folder
-    is not created. A linked blobs folder is refused (ValueError).
+    Returns its size, or None when it was kept: another name, not a regular
+    file (a link is never followed), or a removal that failed (logged)."""
+    if not pattern.fullmatch(entry.name):
+        return None
+    try:
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        entry.unlink()
+    except OSError:
+        _log.exception("Could not remove %s", entry)
+        return None
+    return info.st_size
+
+
+def sweep_interrupted_installs() -> list[str]:
+    """Remove the temporary copies that installs killed before publishing left.
+
+    A hard kill skips `_publish()`'s cleanup. It leaves a full-size
+    `<blob>.<random>.partial` in the live blobs folder (#945), or a small
+    `<tag>.<random>.partial` beside the manifest in a model's folder under
+    `manifests/registry.ollama.ai/library/` (#969). Startup only, before any
+    import can install (RAG_EXPORT_SPECIFICATIONS.md §6.5.1). Only those exact
+    names at the top of those folders, only regular files, and never through a
+    link; real blobs and manifests, Ollama's other files, other registries and
+    namespaces, and anything in a sub-folder are kept. rag-docker refuses a tag
+    spelled like a temporary name (split_ref, #982), so it never installs a
+    manifest this would remove; one Ollama itself wrote under such a tag would
+    still be removed. Nothing is read or removed with an external Ollama or an
+    unmounted store, and a missing folder is not created. A linked blobs or
+    manifests folder is refused (ValueError) before anything is removed, and a
+    linked model folder is not entered. A model folder that can't be read is
+    logged and skipped, and the others are still swept (#982).
     """
     removed: list[str] = []
     if not store_available():
         return removed
     blobs = _contained(_root(), "blobs")
-    if not blobs.is_dir():
-        return removed
-    for entry in sorted(blobs.iterdir()):
-        if not _BLOB_PARTIAL.fullmatch(entry.name):
-            continue
+    library = _contained(_root(), "manifests", REGISTRY, NAMESPACE)
+    if blobs.is_dir():
+        for entry in sorted(blobs.iterdir()):
+            size = _remove_partial(entry, _BLOB_PARTIAL)
+            if size is not None:
+                removed.append(f"{entry.name} ({size // (1024 * 1024)} MB)")
+    if library.is_dir():
         try:
-            info = entry.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            entry.unlink()
+            folders = sorted(library.iterdir())
         except OSError:
-            _log.exception("Could not remove %s", entry)
-            continue
-        removed.append(f"{entry.name} ({info.st_size // (1024 * 1024)} MB)")
+            _log.exception("Could not list %s", library)
+            folders = []
+        for folder in folders:
+            try:
+                if not stat.S_ISDIR(folder.lstat().st_mode):
+                    continue
+                entries = sorted(folder.iterdir())
+            except OSError:
+                _log.exception("Could not list %s", folder)
+                continue
+            for entry in entries:
+                size = _remove_partial(entry, _MANIFEST_PARTIAL)
+                if size is not None:
+                    removed.append(f"{folder.name}/{entry.name} ({size // (1024 * 1024)} MB)")
     return removed
 
 
@@ -24996,7 +25189,8 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
-        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        # A killed bundled-model install's blob copies and manifest copy, in the
+        # Ollama store (#945, #969).
         try:
             from services import model_bundle
             copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)
@@ -31461,9 +31655,13 @@ it never installs Ollama or pulls a model, and the model copy isn't used. The gu
 network alias only on the `ollama-relay` (#966), exactly as the overlay sets them (`nginx:1.29-alpine`,
 `host.docker.internal` at `host-gateway`, the alias `ollama` on `rag-internal`), none on api and weaviate, and refuses
 a configuration that still has an ollama service. The relay is the name `ollama` inside the project: Ollama on
-loopback refuses `Host: ollama`, so it forwards each request to the host as `host.docker.internal`. The suite
+loopback refuses `Host: ollama`, so it forwards rag-docker's calls (`/api/chat`, `/api/embed`, `/api/tags`,
+`/api/version`, `/api/ps`) to the host as `host.docker.internal` and refuses any other path, model management
+included, with 403 (#972). The suite
 checks that no ollama service runs and the relay does, that api and weaviate resolve `ollama` to the relay alone
-(a contained `ollama` container left running would answer to it too, #966), `python -m ollama_check` in the api
+(a contained `ollama` container left running would answer to it too, #966), that the relay passes `/api/version`,
+`/api/tags` and `/api/ps` and answers other paths (`/`, `/api/embeddings`, `/api/show`, model management) with its
+own 403 (#972), `python -m ollama_check` in the api
 container, `/health/details` (the version, memory `external`, `ollama_loaded`), an ingest (Weaviate embeds through the host's Ollama), the refused export with
 models and an export without them imported back, a reindex, and outside `RAG_SKIP_SLOW=1` `hnsw` and `semantic`
 questions with citations. Its first real run is the tests reviewer's: the fix agent ran only host tests.
@@ -31483,7 +31681,11 @@ reason, and the before-release container run covers them: `01_infrastructure`'s 
 repeats after the opt-in restarts; suite 26 checks that no ollama service runs), `05_transfer`'s E30 mismatch exports
 (they ask for models, which external mode refuses first), its #452 install-then-report check (no ollama container
 mounts the model copy), its `model_integrity.py` check and its E26/E27 models-on-import block (the api mounts no model
-store), and all of `23_llm_split`. The rest of each suite runs.
+store), and all of `23_llm_split`. `01_infrastructure`'s two checks of the default-mode memory report (the 12.0 GB
+recommended minimum, and the status against the allocation) skip there too, since `/health/details` reports memory
+`external` with no allocation or recommendation (#673): the suite checks that external report in their place, and its
+override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
+suite runs.
 
 ## Continuous integration
 
@@ -31795,20 +31997,25 @@ and 21 refused before any member is read, folders, unsupported files, macOS meta
 leaving the archive all counted, the count per ZIP and winning over damage, 5,001 entries
 refused at the default; the count the ZIP declares in its end-of-central-directory record (after
 an archive comment, or in the ZIP64 record) refused before zipfile opens it, and winning over a
-damaged central directory, a record that understates the count refused once loaded, a missing
-record still `ARCHIVE_UNREADABLE`, and the record reader's results, zipfile's own ZIP64 output
-and `stage_uploads` included (#928); the ratio rule (under 1 MiB exempt, exactly the ratio
-accepted), a declared ratio refused before anything is read, a stored member and gzip output not
-counted toward the ratio, a member refused while read within a block of passing the ratio, the
-expansion cap winning over the ratio and the ratio over an earlier unreadable member; the count
-winning over the declared total, and the total over the ratio while a member is read (#534);
-members whose path leaves the archive validated (a corrupt one refuses the ZIP, an encrypted one
-makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in `skipped`; and
-`detail.members` bounded to the ten members the message names, with `members_omitted` (0 at
-exactly ten). `02_ingest.sh` runs it in the API container, checks that the API takes
-`MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`, then sends
-`zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros, Deflate)
-through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
+damaged central directory, a missing record still `ARCHIVE_UNREADABLE`, and the record reader's
+results, zipfile's own ZIP64 output and `stage_uploads` included (#928); the central directory's
+own headers counted where zipfile reads them (after an archive comment, in the ZIP64 layout,
+with data prepended, folders, extra fields and member comments) and only until they pass the
+cap, so a record that understates the count is refused before zipfile opens it, 2,000 entries
+declaring one stopping at the 21st header and 20 declaring one accepted, a directory starting
+before the file and a broken ZIP64 record refused `ARCHIVE_UNREADABLE` before zipfile opens it,
+and a damaged header within the cap left to zipfile (#947); the ratio rule (under 1 MiB exempt,
+exactly the ratio accepted), a declared ratio refused before anything is read, a stored member
+and gzip output not counted toward the ratio, a member refused while read within a block of
+passing the ratio, the expansion cap winning over the ratio and the ratio over an earlier
+unreadable member; the count winning over the declared total, and the total over the ratio while
+a member is read (#534); members whose path leaves the archive validated (a corrupt one refuses
+the ZIP, an encrypted one makes it `ARCHIVE_UNSUPPORTED`), counted, never staged and listed in
+`skipped`; and `detail.members` bounded to the ten members the message names, with
+`members_omitted` (0 at exactly ten). `02_ingest.sh` runs it in the API container, checks that
+the API takes `MAX_ZIP_MEMBERS` 5,000 and `MAX_ZIP_MEMBER_RATIO` 200 from `docker-compose.yml`,
+then sends `zip_many_members.zip` (5,001 entries) and `zip_high_ratio.zip` (2 MiB of zeros,
+Deflate) through the proxy and checks each is refused with `ARCHIVE_TOO_MANY_MEMBERS` or
 `ARCHIVE_RATIO_TOO_HIGH` and the exact message and `detail`.
 
 `scripts/tests/test_json_ingest.py` (#295) checks that ordinary JSON becomes readable
@@ -32236,7 +32443,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
-| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports, so the status flips to `below_recommended` on any host (#536) |
+| `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
 | `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
@@ -32309,7 +32516,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `llm_split.py` | helper for suite 23, run in the API container: pulls the small model, runs the three tasks through the services' code and prints the models Ollama reports answering each (#671); refuses in external-Ollama mode (#673) |
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
-| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
@@ -32853,8 +33060,9 @@ that in each of the four modes the citation scores are numbers, highest first.
 Suite 03 also checks that `hnsw` and `flat` query vectors are the ones Weaviate makes (#936,
 SPECIFICATIONS.md §2.7), in every run. `query_embedding.py` runs in the verify project's API
 container with the embedding model real and the reformulation and answer controlled. It reports,
-for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine,
-and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
+for one text, the norms of Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine
+(in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s norm
+is shown), and fails only if `/api/embed`'s isn't unit length. It creates an owned `dot` collection (flat
 index) and an owned `l2-squared` collection (hnsw index), each with its own three fixtures
 embedded by Weaviate; checks that the API's vector for a text is the one Weaviate stored for a
 probe object holding only that text (deleted before the questions); and, for a known question in
@@ -41102,7 +41310,9 @@ if __name__ == "__main__":
 # pulled): no ollama service runs and the ollama-relay does, the api
 # container's check passes, /api/health/details reports the version and what
 # the shared Ollama has loaded, ingest proves Weaviate reaches the host's
-# Ollama through the ollama-relay (#966), export with models is refused and
+# Ollama through the ollama-relay (#966), the relay passes only the calls
+# SPECIFICATIONS.md §2.7 lists and refuses any other path with 403 (#972),
+# export with models is refused and
 # one without them imports back, and a reindex is accepted. Outside RAG_SKIP_SLOW, hnsw and semantic
 # questions return the fixture. Anywhere else they are skipped. Nothing here
 # pulls, loads or unloads a model in the host's Ollama.
@@ -41159,6 +41369,41 @@ _rag_require_lock_owner
 check "the api container's check passes (python -m ollama_check)" $? "$(cat "$OUT")"
 grep -q "^ollama-check: ok: reached Ollama " "$OUT"
 check "... and it reached the host's Ollama through the ollama-relay" $? "$(head -3 "$OUT")"
+
+section "The ollama-relay forwards only the §2.7 calls (#972)"
+# From the api container, through the name `ollama`. The refused requests are
+# ones the host's Ollama would answer with something other than 403 (GET / is
+# 200 "Ollama is running", /api/embeddings and /api/show 200, a delete or copy
+# of a missing model 404), sent with methods or names that change nothing if
+# the relay forwarded them; the relay's own 403 is nginx's page.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'PY') > "$OUT" 2>&1
+import httpx
+from config import settings
+from services import ollama_client
+base = ollama_client._BASE
+missing = "rag-verify-no-such-model:972"
+allowed = [("GET", "/api/version", None), ("GET", "/api/tags", None), ("GET", "/api/ps", None)]
+refused = [("GET", "/", None),
+           ("POST", "/api/embeddings", {"model": settings.embed_model, "prompt": "x"}),
+           ("POST", "/api/show", {"model": settings.embed_model}),
+           ("DELETE", "/api/delete", {"model": missing}),
+           ("POST", "/api/copy", {"source": missing, "destination": missing + "-copy"}),
+           ("GET", "/api/pull", None), ("GET", "/api/push", None), ("GET", "/api/create", None),
+           ("GET", "/api/generate", None), ("GET", "/api/chat/x", None)]
+with httpx.Client(timeout=30) as http:
+    for kind, cases in (("allowed", allowed), ("refused", refused)):
+        for method, path, body in cases:
+            r = http.request(method, base + path, json=body)
+            relay = r.status_code == 403 and "nginx" in r.text
+            print(kind, method, path, r.status_code, "relay-403" if relay else "-")
+PY
+sed 's/^/  relay: /' "$OUT"
+bad=$(awk '$1 == "allowed" && $4 != 200' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^allowed ' "$OUT")" = 3 ]
+check "GET /api/version, /api/tags and /api/ps pass through the relay (200)" $? "${bad:-$(head -5 "$OUT")}"
+bad=$(awk '$1 == "refused" && $5 != "relay-403"' "$OUT")
+[ -z "$bad" ] && [ "$(grep -c '^refused ' "$OUT")" = 10 ]
+check "every other path, model management included, gets the relay's own 403" $? "${bad:-$(head -5 "$OUT")}"
 
 section "Health in external mode"
 check_eq "GET /api/health is 200" "$(api_code "$API/health")" "200"
@@ -41592,8 +41837,9 @@ class RequestBodyTests(unittest.TestCase):
                     self.assertIs(type(body["keep_alive"]), type(sent))
 
     def test_embedding_goes_to_api_embed_with_keep_alive_and_no_num_ctx(self):
-        # The endpoint and body Weaviate's text2vec-ollama uses, so the query vector
-        # is the unit-length one Weaviate stores; never /api/embeddings (#936).
+        # The endpoint and input Weaviate's text2vec-ollama uses (plus keep_alive,
+        # which doesn't change the vector), so the query vector is the unit-length
+        # one Weaviate makes for the same string; never /api/embeddings (#936).
         for on in (False, True):
             with self.subTest(external=on), external(on), FakeOllama().serving() as fake:
                 vector = asyncio.run(ollama_client.embed("a question"))
@@ -42037,15 +42283,18 @@ class ComposeFileTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0", code)
 
     def test_the_relay_config(self):
-        """#966: the relay listens on OLLAMA_RELAY_PORT and forwards every
-        request to the host's Ollama as host.docker.internal on that port,
-        streamed, with no body limit and timeouts above the api's 300 s."""
+        """#966, #972: the relay listens on OLLAMA_RELAY_PORT and forwards only
+        the endpoints SPECIFICATIONS.md §2.7 lists (/api/chat, /api/embed,
+        /api/tags, /api/version, /api/ps) to the host's Ollama as
+        host.docker.internal on that port, streamed, with no body limit and
+        timeouts above the api's 300 s; every other path, model management
+        included, gets 403 from the relay itself."""
         text = (ROOT / "proxy/ollama-relay.conf.template").read_text()
         code = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(code, [
             "server {",
             "listen ${OLLAMA_RELAY_PORT};",
-            "location / {",
+            "location ~ ^/api/(chat|embed|tags|version|ps)$ {",
             "proxy_pass http://host.docker.internal:${OLLAMA_RELAY_PORT};",
             "proxy_http_version 1.1;",
             'proxy_set_header Connection "";',
@@ -42055,10 +42304,22 @@ class ComposeFileTests(unittest.TestCase):
             "proxy_read_timeout 3600s;",
             "proxy_send_timeout 3600s;",
             "}",
+            "location / {",
+            "return 403;",
+            "}",
             "}",
         ])
         # Only the port is filled in by the image's template step.
         self.assertEqual(set(re.findall(r"\$\{(\w+)\}", "\n".join(code))), {"OLLAMA_RELAY_PORT"})
+        # #972: the forwarded location's pattern takes the §2.7 calls and
+        # nothing else (Python's re and nginx's PCRE agree on this pattern).
+        pattern = re.compile(next(re.fullmatch(r"location ~ (\S+) \{", line).group(1)
+                                  for line in code if line.startswith("location ~ ")))
+        for path in ("/api/chat", "/api/embed", "/api/tags", "/api/version", "/api/ps"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("/", "/api/pull", "/api/delete", "/api/create", "/api/copy", "/api/push",
+                     "/api/embeddings", "/api/generate", "/api/show", "/api/chat/x"):
+            self.assertIsNone(pattern.search(path), path)
 
     def test_the_base_file_keeps_the_contained_default_and_sets_the_two_options(self):
         base = compose_yaml("docker-compose.yml")
@@ -50436,25 +50697,49 @@ check "health reports the build model, the same as the answer model by default, 
 # affects overall_ok, but the report itself must be right: the configured
 # recommendation, and a flip to below_recommended -- with a note -- once the
 # recommendation exceeds what's actually allocated.
-check_eq "the recommended minimum defaults to 12.0 GB" \
-  "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
-# Whether this machine meets it depends on its Docker allocation, so check the
-# status agrees with the allocation /health/details reports, not that it is 'ok'.
-python3 -c "
+# In external-Ollama mode /health/details reports memory 'external', with no
+# allocation or recommendation (#673): the two checks of the default-mode report
+# skip, the external report is checked instead, and the override below takes the
+# allocation from the API container's own report (#981).
+if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+  skip "the recommended minimum defaults to 12.0 GB" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  skip "the memory status agrees with the reported allocation" "external-Ollama mode: /health/details reports memory 'external', with no allocation or recommendation (#673); the default-mode run checks this (#981)"
+  python3 -c "
+import json, os
+m = (json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json')).get('resources') or {}).get('memory') or {}
+ok = m.get('status') == 'external' and 'allocated_gb' not in m and 'recommended_minimum_gb' not in m
+raise SystemExit(0 if ok else 1)"
+  check "in external-Ollama mode the memory report is 'external', with no allocation or recommendation (#673)" $?
+  (cd "$REPO_ROOT" && docker compose exec -T api python3 -c "
+import json
+from config import settings
+from services import system_info
+print(json.dumps({'resources': {'memory': system_info.memory_info(settings.recommended_memory_gb)}}))
+") > "$RAG_INFRA_TMP/vfy_mem_alloc.json"
+  mem_alloc="$RAG_INFRA_TMP/vfy_mem_alloc.json"
+else
+  check_eq "the recommended minimum defaults to 12.0 GB" \
+    "$(jfield "['resources']['memory']['recommended_minimum_gb']" < "$RAG_INFRA_TMP/vfy_health.json")" "12.0"
+  # Whether this machine meets it depends on its Docker allocation, so check the
+  # status agrees with the allocation /health/details reports, not that it is 'ok'.
+  python3 -c "
 import json, os
 m = json.load(open(os.environ['RAG_INFRA_TMP'] + '/vfy_health.json'))['resources']['memory']
 want = 'ok' if m['allocated_gb'] >= m['recommended_minimum_gb'] * 0.95 else 'below_recommended'
 raise SystemExit(0 if m['status'] == want else 1)"
-check "the memory status agrees with the reported allocation" $?
+  check "the memory status agrees with the reported allocation" $?
+  mem_alloc="$RAG_INFRA_TMP/vfy_health.json"
+fi
 
 # Raise the recommendation past the actual allocation (in-process only --
 # neither the running server nor docker-compose.yml is touched) and confirm
 # the status flips and a note is attached. The override comes from the
-# allocation /health/details reported, never a constant: a fixed 13 GB stayed 'ok' on
+# allocation /health/details reported (in external-Ollama mode, the API
+# container's own report, #981), never a constant: a fixed 13 GB stayed 'ok' on
 # any host giving Docker 12.35 GB or more (#536).
 python3 "$REPO_ROOT/scripts/tests/test_memory_override.py"
 check "the memory override always exceeds the reported allocation (#536)" $?
-mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$RAG_INFRA_TMP/vfy_health.json")
+mem_override=$(python3 "$REPO_ROOT/scripts/verify/memory_override.py" "$mem_alloc")
 (cd "$REPO_ROOT" && docker compose exec -T api env RECOMMENDED_MEMORY_GB="$mem_override" python3 -c "
 import json
 from config import Settings
@@ -52988,10 +53273,11 @@ Weaviate's text2vec-ollama embeds documents (and `semantic`/`hybrid` questions)
 through Ollama's `/api/embed`, which returns unit-length vectors; the API embeds
 `hnsw`/`flat` questions itself. This first reports, for one text, the norms of
 Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine (step 1 of
-#936, on the verify project's Ollama), and fails only if `/api/embed`'s vector
-isn't unit length. Then it creates an owned `dot` collection (flat index) and an
-owned `l2-squared` collection (hnsw index), each with its own three fixtures,
-embedded by Weaviate, and checks that:
+#936, on the verify project's Ollama; in external-Ollama mode the relay refuses
+`/api/embeddings`, #972, and only `/api/embed`'s norm is shown), and fails only
+if `/api/embed`'s vector isn't unit length. Then it creates an owned `dot`
+collection (flat index) and an owned `l2-squared` collection (hnsw index), each
+with its own three fixtures, embedded by Weaviate, and checks that:
 
 - the vector the API makes for a fixture's text matches the one Weaviate stored
   for a probe object holding only that text (deleted before the questions);
@@ -53097,7 +53383,8 @@ def stored_vector_matches(coll, metric, text):
     its name (the collection's properties have vectorize_property_name on), so the
     probe has only `content` and its stored vector is Ollama's /api/embed vector of
     `content <text>`. The API's vector for that same string must match it: the same
-    endpoint, body and normalisation. (The bare text differs, cosine about 0.97, by
+    endpoint, input and normalisation (the API also sends `keep_alive`, which doesn't
+    change the vector). (The bare text differs, cosine about 0.97, by
     design: a question is embedded without a property name, as Weaviate's own
     near_text does; the score checks below cover that.) The probe is deleted before
     any question is asked."""
@@ -65144,6 +65431,9 @@ class ModelTagFolderTests(unittest.TestCase):
             self.stack.enter_context(patch.object(settings, key, str(value)))
         self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
         self.stack.enter_context(patch.object(importer, '_log'))
+        # Contained-mode bundling and install: suite 05 runs this file in the API
+        # container, which has RAG_EXTERNAL_OLLAMA=true in an external-Ollama run (#981).
+        self.stack.enter_context(patch.object(settings, 'rag_external_ollama', False))
         self.manifests = {model: self.put_model(model) for model in ('foo:a', 'foo:b', 'bar:x')}
 
     def put_model(self, model):

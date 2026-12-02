@@ -85,7 +85,8 @@ async def lifespan(app: FastAPI):
                             "exports folder: %s", len(leftovers), ", ".join(leftovers))
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted exports failed")
-        # A killed bundled-model install's blob copies, in the Ollama store (#945).
+        # A killed bundled-model install's blob copies and manifest copy, in the
+        # Ollama store (#945, #969).
         try:
             from services import model_bundle
             copies = await asyncio.to_thread(model_bundle.sweep_interrupted_installs)

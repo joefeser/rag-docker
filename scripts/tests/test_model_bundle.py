@@ -380,6 +380,58 @@ class ImporterModelIntegrityTests(BundleFixture):
         self.assertIn("Couldn't reach Ollama", str(caught.exception))
         self.assertIn('someone/embedder', str(caught.exception))
 
+    # A tag shaped like an interrupted install's temporary copy is refused by
+    # split_ref() (#982). The importer says so in its own words and never says to
+    # pull it: the startup sweep would remove its manifest (#992).
+    TEMP_TAG_MODEL = 'review-model:latest.k2x_9q0a.partial'
+
+    def assert_temporary_copy_wording(self, message):
+        self.assertIn(self.TEMP_TAG_MODEL, message)
+        self.assertIn('temporary copy', message)
+        self.assertIn('another tag', message)
+        self.assertNotIn('namespaced', message)
+        self.assertNotIn('pull', message)
+
+    def test_temporary_copy_tag_reported_by_ollama_is_a_note_in_its_own_words(self):
+        self.assertTrue(models.has_temporary_copy_tag(self.TEMP_TAG_MODEL))
+        self.assertFalse(models.has_temporary_copy_tag('someone/embedder'))
+        self.assertFalse(models.has_temporary_copy_tag('phi3.5:3.8b'))
+        notes = self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=True)
+        reported = [note for note in notes if 'reported by Ollama' in note]
+        self.assertEqual(len(reported), 1, notes)
+        self.assert_temporary_copy_wording(reported[0])
+
+    def test_temporary_copy_tag_embedding_absent_is_missing_without_a_pull_hint(self):
+        from services.packager import PackageError
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=False)
+        self.assertEqual(caught.exception.code, 'EMBEDDING_MODEL_MISSING')
+        self.assertEqual(caught.exception.detail['model'], self.TEMP_TAG_MODEL)
+        self.assert_temporary_copy_wording(str(caught.exception))
+
+    def test_temporary_copy_tag_optional_llm_absent_is_a_note_in_its_own_words(self):
+        notes = self.ensure(llm_model=self.TEMP_TAG_MODEL,
+                            ollama_reports=lambda model: model == self.model)
+        absent = [note for note in notes if 'is absent' in note]
+        self.assertEqual(len(absent), 1, notes)
+        self.assert_temporary_copy_wording(absent[0])
+
+    def test_temporary_copy_tag_embedding_when_ollama_is_unreachable_says_so(self):
+        from services.packager import PackageError
+        with self.assertRaises(PackageError) as caught:
+            self.ensure(embed_model=self.TEMP_TAG_MODEL, ollama_reports=None)
+        self.assertEqual(caught.exception.code, 'IMPORT_FAILED')
+        self.assertEqual(caught.exception.detail, {'model': self.TEMP_TAG_MODEL})
+        self.assertIn("Couldn't reach Ollama", str(caught.exception))
+        self.assert_temporary_copy_wording(str(caught.exception))
+
+    def test_temporary_copy_tag_optional_llm_when_ollama_is_unreachable_is_a_note_in_its_own_words(self):
+        notes = self.ensure(llm_model=self.TEMP_TAG_MODEL,
+                            ollama_reports=lambda model: True if model == self.model else None)
+        unchecked = [note for note in notes if "wasn't checked" in note]
+        self.assertEqual(len(unchecked), 1, notes)
+        self.assert_temporary_copy_wording(unchecked[0])
+
     def test_symlinked_manifest_path_is_corrupt_not_an_import_error(self):
         models.install_model(self.pkg, self.model)
         mp = models.manifest_path(self.model)
@@ -400,6 +452,14 @@ class InterruptedPublicationTests(BundleFixture):
     """A killed installer must not leave copies accumulating in the live blob store."""
 
     def install_and_kill_before_link(self):
+        self.install_and_kill('patch.object(os, "link", die), patch.object(Path, "replace", die)')
+
+    def install_and_kill_at_manifest(self):
+        # Blobs are published with os.link and the manifest with Path.replace,
+        # so this kill comes after the blobs, with the manifest copy written (#969).
+        self.install_and_kill('patch.object(Path, "replace", die)')
+
+    def install_and_kill(self, patches):
         script = (
             'import os, signal, sys\n'
             'from pathlib import Path\n'
@@ -408,14 +468,28 @@ class InterruptedPublicationTests(BundleFixture):
             'from config import settings\n'
             'from services import model_bundle as models\n'
             'def die(*args):\n'
-            '    os.kill(os.getpid(), signal.SIGKILL)  # the blob copy is written; stop before it is published\n'
+            '    os.kill(os.getpid(), signal.SIGKILL)  # the copy is written; stop before it is published\n'
             'with patch.object(settings, "ollama_models_dir", sys.argv[2]), \\\n'
-            '     patch.object(os, "link", die), patch.object(Path, "replace", die):\n'
+            f'     {patches}:\n'
             '    models.install_model(Path(sys.argv[3]), sys.argv[4])\n')
         api = os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api')
         import subprocess
         result = subprocess.run([sys.executable, '-c', script, api, str(self.store), str(self.pkg), self.model])
         self.assertEqual(result.returncode, -9)
+
+    def test_a_kill_at_the_manifest_leaves_a_copy_the_sweep_removes(self):
+        self.install_and_kill_at_manifest()
+        manifests = self.store / 'models' / 'manifests'
+        copies = list(manifests.rglob('*.partial'))
+        self.assertEqual(len(copies), 1)
+        self.assertRegex(copies[0].name, r'^latest\.[a-z0-9_]{8}\.partial$')
+        self.assertEqual(list((self.store / 'models' / 'blobs').glob('*.partial')), [])
+        self.assertFalse(models.is_installed(self.model))
+        with patch.object(settings, 'rag_external_ollama', False):
+            self.assertEqual(models.sweep_interrupted_installs(), [f'review-model/{copies[0].name} (0 MB)'])
+        models.install_model(self.pkg, self.model)
+        self.assertTrue(models.is_installed(self.model))
+        self.assertEqual([p.name for p in self.store.rglob('*.partial')], [])
 
     def test_killed_install_is_not_activated(self):
         self.install_and_kill_before_link()
@@ -435,7 +509,8 @@ class InterruptedPublicationTests(BundleFixture):
 
 
 class InterruptedInstallSweepTests(BundleFixture):
-    """The startup sweep of killed installs' blob copies (#945), with inert bytes."""
+    """The startup sweep of killed installs' blob copies (#945) and manifest copies (#969),
+    with inert bytes."""
 
     def setUp(self):
         super().setUp()
@@ -453,6 +528,14 @@ class InterruptedInstallSweepTests(BundleFixture):
 
     def copy_name(self, random='k2x_9q0a'):
         return f'{self.blob_name}.{random}.partial'
+
+    def library(self):
+        folder = self.store / 'models' / 'manifests' / models.REGISTRY / models.NAMESPACE
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def manifest_copy_name(self, random='k2x_9q0a', tag='latest'):
+        return f'{tag}.{random}.partial'
 
     def write(self, path, data=b'inert partial bytes', size=None):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -491,8 +574,6 @@ class InterruptedInstallSweepTests(BundleFixture):
         directory.mkdir()
         kept.append(directory)
         kept.append(self.write(blobs / 'sub' / self.copy_name()))
-        kept.append(self.write(self.store / 'models' / 'manifests' / models.REGISTRY / models.NAMESPACE
-                               / 'm' / 'latest.abcdefgh.partial'))
         self.assertEqual(models.sweep_interrupted_installs(), [])
         for path in kept:
             self.assertTrue(path.exists(), path.name)
@@ -519,12 +600,22 @@ class InterruptedInstallSweepTests(BundleFixture):
         (self.store / 'models').mkdir(parents=True)
         self.assertEqual(models.sweep_interrupted_installs(), [])
         self.assertFalse((self.store / 'models' / 'blobs').exists())
+        # No manifests folder: the blob copies are still removed (#969).
+        copy = self.write(self.blobs() / self.copy_name())
+        self.assertEqual(models.sweep_interrupted_installs(), [f'{copy.name} (0 MB)'])
+        self.assertFalse((self.store / 'models' / 'manifests').exists())
+        # A manifests folder without the registry or library folder is not filled in.
+        (self.store / 'models' / 'manifests').mkdir()
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertEqual(list((self.store / 'models' / 'manifests').iterdir()), [])
 
     def test_an_external_ollama_store_is_not_swept(self):
         copy = self.write(self.blobs() / self.copy_name())
+        manifest_copy = self.write(self.library() / 'm' / self.manifest_copy_name())
         with patch.object(settings, 'rag_external_ollama', True):
             self.assertEqual(models.sweep_interrupted_installs(), [])
         self.assertTrue(copy.exists())
+        self.assertTrue(manifest_copy.exists())
 
     def test_a_failed_removal_is_logged_and_the_others_are_still_removed(self):
         blobs = self.blobs()
@@ -542,6 +633,238 @@ class InterruptedInstallSweepTests(BundleFixture):
         self.assertIn('Could not remove', '\n'.join(logged.output))
         self.assertTrue(stuck.exists())
         self.assertFalse(other.exists())
+
+    def test_manifest_copies_are_removed_and_reported(self):
+        # #969: a kill as the manifest is published leaves its copy beside it.
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        library = self.library()
+        real = self.write(library / 'm' / 'latest', b'{"real": "manifest"}')
+        copy = self.write(library / 'm' / self.manifest_copy_name('aaaaaaaa'))
+        dotted = self.write(library / 'phi3.5' / self.manifest_copy_name('b_c9d0e1', tag='3.8b'))
+        self.assertEqual(models.sweep_interrupted_installs(), [
+            f'{blob_copy.name} (0 MB)',
+            f'm/{copy.name} (0 MB)',
+            f'phi3.5/{dotted.name} (0 MB)',
+        ])
+        self.assertFalse(copy.exists())
+        self.assertFalse(dotted.exists())
+        self.assertEqual(real.read_bytes(), b'{"real": "manifest"}')
+
+    def test_other_manifest_names_and_places_are_kept(self):
+        library = self.library()
+        manifests = self.store / 'models' / 'manifests'
+        kept = [self.write(library / 'm' / name) for name in (
+            'latest',                                       # a real manifest
+            'latest.partial',
+            'latest.abcdefg.partial',                        # 7 random characters
+            'latest.abcdefghi.partial',                      # 9 random characters
+            'latest.ABCDEFGH.partial',                       # upper-case random part
+            f'{self.manifest_copy_name()}.tmp',
+            '.abcdefgh.partial',                             # no tag
+            '-latest.abcdefgh.partial',                      # not a tag
+        )]
+        kept.append(self.write(library / self.manifest_copy_name()))             # directly in library/
+        kept.append(self.write(library / 'm' / 'sub' / self.manifest_copy_name()))
+        kept.append(self.write(manifests / models.REGISTRY / 'other' / 'm' / self.manifest_copy_name()))
+        kept.append(self.write(manifests / 'hf.co' / models.NAMESPACE / 'm' / self.manifest_copy_name()))
+        kept.append(self.write(manifests / self.manifest_copy_name()))
+        directory = library / 'm' / self.manifest_copy_name('dddddddd')
+        directory.mkdir()
+        kept.append(directory)
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        for path in kept:
+            self.assertTrue(path.exists(), path)
+
+    def test_a_manifest_link_with_a_matching_name_is_kept(self):
+        target = self.write(self.outside / 'target.json', b'keep')
+        link = self.library() / 'm' / self.manifest_copy_name()
+        link.parent.mkdir()
+        link.symlink_to(target)
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_a_linked_model_folder_is_not_entered(self):
+        held = self.write(self.outside / 'm' / self.manifest_copy_name())
+        (self.library() / 'm').symlink_to(self.outside / 'm', target_is_directory=True)
+        self.assertEqual(models.sweep_interrupted_installs(), [])
+        self.assertTrue(held.exists())
+
+    def test_a_linked_library_folder_is_refused_before_anything_is_removed(self):
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        held = self.write(self.outside / 'm' / self.manifest_copy_name())
+        registry = self.store / 'models' / 'manifests' / models.REGISTRY
+        registry.mkdir(parents=True)
+        (registry / models.NAMESPACE).symlink_to(self.outside, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            models.sweep_interrupted_installs()
+        self.assertTrue(blob_copy.exists())
+        self.assertTrue(held.exists())
+
+    def test_a_linked_manifests_or_registry_folder_is_refused_before_anything_is_removed(self):
+        # #969: the same refusal as a linked library folder, one level and two levels up.
+        for linked in (('manifests',), ('manifests', models.REGISTRY)):
+            with self.subTest(linked='/'.join(linked)):
+                blob_copy = self.write(self.blobs() / self.copy_name())
+                outside = self.outside / '-'.join(linked)
+                held = self.write(outside.joinpath(*(('manifests', models.REGISTRY)[len(linked):]),
+                                                   models.NAMESPACE, 'm', self.manifest_copy_name()))
+                link = self.store / 'models' / Path(*linked)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(outside, target_is_directory=True)
+                try:
+                    with self.assertRaises(ValueError):
+                        models.sweep_interrupted_installs()
+                    self.assertTrue(blob_copy.exists())
+                    self.assertTrue(held.exists())
+                finally:
+                    link.unlink()
+
+    def test_a_large_manifest_copy_is_reported_in_mb(self):
+        copy = self.write(self.library() / 'm' / self.manifest_copy_name(), size=3 * 1024 * 1024)
+        self.assertEqual(models.sweep_interrupted_installs(), [f'm/{copy.name} (3 MB)'])
+        self.assertFalse(copy.exists())
+
+    def test_a_failed_manifest_removal_is_logged_and_the_others_are_still_removed(self):
+        library = self.library()
+        stuck = self.write(library / 'm' / self.manifest_copy_name('aaaaaaaa'))
+        other = self.write(library / 'm' / self.manifest_copy_name('bbbbbbbb'))
+        unlink = Path.unlink
+        def refuse(path, *args, **kwargs):
+            if path.name == stuck.name:
+                raise PermissionError('read-only store')
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', refuse), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'm/{other.name} (0 MB)'])
+        self.assertIn('Could not remove', '\n'.join(logged.output))
+        self.assertTrue(stuck.exists())
+        self.assertFalse(other.exists())
+
+    def refuse_listing(self, folder):
+        """Patch Path.iterdir to raise for `folder` only (#982)."""
+        iterdir = Path.iterdir
+        def refuse(path):
+            if path.resolve() == folder.resolve():
+                raise PermissionError('unreadable folder')
+            return iterdir(path)
+        return patch.object(Path, 'iterdir', refuse)
+
+    def test_an_unreadable_model_folder_is_logged_and_the_others_are_swept(self):
+        # #982: an error listing one model folder no longer stops the sweep.
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        library = self.library()
+        held = self.write(library / 'a' / self.manifest_copy_name('aaaaaaaa'))
+        other = self.write(library / 'b' / self.manifest_copy_name('bbbbbbbb'))
+        with self.refuse_listing(library / 'a'), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'{blob_copy.name} (0 MB)', f'b/{other.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue(held.exists())
+        self.assertFalse(other.exists())
+        self.assertFalse(blob_copy.exists())
+
+    def test_an_unreadable_library_folder_is_logged_and_blob_copies_are_reported(self):
+        # #982: the blob copies already removed are still returned, so startup logs them.
+        blob_copy = self.write(self.blobs() / self.copy_name())
+        library = self.library()
+        held = self.write(library / 'm' / self.manifest_copy_name())
+        with self.refuse_listing(library), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'{blob_copy.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue(held.exists())
+        self.assertFalse(blob_copy.exists())
+
+    def test_a_tag_shaped_like_a_temporary_copy_is_refused(self):
+        # #982: the sweep would remove such a manifest, so no model may use the tag.
+        for model in ('m:latest.k2x_9q0a.partial', 'phi3.5:3.8b.b_c9d0e1.partial'):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(ValueError, 'temporary copy'):
+                    models.split_ref(model)
+                self.assertFalse(models.supports_name(model))
+        for tag in ('latest', '3.8b', 'x.partial', 'x.abcdefg.partial', 'x.abcdefghi.partial'):
+            with self.subTest(tag=tag):
+                self.assertEqual(models.split_ref(f'm:{tag}'), ('m', tag))
+                self.assertTrue(models.supports_name(f'm:{tag}'))
+
+    def test_a_model_folder_that_vanishes_after_listing_is_skipped(self):
+        # #982: lstat is inside the same guard as the listing; a folder removed
+        # between the listing and its lstat is skipped and the others are swept.
+        library = self.library()
+        gone = library / 'a'
+        self.write(gone / self.manifest_copy_name('aaaaaaaa'))
+        other = self.write(library / 'b' / self.manifest_copy_name('bbbbbbbb'))
+        lstat = Path.lstat
+        def vanish(path, *args, **kwargs):
+            if path.name == 'a' and path.parent.name == models.NAMESPACE:
+                raise FileNotFoundError('removed after the listing')
+            return lstat(path, *args, **kwargs)
+        with patch.object(Path, 'lstat', vanish), \
+             self.assertLogs('services.model_bundle', 'ERROR') as logged:
+            removed = models.sweep_interrupted_installs()
+        self.assertEqual(removed, [f'b/{other.name} (0 MB)'])
+        self.assertIn('Could not list', '\n'.join(logged.output))
+        self.assertTrue((gone / self.manifest_copy_name('aaaaaaaa')).exists())
+        self.assertFalse(other.exists())
+
+    def test_a_temporary_shaped_tag_is_never_installed_or_exported(self):
+        # #982: every store path for such a tag is refused, so an install from a
+        # package that carries one writes nothing the sweep would then remove.
+        tag = 'latest.k2x_9q0a.partial'
+        model = f'review-model:{tag}'
+        shaped = self.pkg / 'models' / 'review-model' / tag
+        (shaped / 'blobs').mkdir(parents=True)
+        (shaped / 'manifest.json').write_bytes(self.manifest_bytes)
+        for digest, data in zip(self.digests, self.contents):
+            (shaped / 'blobs' / digest.replace(':', '-')).write_bytes(data)
+        self.assertEqual(models.bundled_models(self.pkg),
+                         ['review-model:latest', f'review-model:{tag}'])
+        calls = {
+            'install_model': lambda: models.install_model(self.pkg, model),
+            'manifest_path': lambda: models.manifest_path(model),
+            'model_ref': lambda: models.model_ref(model),
+            'installed_state': lambda: models.installed_state(model),
+            'bundled_source': lambda: models.bundled_source(self.pkg, model),
+            'export_model': lambda: models.export_model(model, self.root / 'stage'),
+        }
+        for name, call in calls.items():
+            with self.subTest(call=name), self.assertRaisesRegex(ValueError, 'temporary copy'):
+                call()
+        self.assertFalse(models.is_installed(model))
+        self.assertFalse(models.supports_name(model))
+        self.assertFalse(self.store.exists() and list(self.store.rglob('*')))
+        self.assertFalse((self.root / 'stage').exists())
+
+    def test_every_tag_split_ref_accepts_survives_the_sweep(self):
+        # #982: the refusal and the sweep agree. A manifest under any tag that
+        # split_ref accepts is kept; only the refused shapes would be removed.
+        # The upper-case variants use 'y.' so they don't share a file with a refused
+        # name on a case-insensitive file system (macOS).
+        accepted = ('latest', '3.8b', 'x.partial', 'x.abcdefg.partial', 'x.abcdefghi.partial',
+                    'y.ABCDEFGH.partial', 'x.abc-efgh.partial', 'y.abcdefgh.Partial',
+                    'x.abcdefgh.partial.1', 'x.abcdefgh.partials', 'x.abcdefgh_partial',
+                    'abcdefgh.partial')
+        refused = ('x.abcdefgh.partial', 'a.b.c.abcdefgh.partial', 'x.________.partial',
+                   'X-1.00000000.partial', 'latest.k2x_9q0a.partial', 'x..abcdefgh.partial')
+        manifests = []
+        for tag in accepted:
+            with self.subTest(tag=tag):
+                path = models.manifest_path(f'm:{tag}')
+                manifests.append(self.write(path, b'{"real": "manifest"}'))
+        for tag in refused:
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'temporary copy'):
+                models.split_ref(f'm:{tag}')
+            # What the refusal protects against: the sweep removes a file of that name.
+            self.write(self.library() / 'm' / tag)
+        removed = models.sweep_interrupted_installs()
+        self.assertEqual(sorted(removed), sorted(f'm/{tag} (0 MB)' for tag in refused))
+        for path in manifests:
+            with self.subTest(kept=path.name):
+                self.assertEqual(path.read_bytes(), b'{"real": "manifest"}')
 
 
 class InstallCheckGuardTests(unittest.TestCase):

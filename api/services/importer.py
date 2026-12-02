@@ -462,6 +462,12 @@ def _ollama_reports(model: str) -> bool | None:
         return None
 
 
+# A model tag split_ref() refuses because the startup sweep would take it for an
+# interrupted install's temporary manifest copy (#982); worded on its own (#992).
+_TEMP_TAG = ("tag has the shape of an interrupted install's temporary copy "
+             "(<tag>.<8 characters>.partial)")
+
+
 def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     """Spec §6.3. The embedding model is the one that decides the import.
 
@@ -470,6 +476,7 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
     Absent, bundled       -> install, then verify Ollama actually reports it.
     Absent, unbundled     -> EMBEDDING_MODEL_MISSING.
     Namespaced name       -> ask Ollama; it can't be checked or installed here.
+    Temporary-copy tag    -> the same, worded as such: use another tag (#992).
     The LLM is this instance's answer model; the build model is neither checked
     nor installed (#671).
     """
@@ -493,27 +500,55 @@ def _ensure_models(pkg: Path, manifest: dict) -> list[str]:
             # `user/model` and the like have no path in the store layout that
             # bundles use. Refusing every import over the name would block
             # packages that don't bundle models at all, so defer to Ollama.
+            temp = model_bundle.has_temporary_copy_tag(model)
             reported = _ollama_reports(model)
             if reported:
+                if temp:
+                    notes.append(f"model '{model}' reported by Ollama; its {_TEMP_TAG}, "
+                                 "so its files weren't checked: use another tag for it")
+                    continue
                 notes.append(f"model '{model}' reported by Ollama; a namespaced "
                              "model's files can't be checked, so they weren't")
                 continue
             if reported is None:
                 if not required:
+                    if temp:
+                        notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
+                                     f"reached to confirm it is there; its {_TEMP_TAG}: "
+                                     "use another tag for it")
+                        continue
                     notes.append(f"model '{model}' wasn't checked: Ollama couldn't be "
                                  "reached to confirm it is there")
                     continue
+                if temp:
+                    raise PackageError(
+                        "IMPORT_FAILED",
+                        f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
+                        f"there. Its {_TEMP_TAG}: use another tag for it. Check that the "
+                        f"ollama service is running, then import again.",
+                        {"model": model})
                 raise PackageError(
                     "IMPORT_FAILED",
                     f"Couldn't reach Ollama to confirm the embedding model '{model}' is "
                     f"there. A namespaced model can only be checked through Ollama. "
                     f"Check that the ollama service is running, then import again.",
                     {"model": model})
+            if not required and temp:
+                notes.append(f"model '{model}' is absent; its {_TEMP_TAG}, which can't be "
+                             "installed from a package: use another tag for it before querying")
+                continue
             if not required:
                 notes.append(f"model '{model}' is absent; a namespaced model can't be "
                              "installed from a package, so pull it before querying")
                 continue
             pkg_model = (manifest.get("embedding") or {}).get("model")
+            if temp:
+                raise PackageError(
+                    "EMBEDDING_MODEL_MISSING",
+                    f"This instance does not have the embedding model '{model}'. Its "
+                    f"{_TEMP_TAG}, which can't be installed from a package. Use another "
+                    f"tag for it.",
+                    {"model": model, "package_model": pkg_model, "bundled": bundled})
             raise PackageError(
                 "EMBEDDING_MODEL_MISSING",
                 f"This instance does not have the embedding model '{model}'. It is "

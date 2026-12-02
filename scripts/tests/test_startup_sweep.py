@@ -370,6 +370,10 @@ asyncio.run(run())
         blob = "sha256-" + "ab" * 32
         copy = write(blobs / (blob + ".k2x_9q0a.partial"), size=MB)
         real = write(blobs / blob, text="real blob")
+        # #969: a kill as the manifest is published leaves its copy beside it.
+        model = store / "models" / "manifests" / "registry.ollama.ai" / "library" / "m"
+        manifest = write(model / "latest", text="real manifest")
+        manifest_copy = write(model / "latest.k2x_9q0a.partial")
         script = """
 import asyncio, sys
 from unittest.mock import AsyncMock, patch
@@ -392,8 +396,11 @@ asyncio.run(run())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(copy.exists())
         self.assertEqual(real.read_text(), "real blob")
-        self.assertIn("Removed 1 copy(ies) left in the Ollama model store by an interrupted "
-                      f"model install: {copy.name} (1 MB)", result.stderr)
+        self.assertFalse(manifest_copy.exists())
+        self.assertEqual(manifest.read_text(), "real manifest")
+        self.assertIn("Removed 2 copy(ies) left in the Ollama model store by an interrupted "
+                      f"model install: {copy.name} (1 MB), m/{manifest_copy.name} (0 MB)",
+                      result.stderr)
 
     def test_a_failing_model_install_sweep_is_logged_and_startup_carries_on(self):
         store, _ = self.model_store()
