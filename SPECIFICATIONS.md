@@ -5327,6 +5327,14 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
       skips before it touches the stack, and `llm_split.py` refuses before any request.
       *Evidence: `test_verify_stack.py` `ExternalOllamaNoModelWritesTests` and `LlmSplitExternalSkipTests`;
       `test_external_ollama.py` `LlmSplitRefusalTests`.*
+- [ ] In external-Ollama mode suite 01 skips the two checks of the default-mode memory report, "the recommended
+      minimum defaults to 12.0 GB" and "the memory status agrees with the reported allocation", each with a reason
+      starting "external-Ollama mode:", and checks instead that `/health/details` reports memory `external` with no
+      allocation or recommendation (#673); the override checks still run (the override exceeds the allocation, and
+      a recommendation above it reports `below_recommended` with a note), on the API container's own memory report
+      (#981).
+      *Evidence: `01_infrastructure.sh`; `test_verify_stack.py` `ExternalOllamaContainerOnlySkipTests`
+      `test_01_memory_checks`.*
 - [ ] End to end on a native Ollama: no ollama service runs, ingest completes (Weaviate reaches the host's Ollama),
       a reindex completes, and outside `RAG_SKIP_SLOW` `hnsw` and `semantic` questions answer with citations.
       *Evidence: suite 26 in a `stack.sh run --external-ollama` (macOS) and the CI job `external-ollama` (Linux,
