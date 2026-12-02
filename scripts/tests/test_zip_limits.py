@@ -699,7 +699,7 @@ class CountedEntriesTests(unittest.TestCase):
 
 class DeclaredCountRefusalTests(Harness):
     """A ZIP that declares more than the cap is refused before zipfile opens
-    it (#928), and so is one whose declared total understates it, on the
+    it (#928), and so is one whose declared entry count understates it, on the
     directory's own headers (#947)."""
 
     def opening(self):
