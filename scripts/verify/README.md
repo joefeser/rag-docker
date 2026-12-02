@@ -404,6 +404,15 @@ recommended minimum, and the status against the allocation) skip there too, sinc
 override checks still run, with the allocation taken from the API container's own report (#981). The rest of each
 suite runs.
 
+How the project's evaluations use it (#954, CLAUDE.md "Verification"): the rag-pr-review tests reviewer's per-PR
+full run is `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama all`, against a test-only native Ollama on
+127.0.0.1:11500 with its own model folder, never the shared one on 11434. A PR that changes anything under `ollama/`,
+a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py`,
+`api/services/ollama_startup.py` or a check that skips in external-Ollama mode (above) gets a container-mode full run
+instead, and so does any PR in doubt. One full container-mode `stack.sh run` on `develop` before each release covers
+the skipped checks and the LLM checks CI skips. The trial on macOS (develop bc29b49) took 65m49s in external-Ollama
+mode with every suite passing, against 73m11s for #949's container-mode run.
+
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
