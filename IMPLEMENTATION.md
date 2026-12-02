@@ -25110,8 +25110,8 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",
-    "react-router-dom": "^7.18.5",
-    "recharts": "^3.10.1",
+    "react-router-dom": "^7.18.7",
+    "recharts": "^3.11.1",
     "remark-gfm": "^4.0.0"
   },
   "devDependencies": {
@@ -25120,7 +25120,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "postcss": "^8.5.32",
+    "postcss": "^8.5.33",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
