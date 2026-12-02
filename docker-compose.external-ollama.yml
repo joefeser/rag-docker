@@ -15,7 +15,8 @@
 #   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
 #   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
 #   reindex keeps working; moving between the modes needs only a
-#   `docker compose down` without this file first (volumes kept; README step 7);
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
 # - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
 #   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
 #   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
