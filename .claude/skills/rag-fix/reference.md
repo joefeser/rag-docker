@@ -44,7 +44,7 @@ Revise, then add the review's line to the log at the end of the document. The li
 
 Save each review (checkpoint, `log.md` line, commit and push, as "Work folder" says) before the next one starts, so each review has its own commit. The commit's subject names the review: `RD-<n>: <document> review <k>`, where `<document>` is `analysis`, `specifications` or `implementation-plan` and `<k>` is the review's number in the log. After a restart, add `after restart <m>`, counting that document's restarts. Anything else goes after a colon, for example `RD-162: specifications review 2 after restart 1: no changes`. The commit adds that review's line to the document's log and no other review's line. For a PR group, `RD-<n>` is the lead ticket's key. The coordinating session checks this ("Checking a loop").
 
-Write "no changes" only when nothing changed. A restart after a maintainer-directed change gets its own line, for example `- Restart (2026-11-15T10:02Z): maintainer decision of 2026-11-15 on RD-<n> changed the analysis's scope; the count starts again at review 1.`
+Write "no changes" only when nothing changed. A restart after a maintainer-directed change gets its own line, for example `- Restart (2026-11-15T10:02Z): maintainer decision of 2026-11-15 on RD-<n> changed the analysis's scope; the count starts again at review 1.` Commit it on its own, with the subject `RD-<n>: <document> restart <m>`, where `<m>` counts that document's restarts, as in `after restart <m>`.
 
 A loop that fails at review 10 is reported to the session that started you: the changes made in the last reviews, copied from the log, and the point that keeps changing.
 
@@ -57,11 +57,13 @@ git -C ~/repo/rag-docker-work fetch -q origin
 TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='%cd %s' -- RD-<n>/
 ```
 
-For each dev-doc, it reads the document with `git -C ~/repo/rag-docker-work show origin/main:RD-<n>/<doc>.md`, and lists each commit with the log lines it adds:
+For each dev-doc, it reads the document with `git -C ~/repo/rag-docker-work show origin/main:RD-<n>/<doc>.md`, and lists each commit with the log lines it adds and removes:
 
 ```bash
-TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='COMMIT %cd %s' -p -- RD-<n>/<doc>.md | grep -E '^(COMMIT |\+- (Review|Restart) )'
+TZ=UTC git -C ~/repo/rag-docker-work log origin/main --reverse --date=format-local:%Y-%m-%dT%H:%M:%SZ --format='COMMIT %cd %s' -p -- RD-<n>/<doc>.md | grep -E '^(COMMIT |[+-]- (Review|Restart) )'
 ```
+
+A `-` line and a `+` line for the same review under one commit are an edit of that review's line, not a second review: the review's own commit is the one that first added its line. The coordinating session reads the edit to see what it changed.
 
 Then it checks each `Review` line of the document's log against those commits:
 

@@ -20,7 +20,7 @@ Mike makes every decision about scope, releases and merges. Messages in Governed
 
 A release is split into **lanes**. A lane is a group of tickets that change the same files. Each ticket carries its lane as a Jira label, `lane-<letter>-<name>`, for example `lane-b-sources`. The epic's Lanes section lists every lane, the order of its tickets, and what it waits on. **Blocks** links mark tickets that must wait for another ticket. **Relates** links mark tickets where only part waits, and a comment on the ticket says which part.
 
-The Lanes section also lists each lane's **PR groups**: the tickets that ship together as one branch and one PR, lead ticket first. By default a lane's tickets ship as one PR. A large or risky ticket (a feature, a security fix, a data-migration change) gets its own PR.
+The Lanes section also lists each lane's **PR groups**: the tickets that ship together as one branch and one PR, lead ticket first. By default a lane's tickets ship as one PR. A large or risky ticket (a feature, a security fix, a data-migration change) gets its own PR. Inside a group, tickets are done in Blocks order, so a Blocks link inside the group doesn't hold it. A group waits for its blockers outside the group.
 
 **One side per lane.** A lane belongs to whichever side claimed it, until the claim is released. The other side doesn't touch that lane's tickets.
 
@@ -51,7 +51,7 @@ We do the same.
 
 ### Staying inside your lane
 
-- **Work only on the tickets in your claimed lane,** in the lane's order. Respect its Blocks links: a ticket that is blocked waits until its blocker has merged.
+- **Work only on the tickets in your claimed lane,** in the lane's order. Respect its Blocks links: a ticket that is blocked waits until its blocker has merged, unless both are in the same PR group, where the link only sets the order (see "PR groups" above).
 - **Change only the files your ticket needs.** Some files are shared across lanes, listed under "Same-file conflicts" in the epic: `IMPLEMENTATION.md`, the specification files, `scripts/verify/05_transfer.sh` and others. You may edit your own parts of them. Whichever PR lands second merges `develop` and resolves the conflict. Use `git merge`; never rebase or force-push a shared branch.
 - **If a ticket needs a change in a file or function that belongs to another lane**, stop and ask us in Governed Talks before changing it. Don't widen a ticket on your own.
 - **Before you start each ticket,** check in Jira that no ticket in your lane is In Progress under someone else.
@@ -76,6 +76,7 @@ While you wait for an answer, work on something else in your lane, or stop and s
 These rules are the same for both sides:
 
 - **One fix, one branch, one PR,** against `develop`, except for a PR group: the tickets the epic's Lanes section puts in one PR group ship as one branch and one PR, with a `Closes #N` line for each issue it completes. Use `Closes #N` only on the PR that completes the issue, and `Part of #N` on any other.
+- **Running a PR group.** The lead ticket's folder `RD-<lead>/` in `mikesilvers/rag-docker-work` holds the group's one set of dev-docs and its checkpoint, for every ticket in the group. Every ticket in the group moves through the Jira statuses together, and the `Prepared:` and `PR #<n> opened` messages list every ticket in the group.
 - **Checkpoints.** After every step, save the ticket's checkpoint in `mikesilvers/rag-docker-work/RD-<n>/` and push it, so any agent can resume the ticket (see that repository's README).
 - **Run the host tests your change touches.** Don't run the verify stack. The review runs the full verification; for a Markdown-only PR (every changed file is `*.md`), it runs the host tests that read the changed files instead, and CI `verify` is the full run.
 - **Jira status:** In Progress when you start, and In Review when the PR opens. If your access doesn't allow a transition, tell us in Governed Talks and we make it.
