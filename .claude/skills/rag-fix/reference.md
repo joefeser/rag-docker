@@ -67,7 +67,7 @@ A `-` line and a `+` line for the same review under one commit are an edit of th
 
 Then it checks each `Review` line of the document's log against those commits:
 
-- every review has its own commit: one whose subject names that document and that review, with its restart ("A real review"), and which adds that review's line and no other review's line;
+- every review has its own commit: one whose subject names that document and that review, with its restart ("A real review"), and which adds that review's line and no other review's line, apart from an edit pair (above);
 - no log line's time is later than its commit's time (the line's minute may equal the commit's);
 - every log line names the sources it re-read.
 
