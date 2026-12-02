@@ -45,14 +45,14 @@ A Markdown file that the stack builds, starts or serves (for example `api/templa
 
 ## Choosing the mode (full and patch-only paths)
 
-The full run is in one of two modes (maintainer decision, 2026-12-01, #954). Decide it from the same `$files` list as the path:
+The full run is in one of two modes (maintainer decision, 2026-12-01, #954). Decide it from whether the PR is cross-repository and from the same `$files` list as the path:
 
-- **Container mode,** the default `stack.sh run`, when the PR changes anything under `ollama/`, a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py` or `api/services/ollama_startup.py`, or a check that skips in external-Ollama mode: the "external-Ollama mode:" skips in `01_infrastructure`, `05_transfer` and `23_llm_split`, listed in `scripts/verify/README.md` (external-Ollama section), with their helpers. **When in doubt, container mode.**
+- **Container mode,** the default `stack.sh run`, for every cross-repository PR, whatever it changes (`gh pr view <N> --json isCrossRepository` is `true`; maintainer decision, 2026-12-02, #1001): decide that first, since the selector below reads only the file list. Container mode also when the PR changes anything under `ollama/`, a `docker-compose*.yml` file, `install-offline.sh`, `package-offline.sh`, `api/services/model_bundle.py`, `api/services/ollama_startup.py` or `proxy/ollama-relay.conf.template` (in external-Ollama mode the relay's config is the only thing that keeps it on the test-only Ollama and refuses model management, #972, and `stack.sh`'s guard doesn't check it), or a check that skips in external-Ollama mode: the "external-Ollama mode:" skips in `01_infrastructure`, `05_transfer` and `23_llm_split`, listed in `scripts/verify/README.md` (external-Ollama section), with their helpers. **When in doubt, container mode.**
 - **External-Ollama mode** otherwise, against the test-only native Ollama on 127.0.0.1:11500 ("Machine setup" in `reference.md`). Never the shared native Ollama on 127.0.0.1:11434.
 
 ```bash
 if [ -z "$files" ]; then echo "container mode: no file list"
-elif printf '%s\n' "$files" | grep -E '^(ollama/|install-offline\.sh$|package-offline\.sh$|api/services/model_bundle\.py$|api/services/ollama_startup\.py$)|(^|/)docker-compose[^/]*\.yml$'; then echo "container mode: the paths above"
+elif printf '%s\n' "$files" | grep -E '^(ollama/|install-offline\.sh$|package-offline\.sh$|api/services/model_bundle\.py$|api/services/ollama_startup\.py$|proxy/ollama-relay\.conf\.template$)|(^|/)docker-compose[^/]*\.yml$'; then echo "container mode: the paths above"
 else
   printf '%s\n' "$files" | grep -E '^scripts/verify/(01_infrastructure\.sh|05_transfer\.sh|23_llm_split\.sh|service_inventory\.py|model_integrity\.py|llm_split\.py)$|^scripts/tests/test_llm_split\.py$' \
     && echo "read these diffs: a change to a check that skips in external-Ollama mode means container mode"
@@ -65,7 +65,7 @@ The run commands, from the main checkout (`<main>`), with "Machine setup" in `re
 - Container mode: `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged [suites]`.
 - External-Ollama mode: `RAG_VERIFY_OLLAMA_PORT=11500 bash <main>/scripts/verify/stack.sh run --external-ollama --checkout <bundle>/merged <all | suites>`: `all` for the full run, suite names for the other runs. Set `RAG_VERIFY_OLLAMA_PORT=11500` in every external command: only `--external-ollama all` refuses the default 11434, so a run with suite names would otherwise use the shared Ollama.
 
-Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the mode of the previous evaluation's full run. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
+Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's base run, a flaky re-run and the base run after it. A patch-only re-evaluation uses the mode of the previous evaluation's full run, or container mode when the patch itself changes a file that the rules above send to container mode (run the selector on the patch's own file list), so a patched check that skips in external-Ollama mode runs. The telemetry run of a collector pin change stays as step 4 gives it: `stack.sh` can't combine `--telemetry` with `--external-ollama`. The fast path runs no `stack.sh`, so it has no mode.
 
 ## The fast path (Markdown-only PRs)
 
@@ -79,7 +79,7 @@ Every `stack.sh run` of one evaluation uses its mode: the full run, a bug fix's 
 
 The previous evaluation already ran the full suite on this PR, and the new head adds only the tests reviewer's ready patch from it. So:
 
-- **No full run.** Run the host tests the patch touches, found as on the fast path, and only the `stack.sh` suites the patch touches, in the previous full run's mode ("Choosing the mode"): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form, with "Machine setup" from `reference.md` and "Waiting for long runs" below, as for any run.
+- **No full run.** Run the host tests the patch touches, found as on the fast path, and only the `stack.sh` suites the patch touches, in the mode "Choosing the mode" gives a patch-only re-evaluation (the previous full run's mode, or container mode when the patch changes a container-mode file): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form, with "Machine setup" from `reference.md` and "Waiting for long runs" below, as for any run.
 - **A suite is touched** when the patch changes its suite file, or a script or helper the suite runs (the list in "Flaky failures" step 1, and `scripts/verify/README.md`). A patch that changes a file every check depends on (the same step's list: the compose files, any `Dockerfile`, dependency files, API startup and settings, and the shared verify files) touches every suite: run the full suite.
 - **The verify record** is the previous evaluation's full run (link its recap) plus these runs.
 - Score any failure as "Flaky failures" says. Map the patch's considerations to tests as in steps 1–2; earlier considerations the patch doesn't touch keep their results from the previous recap.
@@ -99,7 +99,7 @@ The previous evaluation already ran the full suite on this PR, and the new head 
      3. Besides the full run, run `bash <main>/scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 15`.
 
      A failed or impossible registry check means no telemetry run and a High finding. The harness stays offline: it makes no registry lookup itself ("Evaluating a collector pin change" in `scripts/verify/README.md`).
-   - For a bug fix, run the new tests on the base as well, to show they fail there. The base is `develop` at the develop SHA the coordinator gave you: `git worktree add --detach <bundle>/base <develop-sha>`, then `stack.sh run --checkout <bundle>/base [suites]`, in the evaluation's mode ("Choosing the mode"). Every run starts on fresh volumes, so the base never runs on state the PR's code wrote (#78). **Cost per evaluation:** each base run adds one build and start of the verify project and one teardown to the suite's own time (about 19 minutes full, 8 minutes with `RAG_SKIP_SLOW=1`). Measured for #152 with cached images: about 40 seconds to start, including the sha256 check of the model copy (the first `up` on a machine also copies the models, about 20 seconds more), and about 5 seconds to tear down.
+   - For a bug fix, run the new tests on the base as well, to show they fail there. The base is `develop` at the develop SHA the coordinator gave you: `git worktree add --detach <bundle>/base <develop-sha>`, then `stack.sh run --checkout <bundle>/base [suites]`, in the evaluation's mode ("Choosing the mode"). In external-Ollama mode, use the external command from "Choosing the mode" on `<bundle>/base`, with the suites' names or `all`, never with none: `--external-ollama` with no suite names runs only `26_external_ollama`, without an error. Every run starts on fresh volumes, so the base never runs on state the PR's code wrote (#78). **Cost per evaluation:** each base run adds one build and start of the verify project and one teardown to the suite's own time (about 19 minutes full, 8 minutes with `RAG_SKIP_SLOW=1`). Measured for #152 with cached images: about 40 seconds to start, including the sha256 check of the model copy (the first `up` on a machine also copies the models, about 20 seconds more), and about 5 seconds to tear down.
    - A check that fails may be re-run once; see "Flaky failures" below.
    - Wait for long runs as "Waiting for long runs" below says.
    - The PR's own changes to the harness (`scripts/verify/stack.sh`, `scripts/verify/lock.sh`, `docker-compose.verify.yml`) don't run here: list each as a consideration with the result `➖ not testable in the evaluation (trusted harness)`. The maintainer may run the PR's copy after review.
@@ -186,7 +186,7 @@ On the full path:
 
 ```markdown
 ### Verify record
-Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `RAG_SKIP_SLOW`, no suite filter<; for container mode: the changed file or skipped check that chose it>) on the evaluated commit `<evaluated-sha7>` (`<reviewed-sha7>` merged with `develop` at `<develop-sha7>`): <passed | failed: <suites>>, `stack.sh exit=<code>`. Per-suite results: the Runs table below.
+Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `RAG_SKIP_SLOW`, no suite filter<; for container mode: the changed file or skipped check that chose it, or "cross-repository PR">) on the evaluated commit `<evaluated-sha7>` (`<reviewed-sha7>` merged with `develop` at `<develop-sha7>`): <passed | failed: <suites>>, `stack.sh exit=<code>`. Per-suite results: the Runs table below.
 
 ### Test coverage
 | # | Consideration | Test | Result |
