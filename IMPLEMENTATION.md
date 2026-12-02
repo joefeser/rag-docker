@@ -443,7 +443,8 @@ services:
 #   is now the ollama-relay below: OLLAMA_HOST and every collection's stored
 #   vectorizer endpoint stay http://ollama:11434, so nothing is migrated and
 #   reindex keeps working; moving between the modes needs only a
-#   `docker compose down` without this file first (volumes kept; README step 7);
+#   `docker compose down` of the running mode first, with the files it was
+#   started with (volumes kept; README steps 7 and 8);
 # - ollama-relay (nginx, the proxy's image) answers as ollama on the compose
 #   network and forwards only the endpoints rag-docker calls (SPECIFICATIONS.md
 #   §2.7) to the host as host.docker.internal, through host-gateway (#966); any
@@ -53225,10 +53226,11 @@ Weaviate's text2vec-ollama embeds documents (and `semantic`/`hybrid` questions)
 through Ollama's `/api/embed`, which returns unit-length vectors; the API embeds
 `hnsw`/`flat` questions itself. This first reports, for one text, the norms of
 Ollama's `/api/embeddings` and `/api/embed` vectors and their cosine (step 1 of
-#936, on the verify project's Ollama), and fails only if `/api/embed`'s vector
-isn't unit length. Then it creates an owned `dot` collection (flat index) and an
-owned `l2-squared` collection (hnsw index), each with its own three fixtures,
-embedded by Weaviate, and checks that:
+#936, on the verify project's Ollama; in external-Ollama mode the relay refuses
+`/api/embeddings`, #972, and only `/api/embed`'s norm is shown), and fails only
+if `/api/embed`'s vector isn't unit length. Then it creates an owned `dot`
+collection (flat index) and an owned `l2-squared` collection (hnsw index), each
+with its own three fixtures, embedded by Weaviate, and checks that:
 
 - the vector the API makes for a fixture's text matches the one Weaviate stored
   for a probe object holding only that text (deleted before the questions);

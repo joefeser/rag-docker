@@ -4585,10 +4585,11 @@ now lives once, in `api/services/ingest_config.py`.
 - [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an
       `l2-squared` collection each return their own fixture first, with the `semantic` mode's scores.
       *Evidence: `query_embedding.py` in suite 03, every run: Ollama's `/api/embeddings` and `/api/embed` norms for
-      one text (reported), `/api/embed` unit length, the API's vector for a fixture's document string
-      (`content <text>`, the string Weaviate embeds, property name first) equal to the one Weaviate stored for it (a
-      question is embedded bare, as Weaviate's own `near_text` does), and in each collection the expected first
-      citation and the `semantic` scores in the `hnsw` and `flat` modes.*
+      one text (reported; in external-Ollama mode the relay refuses `/api/embeddings`, #972, and only `/api/embed`'s
+      norm is shown), `/api/embed` unit length, the API's vector for a fixture's document string (`content <text>`,
+      the string Weaviate embeds, property name first) equal to the one Weaviate stored for it (a question is
+      embedded bare, as Weaviate's own `near_text` does), and in each collection the expected first citation and the
+      `semantic` scores in the `hnsw` and `flat` modes.*
 - [x] `response_format: "end_user"` produces shorter, plainer answers than `"engineer"` for the same question.
       *Four paired trials: end_user shorter in 4/4, mean 652 vs 907 chars. Brevity
       was originally not instructed, so the margin was only a tendency, and
