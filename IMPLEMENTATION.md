@@ -13199,6 +13199,16 @@ def listing_fields(manifest: dict) -> dict:
     return fields
 
 
+# Header records (#908): what tarfile reads for one member beyond its own 512-byte
+# header block, before it hands the member over: GNU long-name and long-link
+# records, PAX extended and global headers, old GNU sparse extension blocks and a
+# PAX 1.0 sparse map. tarfile reads each whole, whatever size it declares, so they
+# are bounded as they are read: per member, and over the whole package at twice
+# the about 1 KiB the writer uses per member (one PAX header for its mtime).
+HEADER_RECORDS_MAX_BYTES = 64 * 1024
+HEADER_RECORDS_PER_ENTRY = 2 * 1024
+
+
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
     """Refuse a link, anything but a file or directory, a path outside dest, an absolute
     path, a path with a `..` component, a negative size, or a sparse file.
@@ -13293,14 +13303,21 @@ class _Budget:
     A member's header size is added to a running total; for a member that isn't
     sparse (sparse files are refused) it is exactly what extraction writes, so
     the total bounds what is written. Equal to a cap is within it.
+
+    The header records tarfile reads for a member (#908) are checked before
+    each read, against HEADER_RECORDS_MAX_BYTES for the member and against
+    HEADER_RECORDS_PER_ENTRY for each entry the member cap allows for the
+    package, so neither a single record nor many small ones read more than that.
     """
 
     def __init__(self, archive_name: str):
         self.archive_name = archive_name
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
+        self.max_header_bytes = HEADER_RECORDS_PER_ENTRY * self.max_members
         self.members = 0
         self.size = 0
+        self.header_bytes = 0
         # The work directory. Every folder added later has been counted, so the
         # tree holds no more than the cap's entries.
         self._root = _Folder()
@@ -13356,6 +13373,94 @@ class _Budget:
                 f"(MAX_PACKAGE_EXPANDED_BYTES), so nothing from it was imported.",
                 {"limit": self.max_bytes, "member": member.name})
 
+    def check_headers(self, records: int | None) -> None:
+        """Refuse a read that would take a member's header records to `records` bytes.
+
+        None is a read with no bound, which would read to the end of the archive.
+        """
+        if records is None or records > HEADER_RECORDS_MAX_BYTES:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"Package contains an entry with more than {HEADER_RECORDS_MAX_BYTES:,} bytes "
+                f"of archive header records (long names, PAX records or a sparse map), which "
+                f"is not allowed.",
+                {"limit": HEADER_RECORDS_MAX_BYTES})
+        if self.header_bytes + records > self.max_header_bytes:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"'{self.archive_name}' has more than {self.max_header_bytes:,} bytes of archive "
+                f"header records ({HEADER_RECORDS_PER_ENTRY:,} for each entry "
+                f"MAX_PACKAGE_MEMBERS allows), so nothing from it was imported.",
+                {"limit": self.max_header_bytes})
+
+    def add_headers(self, records: int) -> None:
+        """Add a member's header records, once they are read, to the package's total."""
+        self.header_bytes += records
+
+
+class _HeaderReader:
+    """Stands in for a TarFile's file object while one member's header is read (#908).
+
+    Every read is checked against the budget before it is made, so a header
+    record over a bound is refused unread. The member's own header block is
+    the first BLOCKSIZE bytes; everything after it is header records.
+    """
+
+    def __init__(self, raw: Any, budget: _Budget):
+        self._raw = raw
+        self._budget = budget
+        self.taken = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            self._budget.check_headers(None)
+        else:
+            self._budget.check_headers(max(0, self.taken + size - tarfile.BLOCKSIZE))
+        data = self._raw.read(size)
+        self.taken += len(data)
+        return data
+
+    def records(self) -> int:
+        return max(0, self.taken - tarfile.BLOCKSIZE)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
+def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
+    """A TarInfo class that reads each member's header through a _HeaderReader (#908).
+
+    Passed as `tarinfo=` to tarfile.open, whose TarFile calls its public
+    `fromtarfile` once for each member; no private tarfile method is replaced.
+    A global PAX header is refused: tarfile keeps its records for the rest of
+    the archive and copies them into every later member. Each member's parsed
+    PAX records are dropped once read: tarfile has applied them to the
+    member's fields, and import reads nothing else from them.
+    """
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        @classmethod
+        def fromtarfile(cls, tar: tarfile.TarFile) -> tarfile.TarInfo:
+            if isinstance(tar.fileobj, _HeaderReader):
+                return super().fromtarfile(tar)
+            raw = tar.fileobj
+            reader = _HeaderReader(raw, budget)
+            tar.fileobj = reader
+            try:
+                member = super().fromtarfile(tar)
+            finally:
+                tar.fileobj = raw
+            budget.add_headers(reader.records())
+            if tar.pax_headers:
+                raise PackageError(
+                    "PACKAGE_UNREADABLE",
+                    "Package contains a global PAX header, which is not allowed.",
+                    {"member": member.name})
+            member.pax_headers = {}
+            return member
+
+    return BoundedTarInfo
+
 
 def _admit(member: tarfile.TarInfo, dest: Path, root: Path, budget: _Budget) -> None:
     """Count the member, check it, count its new folders, then add its size.
@@ -13368,7 +13473,7 @@ def _admit(member: tarfile.TarInfo, dest: Path, root: Path, budget: _Budget) -> 
     budget.add(member)
 
 
-def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
+def _safe_extract(tar: tarfile.TarFile, dest: Path, budget: _Budget) -> None:
     """Extract, refusing a package over the caps or any member that would land outside dest.
 
     A package is a file someone was handed, so it is untrusted input. Python
@@ -13376,25 +13481,25 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path, name: str) -> None:
     on 3.11 and makes the refusal auditable. Headers are read one at a time and
     each is checked as it is read, so a refusal stops reading there, holds at
     most twice the member cap's worth of headers, and leaves dest empty (#317,
-    #599).
+    #599). `tar` was opened with `_bounded_tarinfo(budget)`, so each header's
+    records were bounded as they were read (#908).
     """
     root = dest.resolve()
-    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
     tar.extractall(dest)
 
 
-def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, name: str) -> None:
+def _safe_extract_stream(tar: tarfile.TarFile, dest: Path, budget: _Budget) -> None:
     """The same checks for a tar read as a stream, one member at a time (#27).
 
     A stream can't be read twice, so each member is checked, and counted
     against the caps (#317), just before it is extracted. A refusal part-way
     leaves only the job's own work directory holding the members before it,
-    within the caps, and the job removes that directory.
+    within the caps, and the job removes that directory. As for `_safe_extract`,
+    the header records were bounded as they were read (#908).
     """
     root = dest.resolve()
-    budget = _Budget(name)
     for member in tar:
         _admit(member, dest, root, budget)
         tar.extract(member, dest)
@@ -13419,8 +13524,10 @@ def _extract_encrypted(archive: Path, dest: Path, passphrase: str | None,
                 decryptor = age_stream.open_decrypt(fh, identity=identity)
             else:
                 decryptor = age_stream.open_decrypt(fh, passphrase)
-            with tarfile.open(fileobj=decryptor, mode="r|gz") as tar:
-                _safe_extract_stream(tar, dest, archive.name)
+            budget = _Budget(archive.name)
+            with tarfile.open(fileobj=decryptor, mode="r|gz",
+                              tarinfo=_bounded_tarinfo(budget)) as tar:
+                _safe_extract_stream(tar, dest, budget)
             # tarfile stops at the end-of-archive blocks; the final chunk, and
             # anything after it, still has to be authenticated.
             decryptor.drain()
@@ -13456,8 +13563,9 @@ def open_package(archive: Path, dest: Path, passphrase: str | None = None,
             _extract_encrypted(archive, dest, None if identity is not None else passphrase or "",
                                identity)
         else:
-            with tarfile.open(archive, "r:gz") as tar:
-                _safe_extract(tar, dest, archive.name)
+            budget = _Budget(archive.name)
+            with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(budget)) as tar:
+                _safe_extract(tar, dest, budget)
     except PackageError:
         raise
     # os.makedirs recurses once per missing folder, so a path that needs about
@@ -31875,8 +31983,15 @@ recursion limit allows is refused `PACKAGE_UNREADABLE`, not `IMPORT_FAILED` (#59
 refusal extracts nothing and reads no header past the refusing entry, a `.tar.gz.age` refusal
 leaves at most the cap's bytes, and through `importer._run` each refusal, for both package kinds,
 fails the job with no collection created and no work directory left, a `.tar.gz.age` refused
-after members were extracted included. It also checks the code defaults (16 GiB, 100,000) and
-that a cap below 1 stops the settings (#599). The suite then
+after members were extracted included. It also checks (#908) that a GNU long-name or PAX
+record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU `S` or PAX 1.0
+sparse map over that bound are refused `PACKAGE_UNREADABLE` before they are read, with nothing
+extracted from a `.tar.gz`; that header records exactly at the bound, for a member and for the
+package, open, and that a package the writer writes at the member cap opens; that header records
+over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
+header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
+keep their names but not their parsed PAX records. It also checks the code defaults (16 GiB,
+100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
 checks that a missing, `null` or unknown `on_conflict` is 422 `INVALID_PARAMETER`, a second
