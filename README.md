@@ -1316,11 +1316,13 @@ version](#updating-to-a-newer-version). Your data is kept: there is no schema or
 migration change, and the collections, accounts, retained sources and models are
 read as they are.
 
-- **New settings** (#940). `OLLAMA_NUM_CTX` (default `2048`), `OLLAMA_KEEP_ALIVE`
-  (default `5m`) and `RAG_EXTERNAL_OLLAMA` (default `false`), in
-  `docker-compose.yml`. The defaults keep 1.3.1's results. An invalid value stops
-  the API with a `Settings refused:` line in `docker compose logs api`; the
-  accepted values are in [Configuration](#configuration).
+- **New settings** (#940). `OLLAMA_NUM_CTX` (default `2048`) and
+  `OLLAMA_KEEP_ALIVE` (default `5m`), in `docker-compose.yml`, and
+  `RAG_EXTERNAL_OLLAMA` (default `false`), set `true` only by
+  `docker-compose.external-ollama.yml`. The defaults keep 1.3.1's results. An
+  invalid value stops the API with a `Settings refused:` line in
+  `docker compose logs api`; the accepted values are in
+  [Configuration](#configuration).
 - **External (native) Ollama, opt-in** (#940). The contained Ollama stays the
   default, and nothing changes unless you add the
   `docker-compose.external-ollama.yml` overlay. See [External Ollama
@@ -1332,7 +1334,9 @@ read as they are.
 - **An unreadable source index is refused** (#878). A retained-source
   `index.json` that can't be read is no longer treated as empty: the tuning
   options (`GET /tune/{collection}`) and a re-chunk answer
-  `409 SOURCE_INDEX_INVALID`.
+  `409 SOURCE_INDEX_INVALID`, and an export of that collection fails, where
+  1.3.1 exported it without its retained sources. An ingest still completes,
+  but doesn't save its file as a retained source.
 - **Export digests** (#904). `chunks.jsonl` lines are written with sorted keys,
   so two exports of the same chunks write the same `chunks.jsonl`. Its digest in
   `manifest.json`, and so the package's `<id8>`, differs from a 1.3.1 export of
