@@ -198,14 +198,14 @@ These rules are for the session that runs the release: it starts the fix agents 
 Use this when the maintainer says the release has shipped, or asks to mark its version released.
 
 1. Find the release's version as in "Inputs", and read its state with `getJiraProjectVersions`.
-2. If it is already released, say so and stop.
+2. If it is already released, say so. Then, if its release epic is still open (the epic's status, read in "Inputs", isn't Done), skip steps 3 to 8, step 4 included, and go on to step 9; otherwise stop.
 3. Otherwise tell the maintainer the version's name, id and state, and ask with one AskUserQuestion whether to mark it released.
 4. Everything below runs only on a yes, under the approval rule of step 10.
 5. **Ship date.** The version's release date is the ship date the maintainer gives. If they haven't given one in this session, ask for it (`yyyy-mm-dd`) with one AskUserQuestion. Never guess it.
 6. **Unfinished tickets.** Before releasing, list every ticket on the version that isn't Done ("Fix Versions" in `reference.md`), paged and counted. For each one, ask the maintainer where it goes, one ticket at a time with AskUserQuestion, and move it as answered: change the four together as in step 12.
 7. **Release.** Then mark the version released with its release date set to the ship date ("Fix Versions" in `reference.md`). Never pass `moveUnfixedIssuesTo`.
 8. Re-read the version and report whether it is released and its release date.
-9. **Close the epic.** Once step 8 shows the version released, list the release epic's children that aren't Done ("Fix Versions" in `reference.md`), paged and counted. This step needs no go-ahead of its own: the yes of step 3 covers it.
+9. **Close the epic.** Once step 8 shows the version released, or step 1 did when you came from step 2, list the release epic's children that aren't Done ("Fix Versions" in `reference.md`), paged and counted. This step needs no go-ahead of its own: the yes of step 3 covers it, or, when you came from step 2, the maintainer's request that started "After the release ships".
    - **None left:** add a dated comment on the epic naming the release, its `develop` → `main` release PR, the PR's merge commit and the release tag, then move the epic to Done ("Fix Versions" in `reference.md`). If you can't find the release PR, its merge commit or the tag, ask the maintainer. Don't guess.
    - **Any left:** don't close the epic. List those tickets (key, summary, status) for the maintainer, ask with one AskUserQuestion how to proceed, and change nothing on the epic until they answer.
 
