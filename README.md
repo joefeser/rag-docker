@@ -6,6 +6,8 @@ A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Uplo
 
 For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
 
+For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.md). For what is planned next, see [ROADMAP.md](ROADMAP.md).
+
 ## What's included
 
 | Component | Technology | Purpose |
