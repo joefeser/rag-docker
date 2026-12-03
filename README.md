@@ -1309,6 +1309,57 @@ it ([Encrypting a package](#encrypting-a-package)).
 - **Packages exported before 1.3.1** import as before: an unencrypted `.tar.gz`
   with no secret, a passphrase `.tar.gz.age` with its passphrase.
 
+### Upgrading to 1.4.0: new settings, optional native Ollama
+
+Update from 1.3.1 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept: there is no schema or
+migration change, and the collections, accounts, retained sources and models are
+read as they are.
+
+- **New settings** (#940). `OLLAMA_NUM_CTX` (default `2048`) and
+  `OLLAMA_KEEP_ALIVE` (default `5m`), in `docker-compose.yml`, and
+  `RAG_EXTERNAL_OLLAMA` (default `false`), set `true` only by
+  `docker-compose.external-ollama.yml`. The defaults keep 1.3.1's results. An
+  invalid value stops the API with a `Settings refused:` line in
+  `docker compose logs api`; the accepted values are in
+  [Configuration](#configuration).
+- **External (native) Ollama, opt-in** (#940). The contained Ollama stays the
+  default, and nothing changes unless you add the
+  `docker-compose.external-ollama.yml` overlay. See [External Ollama
+  (native)](#external-ollama-native).
+- **Larger JSON Lines files** (#891). A JSON Lines file may hold up to
+  10,000,000 lines (was 1,000,000), and a `.jsonl.gz` may decompress to up to
+  2 GiB (was 512 MB). `.json` files keep their limits; the corpus preparation
+  rules in [2. Ingest documents](#2-ingest-documents) give them all.
+- **An unreadable source index is refused** (#878). A retained-source
+  `index.json` that can't be read is no longer treated as empty: the tuning
+  options (`GET /tune/{collection}`) and a re-chunk answer
+  `409 SOURCE_INDEX_INVALID`, and an export of that collection fails, where
+  1.3.1 exported it without its retained sources. An ingest still completes,
+  but doesn't save its file as a retained source.
+- **Export digests** (#904). `chunks.jsonl` lines are written with sorted keys,
+  so two exports of the same chunks write the same `chunks.jsonl`. Its digest in
+  `manifest.json`, and so the package's `<id8>`, differs from a 1.3.1 export of
+  the same data. Packages exported by 1.3.1 import as before.
+- **Exact model tags in the health check** (#940). A model counts as present
+  only when Ollama lists its exact `name:tag` (a name without a tag means
+  `:latest`); 1.3.1 accepted any tag of the name. While one is missing,
+  `/api/health` answers 503, and the API logs an `Ollama model missing:
+  <name:tag>` line with the `ollama pull` command at start ([Health
+  check](#health-check)).
+- **`install-offline.sh` fails after 5 minutes** (#933). If not every service
+  is running by then, it exits 1 with `ERROR: only <R> of <N> services are
+  running after 5 minutes.`, where 1.3.1 carried on ([Option B — offline
+  bundle](#option-b--offline-bundle-target-has-no-internet)).
+- **Going back to 1.3.1.** With no schema change, 1.3.1 opens the same data:
+  check out `v1.3.1` and rebuild as in [2. Rebuild and
+  restart](#2-rebuild-and-restart). In external mode, go back to the contained
+  default first, as
+  [step 8](#8-upgrading-ollama-and-going-back-to-the-contained-default) says:
+  1.3.1 has no overlay for it. A retained JSON Lines file over 1,000,000 lines,
+  or a `.jsonl.gz` that decompresses to more than 512 MB, can't be re-chunked on
+  1.3.1.
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
