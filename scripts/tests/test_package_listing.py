@@ -344,6 +344,9 @@ class ListingTestCase(unittest.TestCase):
         finally:
             tracemalloc.stop()
         self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message,
+                         "Package contains an entry with more than 65,536 bytes of archive header "
+                         "records (long names, PAX records or a sparse map), which is not allowed.")
         self.assertEqual(caught.exception.detail, {"limit": 65536})
         self.assertLess(peak, 16 * 1024 * 1024)
         self.assert_unreadable(path)
