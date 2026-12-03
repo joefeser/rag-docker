@@ -418,7 +418,8 @@ if that head moves, covers the skipped checks and the LLM checks CI skips. The t
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
-request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
+request to `develop` or `main` (#24) and every push to `develop` (#1036), on
+`ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
 top of the main `README.md` shows its result on `develop`. A second job,
