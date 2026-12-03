@@ -31984,7 +31984,8 @@ fails the job with no collection created and no work directory left, a `.tar.gz.
 after members were extracted included. It also checks (#908) that a GNU long-name or PAX
 record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU `S` or PAX 1.0
 sparse map over that bound are refused `PACKAGE_UNREADABLE` before they are read, with nothing
-extracted from a `.tar.gz`; that header records exactly at the bound open; that header records
+extracted from a `.tar.gz`; that header records exactly at the bound, for a member and for the
+package, open, and that a package the writer writes at the member cap opens; that header records
 over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
 header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
 keep their names but not their parsed PAX records. It also checks the code defaults (16 GiB,

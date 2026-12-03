@@ -801,6 +801,44 @@ class OpenPackageTests(Fixture):
                 run()
                 self.assertTrue((dest / name).is_file())
 
+    def test_header_records_at_the_package_bound_open(self):
+        # 10 members with a PAX header block and a record padded to 3,584 bytes: 4,096 each,
+        # 40,960 in all, exactly the package bound with the 20-entry cap (#908).
+        def member(i, width):
+            return pax_header([("comment", "z" * width)]) + gnu_header(f"{TOP}/p{i:02d}", 0)
+        width = 3500
+        self.assertEqual(len(member(0, width)) - 512, 4096)
+        members = [member(i, width) for i in range(10)]
+        self.assertEqual(sum(len(m) - 512 for m in members), PACKAGE_RECORDS_MAX)
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                dest, run = self.open(self.package(None, encrypted, header_tar(*members)))
+                run()
+                self.assertTrue((dest / TOP / "p09").is_file())
+
+    def test_a_package_written_by_the_writer_at_the_member_cap_opens(self):
+        # The writer's tar.add gives each member a PAX header for its mtime (#908): a package
+        # it writes with as many entries as the cap allows stays within the header bounds.
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage / "manifest.json").write_bytes(MANIFEST)
+        for i in range(CAP_MEMBERS - 2):
+            (stage / f"file-{i:02d}.txt").write_bytes(b"x")
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                archive = self.exports / ("ragpkg-writer.tar.gz" + (".age" if encrypted else ""))
+                with patch.object(age_stream, "WORK_FACTOR", LOW):
+                    packager._write_archive(stage, TOP, archive,
+                                            PASSPHRASE if encrypted else None)
+                if not encrypted:
+                    with tarfile.open(archive, "r:gz") as tar:
+                        members = tar.getmembers()
+                    self.assertEqual(len(members), CAP_MEMBERS)
+                    self.assertTrue(all("mtime" in m.pax_headers for m in members))
+                dest, run = self.open(archive)
+                run()
+                self.assertEqual(len(list((dest / TOP).iterdir())), CAP_MEMBERS - 1)
+
 
 class HeaderReaderTests(unittest.TestCase):
     """The reader that bounds header records, and what a member keeps (#908)."""
