@@ -834,9 +834,12 @@ def read_manifest(archive: Path) -> dict:
     so a package is not decompressed in full (#383). New packages put the
     manifest first; in older ones chunks.jsonl comes before it and is read past.
     Raises when the package has no readable manifest, or one larger than
-    MANIFEST_MAX_BYTES or not a JSON object.
+    MANIFEST_MAX_BYTES or not a JSON object. Headers are read through the same
+    bounded reader as import (#908, #1050), so a crafted header record or too
+    many bytes of names raises PackageError, and the listing shows the package
+    as unreadable.
     """
-    with tarfile.open(archive, "r:gz") as tar:
+    with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(_Budget(archive.name))) as tar:
         while (member := tar.next()) is not None:
             if not (_is_top_manifest(member.name) and member.isfile()):
                 continue
@@ -886,6 +889,11 @@ def listing_fields(manifest: dict) -> dict:
 # the about 1 KiB the writer uses per member (one PAX header for its mtime).
 HEADER_RECORDS_MAX_BYTES = 64 * 1024
 HEADER_RECORDS_PER_ENTRY = 2 * 1024
+# Member names (#1050): tarfile keeps every member it reads, names included, so a
+# package's names and link names, added up as they are read, are bounded at 1 KiB
+# for each entry the member cap allows. The writer's longest name is 845 bytes: a
+# 248-byte stem, then a bundled model's blob path with a 255-byte name and tag.
+NAME_BYTES_PER_ENTRY = 1024
 
 
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
@@ -987,6 +995,9 @@ class _Budget:
     each read, against HEADER_RECORDS_MAX_BYTES for the member and against
     HEADER_RECORDS_PER_ENTRY for each entry the member cap allows for the
     package, so neither a single record nor many small ones read more than that.
+    The names and link names of the members read are added up as each header
+    is read (#1050), against NAME_BYTES_PER_ENTRY for each entry the member cap
+    allows, since tarfile keeps every member it reads.
     """
 
     def __init__(self, archive_name: str):
@@ -994,9 +1005,11 @@ class _Budget:
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
         self.max_header_bytes = HEADER_RECORDS_PER_ENTRY * self.max_members
+        self.max_name_bytes = NAME_BYTES_PER_ENTRY * self.max_members
         self.members = 0
         self.size = 0
         self.header_bytes = 0
+        self.name_bytes = 0
         # The work directory. Every folder added later has been counted, so the
         # tree holds no more than the cap's entries.
         self._root = _Folder()
@@ -1076,6 +1089,18 @@ class _Budget:
         """Add a member's header records, once they are read, to the package's total."""
         self.header_bytes += records
 
+    def add_names(self, member: tarfile.TarInfo) -> None:
+        """Add a member's name and link name, as UTF-8 bytes, to the package's total."""
+        self.name_bytes += (len(member.name.encode("utf-8", "surrogatepass"))
+                            + len(member.linkname.encode("utf-8", "surrogatepass")))
+        if self.name_bytes > self.max_name_bytes:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"'{self.archive_name}' has more than {self.max_name_bytes:,} bytes of member "
+                f"names ({NAME_BYTES_PER_ENTRY:,} for each entry MAX_PACKAGE_MEMBERS allows), "
+                f"so nothing from it was imported.",
+                {"limit": self.max_name_bytes})
+
 
 class _HeaderReader:
     """Stands in for a TarFile's file object while one member's header is read (#908).
@@ -1114,7 +1139,8 @@ def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
     A global PAX header is refused: tarfile keeps its records for the rest of
     the archive and copies them into every later member. Each member's parsed
     PAX records are dropped once read: tarfile has applied them to the
-    member's fields, and import reads nothing else from them.
+    member's fields, and import reads nothing else from them. Each member's
+    names are added to the budget's name total as it is read (#1050).
     """
 
     class BoundedTarInfo(tarfile.TarInfo):
@@ -1135,6 +1161,7 @@ def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
                     "PACKAGE_UNREADABLE",
                     "Package contains a global PAX header, which is not allowed.",
                     {"member": member.name})
+            budget.add_names(member)
             member.pax_headers = {}
             return member
 

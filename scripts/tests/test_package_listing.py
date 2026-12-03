@@ -12,12 +12,14 @@ packages there. `GET /packages` goes through `main.app` with FastAPI's TestClien
 without the lifespan; nothing reaches a backend.
 """
 import contextlib
+import gzip
 import io
 import json
 import os
 import sys
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -312,6 +314,80 @@ class ListingTestCase(unittest.TestCase):
             (f"{STEM}/collection.json", b"{}"),
             (f"{STEM}/manifest.json", json.dumps(MANIFEST).encode()),
             (f"{STEM}/retrieval_config.json", b"{}")])
+        self.assertEqual(packager.read_manifest(path), MANIFEST)
+        self.assert_readable(self.listing()[path.name])
+
+    def assert_unreadable(self, path):
+        self.assertEqual(self.listing()[path.name], dict(
+            filename=path.name, size_bytes=path.stat().st_size, readable=False, encrypted=False,
+            encryption="none", key_on_server=False, **NULLS))
+
+    def test_a_huge_long_name_record_is_refused_unread(self):
+        # The listing reads headers through import's bounded reader (#1050): a GNU long-name
+        # record of 200 MiB of zeros, about 200 KB compressed, is refused before it is read.
+        path = self.exports / "ragpkg-huge.tar.gz"
+        size = 200 * 1024 * 1024
+        record = tarfile.TarInfo("././@LongLink")
+        record.type, record.size = tarfile.GNUTYPE_LONGNAME, size
+        with gzip.open(path, "wb") as out:
+            out.write(record.tobuf(format=tarfile.GNU_FORMAT))
+            zeros = bytes(1024 * 1024)
+            for _ in range(size // len(zeros)):
+                out.write(zeros)
+            out.write(tarfile.TarInfo(f"{STEM}/manifest.json").tobuf(format=tarfile.GNU_FORMAT))
+        self.assertLess(path.stat().st_size, 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(packager.PackageError) as caught:
+                packager.read_manifest(path)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.detail, {"limit": 65536})
+        self.assertLess(peak, 16 * 1024 * 1024)
+        self.assert_unreadable(path)
+
+    def test_oversized_pax_records_and_global_headers_list_unreadable(self):
+        body = json.dumps(MANIFEST).encode()
+
+        def package(name, top_pax=None, global_pax=None):
+            path = self.exports / name
+            with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT,
+                              pax_headers=global_pax) as tar:
+                top = tarfile.TarInfo(STEM)
+                top.type, top.mode = tarfile.DIRTYPE, 0o755
+                top.pax_headers = top_pax or {}
+                tar.addfile(top)
+                info = tarfile.TarInfo(f"{STEM}/manifest.json")
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+            return path
+
+        cases = {
+            "pax-record": (package("ragpkg-pax.tar.gz", top_pax={"comment": "x" * 70000}),
+                           "Package contains an entry with more than 65,536 bytes"),
+            "global-header": (package("ragpkg-global.tar.gz", global_pax={"comment": "g"}),
+                              "Package contains a global PAX header"),
+        }
+        for case, (path, message) in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaises(packager.PackageError) as caught:
+                    packager.read_manifest(path)
+                self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+                self.assertTrue(caught.exception.message.startswith(message),
+                                caught.exception.message)
+                self.assert_unreadable(path)
+
+    def test_a_writer_package_lists(self):
+        # Every member the writer writes has a PAX header (#908); the bounded listing reads it.
+        stage = Path(self.tmp.name) / "stage"
+        stage.mkdir()
+        (stage / "manifest.json").write_bytes(json.dumps(MANIFEST).encode())
+        (stage / "README.md").write_bytes(b"readme")
+        (stage / "chunks.jsonl").write_bytes(b"{}\n")
+        path = self.exports / f"{STEM}.tar.gz"
+        packager._write_archive(stage, STEM, path)
         self.assertEqual(packager.read_manifest(path), MANIFEST)
         self.assert_readable(self.listing()[path.name])
 
