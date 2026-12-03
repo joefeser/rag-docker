@@ -2441,10 +2441,12 @@ Standard error codes:
 | `ARCHIVE_UNREADABLE` | 400 | An uploaded ZIP is damaged: it can't be opened or a member can't be read (§3.1.3) |
 | `ARCHIVE_UNSUPPORTED` | 400 | An uploaded ZIP has a password-protected member or one in a compression method the server can't read (§3.1.3) |
 | `ARCHIVE_TOO_LARGE` | 400 | An upload's ZIPs expand to more than `max_zip_expanded_bytes` in all (§3.1.3) |
+| `ARCHIVE_TOO_MANY_MEMBERS` | 400 | An uploaded ZIP holds more than `max_zip_members` entries (§3.1.3) |
+| `ARCHIVE_RATIO_TOO_HIGH` | 400 | A member of 1 MiB or more in an uploaded ZIP expands to more than `max_zip_member_ratio` times its compressed size (§3.1.3) |
 | `UPLOAD_WRITE_FAILED` | 400 | A filesystem error while saving an upload or extracting a member (§3.1.3) |
 | `DUPLICATE_NAMES` | 409 | Document preparation (§3.1.11): two selected documents have parts with one name (import), or two inputs of one upload have one name (upload, #640) |
 | `IMPORT_TOO_LARGE` | 409 | A preparation import (§3.1.11) whose selected parts total more than 512 MB, one upload's limit; nothing is staged; import in smaller selections |
-| `JOB_NOT_FOUND` | 404 | Ingest job ID not found |
+| `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
 | `SERVICE_UNAVAILABLE` | 503 | Weaviate or Ollama unreachable |
 | `NOT_FOUND` | 404 | No API route matches the path |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
