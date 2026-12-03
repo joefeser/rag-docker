@@ -36,6 +36,8 @@ Before a release's work starts, run the project's `rag-release-plan` skill on it
 
 During a release, no non-Markdown PR from the release opens while 2 or more non-Markdown PRs from the release wait for or are in evaluation. A fix agent may still start and prepare its branch (pushed, no PR), with at most 2 prepared branches at a time, and opens its PR when a slot frees. The evaluation queue runs security fixes first, then the critical path or unblockers, then the oldest, and the same order picks the next ticket to prepare and the next prepared branch to open (details in `rag-release-plan`).
 
+The coordinating session works one ticket or batch per session. Once the ticket (status, checkpoint, Q/A) and the KB are updated, a fresh session starts for the next, so no session carries days of context. It wakes no more often than every 20 minutes and prefers notifications (an agent finishing, a CI result) to polling. None of this skips a check: the merge checks run in full before every merge, whatever the schedule (`rag-release-plan`, "Running the release"; maintainer decision, 2026-12-03, #1046).
+
 ## Developing a fix
 
 Every fix starts in a fresh agent run with the `rag-fix` skill (`rag-fix RD-<n>`), which holds the procedure. Its always-on rules:
