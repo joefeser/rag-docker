@@ -306,7 +306,9 @@ and on import.
   "fidelity": "with-sources",
   "models_bundled": false,
   "bundled_models": [],
-  "files": {"chunks.jsonl": "sha256:...", "collection.json": "sha256:..."}
+  "retrieve_script": true,
+  "files": {"chunks.jsonl": "sha256:...", "collection.json": "sha256:..."},
+  "warnings": []
 }
 ```
 
@@ -322,6 +324,14 @@ build model.
 `bundled_models` lists each model the package carries whole, as `name:tag`
 (a name with no tag is `name:latest`), sorted; it is `[]` when none is, and
 `models_bundled` is true exactly when it isn't empty (§6.3, #425, #487).
+
+`retrieve_script` is true exactly when the package carries `retrieve.py` (§5.2).
+`warnings` lists the export's warnings as strings, `[]` when there are none.
+
+`GET /packages` lists only files named `ragpkg-*.tar.gz` and
+`ragpkg-*.tar.gz.age` (§4.1). A package renamed to any other name is not listed,
+so the Transfer page doesn't offer it, though `POST /import` still imports it by
+its filename.
 
 The package listing (`GET /packages`) shows `collection.name` and
 `collection.chunk_count`, `fidelity` and `created_at`, with the types above:
@@ -469,6 +479,13 @@ python retrieve.py --timeout 900 "..."
    Defaults: collection and parameters from the package; `--api-url` defaults to
    `http://localhost:8080/api`; `--timeout` defaults to 600 seconds, because
    generation runs on CPU and a single answer was measured at 236 s.
+
+   The query flags are `--collection` (default: the package's collection),
+   `--mode`, `--top-k`, `--alpha` (the hybrid keyword/meaning balance, 0 to 1),
+   `--format` (`end_user` or `engineer`, the answer style), `--citations` (also
+   print the source chunks behind the answer) and `--json` (print the raw API
+   response instead of formatted text). `--mode`, `--top-k`, `--alpha` and
+   `--format` default to the package's saved settings.
 3a. **Logs in (#25).** The API needs an account. `--username` (default
    `$RAG_USERNAME`) names it; the password is asked for with `getpass`, or read
    from the first line of standard input with `--password-stdin`, and is never a
@@ -505,8 +522,10 @@ python retrieve.py --timeout 900 "..."
 
 ### 5.2 Generation is conditional
 
-If Prerequisite B (§3) is not in place, the exporter MUST omit `retrieve.py` and
-record `"retrieve_script": false` in the manifest. A script carrying API defaults
+The exporter generates `retrieve.py` only when the collection has saved
+retrieval settings (§3.1, `retrieval_configs/<collection>.json`). Without them it
+MUST omit `retrieve.py` and record `"retrieve_script": false` in the manifest and
+in the export job. A script carrying API defaults
 while claiming to carry the corpus's tuned parameters is worse than no script,
 because nothing signals the discrepancy.
 
@@ -882,7 +901,9 @@ live server, along with two related facts that import relies on:
   from `Casetest`.
 
 If the renamed target is also taken — which happens when the same package is
-imported twice — a numeric suffix is appended (`..._2`, `..._3`).
+imported twice — a numeric suffix is appended (`..._2`, `..._3`, up to
+`..._99`). If `<name>_imported_<id8>` and every suffix up to `_99` are taken, the
+import fails with `COLLECTION_EXISTS`.
 
 ### 6.5 Atomicity
 
@@ -1186,12 +1207,12 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | `KEY_FILE_INVALID` | HTTP 400 from `POST /import`: a `key` that isn't an age X25519 key file; no job (#676) |
 | `KEY_FILE_NOT_EXPECTED` | HTTP 400 from `POST /import`: a `key` for a package that is not encrypted; no job (#676) |
 | `ENCRYPTION_REQUIRED` | HTTP 400 from `POST /export`: `encryption: "none"` in LAN mode; no job (#676) |
-| `PACKAGE_FORMAT_UNSUPPORTED` | `package_format` newer than this instance |
+| `PACKAGE_FORMAT_UNSUPPORTED` | the package has no `manifest.json`, its manifest isn't valid JSON, or its `package_format` isn't an integer or is newer than this instance (§6.2 check 2); or the manifest's collection name, in the form Weaviate stores it (§6.4), isn't a usable collection name (`[A-Za-z][A-Za-z0-9_]*`), `detail` `{"name": "<the manifest's name>"}` |
 | `PACKAGE_CORRUPT` | digest mismatch, a manifest `files` key outside the package (check 3), invalid retained sources or a chunk naming a source the package lacks (check 3a), or invalid evaluation-session metadata (check 4a); names the file |
 | `EMBEDDING_MISMATCH` | model or dimensions differ; names both |
 | `EMBEDDING_MODEL_MISSING` | target lacks the embedding model and the package does not bundle it |
 | `MODEL_INTEGRITY_FAILED` | the embedding model is installed but a file is missing or doesn't match its checksum; names the model |
-| `COLLECTION_EXISTS` | collision with `on_conflict=abort` |
+| `COLLECTION_EXISTS` | collision with `on_conflict=abort`, or `on_conflict=rename` finding no free name up to `..._99` (§6.4) |
 | `COLLECTION_NOT_FOUND` | export requested for a collection that does not exist |
 | `SERVICE_UNAVAILABLE` | HTTP 503: Weaviate can't be read to check whether the collection exists, from `POST /export` (#366) and from `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/{collection}` (#349); or can't be read for the re-chunk coverage check, from `POST /tune/rechunk`, `POST /tune/reembed` with chunking fields and `GET /tune/{collection}` (#340). No job is created, `detail` is `{"collection": "<name>"}` and the cause is logged, not returned (§7.5) |
 | `SOURCES_REQUIRED` | tuning needs retained originals covering every stored source file unambiguously; missing or ambiguous coverage is refused before staging; a collection none of whose retained names has stored chunks is refused before any job is created (HTTP 409) (#328) |
