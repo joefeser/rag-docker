@@ -590,8 +590,14 @@ recursion limit allows is refused `PACKAGE_UNREADABLE`, not `IMPORT_FAILED` (#59
 refusal extracts nothing and reads no header past the refusing entry, a `.tar.gz.age` refusal
 leaves at most the cap's bytes, and through `importer._run` each refusal, for both package kinds,
 fails the job with no collection created and no work directory left, a `.tar.gz.age` refused
-after members were extracted included. It also checks the code defaults (16 GiB, 100,000) and
-that a cap below 1 stops the settings (#599). The suite then
+after members were extracted included. It also checks (#908) that a GNU long-name or PAX
+record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU `S` or PAX 1.0
+sparse map over that bound are refused `PACKAGE_UNREADABLE` before they are read, with nothing
+extracted from a `.tar.gz`; that header records exactly at the bound open; that header records
+over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
+header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
+keep their names but not their parsed PAX records. It also checks the code defaults (16 GiB,
+100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
 checks that a missing, `null` or unknown `on_conflict` is 422 `INVALID_PARAMETER`, a second
