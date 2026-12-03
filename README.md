@@ -4,6 +4,8 @@
 
 A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required.
 
+For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
+
 ## What's included
 
 | Component | Technology | Purpose |
