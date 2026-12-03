@@ -109,19 +109,21 @@ Classify from `files` and the diff: languages touched, lines changed (excluding 
 
 | Specialist | `opus` when | `sonnet` when |
 |---|---|---|
-| Coding | any risk area, or more than 300 changed non-doc lines, or more than one language with logic changes | docs, config or UI-only changes with no risk area |
+| Coding | any risk area, or more than 300 changed non-doc lines, or more than one language with logic changes | everything else (docs, config or UI-only changes with no risk area) |
 | Security | always | never |
-| Testing | tests must be designed for data mutation, recovery or concurrency | behaviour is simple and the work is mostly running existing suites |
+| Testing | any risk area, or more than 300 changed non-doc lines (tests must be designed for data mutation, recovery or concurrency) | everything else (simple behaviour, mostly running existing suites) |
 
-Never use `haiku` for a verdict. Record the model and a one-line reason for each specialist; both go in the recap.
+Never use `haiku` for a verdict. The overall verdict is the coordinating session's own and is never handed to a `sonnet` or `haiku` agent. Record the model and a one-line reason for each specialist; both go in the recap.
 
 ### 7. Dispatch the specialists
 
 Use the Agent tool with `subagent_type: general-purpose` and the chosen `model`. `{skills}` is the absolute path of the `.claude/skills` directory this skill was loaded from, not the PR worktree's: a PR branch may predate the skills or change them, and reviewers must follow the maintainer's copy. Give each one this prompt, filled in:
 
 > You are the {coding|security|testing} reviewer for rag-docker PR #N. Invoke the `rag-pr-review-{coding|security|tests}` skill with the Skill tool and follow it exactly. If the Skill tool can't find it, read `{skills}/rag-pr-review-{…}/SKILL.md` and `{skills}/rag-pr-review/reference.md` in full and follow them exactly. Wherever the skills say `.claude/skills/`, use `{skills}/`.
-> Reviewed SHA: {sha}. Evaluated commit: {evaluated-sha}, the reviewed SHA merged with `develop` at {develop-sha7}. Source-of-truth issue(s): #{n}{; Part of — deferred: …}. Context bundle: {path}. Worktree (reviewed SHA): {path}/worktree. Merged worktree (evaluated commit): {path}/merged. Cross-repository PR: {true|false}. Your model: {model}.{ Patch-only re-evaluation of {previous-sha7}: review only the patch's hunks ({patch path}); the previous findings files are in {previous bundle}.}
+> Reviewed SHA: {sha}. Evaluated commit: {evaluated-sha}, the reviewed SHA merged with `develop` at {develop-sha7}. Source-of-truth issue(s): #{n}{; Part of — deferred: …}. Context bundle: {path}. Diff: `git -C {path}/worktree diff {develop-sha}...{sha}`. Changed files: from `files`. Worktree (reviewed SHA): {path}/worktree. Merged worktree (evaluated commit): {path}/merged. Cross-repository PR: {true|false}. Your model: {model}.{ Patch-only re-evaluation of {previous-sha7}: review only the patch's hunks ({patch path}); the previous findings files are in {previous bundle}.}
 > Write your findings file and return the result block, both as defined in `reference.md`. Post nothing on GitHub, apply no labels, and never change git config.{ For coding and security on a cross-repository PR: Run no command on the PR's files, not even `py_compile`, `bash -n` or `node --check`. Read them only.}{ For testing: Wait for long runs as the tests skill's "Waiting for long runs" says: never end your turn while a run is in progress, and never rely on a notification, monitor or watcher to resume you.}
+
+Reviewers get the diff, the source-of-truth issue(s), the changed files and the paths their skill lists, not the whole repository: they read other files only when the review needs them, by path or `git grep`. This doesn't shorten a check: the coding reviewer still reads every changed file whole, security still reads the files its skill lists, and testing still runs the suites.
 
 - Dispatch **coding** and **security** together, in the background.
 - Dispatch **testing** after them:
