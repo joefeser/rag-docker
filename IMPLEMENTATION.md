@@ -13155,9 +13155,12 @@ def read_manifest(archive: Path) -> dict:
     so a package is not decompressed in full (#383). New packages put the
     manifest first; in older ones chunks.jsonl comes before it and is read past.
     Raises when the package has no readable manifest, or one larger than
-    MANIFEST_MAX_BYTES or not a JSON object.
+    MANIFEST_MAX_BYTES or not a JSON object. Headers are read through the same
+    bounded reader as import (#908, #1050), so a crafted header record or too
+    many bytes of names raises PackageError, and the listing shows the package
+    as unreadable.
     """
-    with tarfile.open(archive, "r:gz") as tar:
+    with tarfile.open(archive, "r:gz", tarinfo=_bounded_tarinfo(_Budget(archive.name))) as tar:
         while (member := tar.next()) is not None:
             if not (_is_top_manifest(member.name) and member.isfile()):
                 continue
@@ -13207,6 +13210,11 @@ def listing_fields(manifest: dict) -> dict:
 # the about 1 KiB the writer uses per member (one PAX header for its mtime).
 HEADER_RECORDS_MAX_BYTES = 64 * 1024
 HEADER_RECORDS_PER_ENTRY = 2 * 1024
+# Member names (#1050): tarfile keeps every member it reads, names included, so a
+# package's names and link names, added up as they are read, are bounded at 1 KiB
+# for each entry the member cap allows. The writer's longest name is 845 bytes: a
+# 248-byte stem, then a bundled model's blob path with a 255-byte name and tag.
+NAME_BYTES_PER_ENTRY = 1024
 
 
 def _check_member(member: tarfile.TarInfo, dest: Path, root: Path) -> None:
@@ -13308,6 +13316,9 @@ class _Budget:
     each read, against HEADER_RECORDS_MAX_BYTES for the member and against
     HEADER_RECORDS_PER_ENTRY for each entry the member cap allows for the
     package, so neither a single record nor many small ones read more than that.
+    The names and link names of the members read are added up as each header
+    is read (#1050), against NAME_BYTES_PER_ENTRY for each entry the member cap
+    allows, since tarfile keeps every member it reads.
     """
 
     def __init__(self, archive_name: str):
@@ -13315,9 +13326,11 @@ class _Budget:
         self.max_members = settings.max_package_members
         self.max_bytes = settings.max_package_expanded_bytes
         self.max_header_bytes = HEADER_RECORDS_PER_ENTRY * self.max_members
+        self.max_name_bytes = NAME_BYTES_PER_ENTRY * self.max_members
         self.members = 0
         self.size = 0
         self.header_bytes = 0
+        self.name_bytes = 0
         # The work directory. Every folder added later has been counted, so the
         # tree holds no more than the cap's entries.
         self._root = _Folder()
@@ -13397,6 +13410,18 @@ class _Budget:
         """Add a member's header records, once they are read, to the package's total."""
         self.header_bytes += records
 
+    def add_names(self, member: tarfile.TarInfo) -> None:
+        """Add a member's name and link name, as UTF-8 bytes, to the package's total."""
+        self.name_bytes += (len(member.name.encode("utf-8", "surrogatepass"))
+                            + len(member.linkname.encode("utf-8", "surrogatepass")))
+        if self.name_bytes > self.max_name_bytes:
+            raise PackageError(
+                "PACKAGE_UNREADABLE",
+                f"'{self.archive_name}' has more than {self.max_name_bytes:,} bytes of member "
+                f"names ({NAME_BYTES_PER_ENTRY:,} for each entry MAX_PACKAGE_MEMBERS allows), "
+                f"so nothing from it was imported.",
+                {"limit": self.max_name_bytes})
+
 
 class _HeaderReader:
     """Stands in for a TarFile's file object while one member's header is read (#908).
@@ -13435,7 +13460,8 @@ def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
     A global PAX header is refused: tarfile keeps its records for the rest of
     the archive and copies them into every later member. Each member's parsed
     PAX records are dropped once read: tarfile has applied them to the
-    member's fields, and import reads nothing else from them.
+    member's fields, and import reads nothing else from them. Each member's
+    names are added to the budget's name total as it is read (#1050).
     """
 
     class BoundedTarInfo(tarfile.TarInfo):
@@ -13456,6 +13482,7 @@ def _bounded_tarinfo(budget: _Budget) -> type[tarfile.TarInfo]:
                     "PACKAGE_UNREADABLE",
                     "Package contains a global PAX header, which is not allowed.",
                     {"member": member.name})
+            budget.add_names(member)
             member.pax_headers = {}
             return member
 
@@ -31990,7 +32017,9 @@ extracted from a `.tar.gz`; that header records exactly at the bound, for a memb
 package, open, and that a package the writer writes at the member cap opens; that header records
 over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
 header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
-keep their names but not their parsed PAX records. It also checks the code defaults (16 GiB,
+keep their names but not their parsed PAX records. It also checks (#1050) that member names over
+1,024 bytes for each entry the member cap allows (20,480 with 20 entries) are refused
+`PACKAGE_UNREADABLE`, and that names exactly at that bound are read in full. It also checks the code defaults (16 GiB,
 100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
@@ -32622,7 +32651,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521) and its slot and registration (#529), only its own collection blocked, a waiting replace-import and a query during an export (#520), registered by transfer |
 | `../tests/test_batch_recovery.py` | controlled writer, import and tuning recovery regressions, registered by transfer |
 | `../tests/test_batch_recovery_fixture.py` | controlled check that the import package `batch_recovery.py`'s `write_import_package` writes passes the importer's real digest and source checks; run in the API image with no network and the repository mounted read-only, registered by transfer |
-| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); run in the API image with no network, registered by transfer |
+| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); headers are read with import's bounds, so a 200 MiB long-name record is refused unread and it, an oversized PAX record and a global PAX header are listed `readable: false`, while a writer package lists (#1050); run in the API image with no network, registered by transfer |
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
