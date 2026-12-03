@@ -31838,7 +31838,8 @@ if that head moves, covers the skipped checks and the LLM checks CI skips. The t
 ## Continuous integration
 
 `.github/workflows/verify.yml` runs the suite on GitHub Actions for every pull
-request to `develop` or `main` (#24), on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
+request to `develop` or `main` (#24) and every push to `develop` (#1036), on
+`ubuntu-latest`, with `RAG_SKIP_SLOW=1`.
 It uses the same verify project as a local run and never sets
 `RAG_VERIFY_LIVE`; nothing in it changes the refusals above. The badge at the
 top of the main `README.md` shows its result on `develop`. A second job,
@@ -59853,7 +59854,8 @@ The CI run of the verification suite on every pull request to `develop` or
 `main` (#24); see "Continuous integration" in `scripts/verify/README.md`.
 
 ```yaml
-# Run the verification suite on every pull request to develop or main (#24).
+# Run the verification suite on every pull request to develop or main (#24)
+# and on every push to develop (#1036).
 #
 # The suite runs as it does locally: on the disposable verify project that
 # scripts/verify/stack.sh builds from this checkout (compose project
@@ -59868,6 +59870,8 @@ name: Verify
 on:
   pull_request:
     branches: [develop, main]
+  push:
+    branches: [develop]
 permissions:
   contents: read
 jobs:
@@ -60165,7 +60169,8 @@ Host-only check of the workflow's rules, the README badge and these embedded
 copies, run by `01_infrastructure.sh`.
 
 ```python
-"""Host-only check of the CI workflow that runs the verify suite on pull requests (#24).
+"""Host-only check of the CI workflow that runs the verify suite on pull requests
+and on pushes to develop (#24, #1036).
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
@@ -60264,10 +60269,10 @@ def step_with(text, needle):
 
 
 class TriggerAndPermissionTests(unittest.TestCase):
-    def test_runs_on_every_pull_request_to_develop_and_main_only(self):
+    def test_runs_on_pull_requests_to_develop_and_main_and_pushes_to_develop(self):
         text = workflow()
         self.assertEqual(top_block(text, 'on'),
-                         ['on:', '  pull_request:', '    branches: [develop, main]'])
+                         ['on:', '  pull_request:', '    branches: [develop, main]', '  push:', '    branches: [develop]'])
         self.assertNotIn('pull_request_target', text)
 
     def test_two_jobs_on_ubuntu_latest_with_a_timeout(self):

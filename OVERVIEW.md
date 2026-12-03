@@ -59,8 +59,8 @@ collection.
 - **No per-question cloud fees.** The language model and the model that makes embeddings run
   inside the system on your machine. Questions and documents aren't sent to a paid AI service.
 - **Control over its data.** You decide who may use each collection. A log records who did what.
-  Collections can be exported to encrypted files and brought back in, the system's data can be
-  backed up into encrypted files, and a whole collection can be deleted.
+  Collections can be exported to files, encrypted by default, and brought back in, the system's
+  data can be backed up into encrypted files, and a whole collection can be deleted.
 
 ## What it can do
 
@@ -80,8 +80,8 @@ collection.
   required for everyone.
 - **Limit each collection** to named people or groups, or open it to every user.
 - **Keep an activity log** of who did what, to which collection, and whether it worked.
-- **Export and import collections** as encrypted files, for example to move one to another
-  machine.
+- **Export and import collections** as files, encrypted by default, for example to move one to
+  another machine.
 - **Back up and restore** the system's data, encrypted.
 - **Share with an office** over HTTPS.
 - **Run in a question-only mode**, where no one can add or change documents.
@@ -103,8 +103,8 @@ rag-docker doesn't claim to be "secure" in general. These are the specific prote
 - **Two-step sign-in** is available, and can be required for everyone.
 - **Collections can be limited** to named people or groups. A person without access can't tell
   the collection exists.
-- **Exports and backups are encrypted.** When the system is shared with an office, exports must
-  be encrypted.
+- **Backups are always encrypted, and exports are encrypted by default.** When the system is
+  shared with an office, exports must be encrypted.
 - **Activity is logged.** The text of questions is logged only if that setting is turned on;
   answers never are.
 

@@ -313,8 +313,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Unit and integration tests:** 96 `test_*.py` files (plus one shell test) in `scripts/tests/`,
   run by the suites on the host or in the API image without network. Where: `scripts/tests/`,
   `scripts/verify/README.md`.
-- **CI:** every pull request to `develop` or `main` runs the suites with `RAG_SKIP_SLOW=1` (no LLM
-  checks), and a second job runs the external-Ollama suite against a native Ollama.
+- **CI:** every pull request to `develop` or `main`, and every push to `develop`, runs the suites
+  with `RAG_SKIP_SLOW=1` (no LLM checks), and a second job runs the external-Ollama suite against
+  a native Ollama.
   Where: `.github/workflows/verify.yml`.
 
 ## Security controls
