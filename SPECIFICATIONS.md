@@ -2931,7 +2931,10 @@ GET /packages
 ```
 
 Lists the packages sitting in `./exports` — both those exported here and those
-dropped in to be imported.
+dropped in to be imported. Only files named `ragpkg-*.tar.gz` and
+`ragpkg-*.tar.gz.age` are listed: a package renamed to any other name is not
+listed, so the Transfer page doesn't offer it, though `POST /import` still
+imports it by its filename.
 
 **Response 200:**
 ```json
