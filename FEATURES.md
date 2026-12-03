@@ -319,8 +319,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 
 ## Security controls
 
-- **Every route needs a role**, except `GET /api/health`, login and `GET /api/auth/status`; an
-  unlisted route is refused. Where: `api/auth/policy.py`, `api/auth/middleware.py`.
+- **Every route needs a role**, except `GET /api/health`, `GET /api/auth/status` and the two login
+  steps (`POST /api/auth/login`, then `POST /api/auth/login/mfa` for the two-step verification
+  code); an unlisted route is refused. Where: `api/auth/policy.py`, `api/auth/middleware.py`.
 - **Cross-site requests:** a cookie-authenticated `POST`, `PUT`, `PATCH` or `DELETE`, or a package
   download, must come from the same origin (`403 CROSS_ORIGIN_REFUSED`). No CORS is enabled.
   Where: `api/auth/middleware.py`.
@@ -388,7 +389,8 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   granted user can do is set by their role. AI Engineers can't be restricted. Service keys have no
   scopes beyond their principal's role and grants.
 - **Job status by id isn't owner-checked:** the job lists are filtered by owner, but a lookup by job
-  id isn't (`api/services/job_lists.py`).
+  id isn't (`api/services/job_lists.py`). Collection access is still checked: a job on a collection
+  the caller may not use answers as a missing one (`404`).
 - **Login throttling is per address:** behind Docker Desktop's port forwarding every client may
   appear as one address, so they share the nginx limit and the throttle (`proxy/nginx.conf`).
 
