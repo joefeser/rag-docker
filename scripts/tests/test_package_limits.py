@@ -781,6 +781,26 @@ class OpenPackageTests(Fixture):
                              "Package contains a global PAX header, which is not allowed.")
             self.assertEqual(error.detail, {"member": f"{TOP}/g.txt"})
 
+    def test_an_oversized_long_link_is_refused_before_the_link_check(self):
+        # A GNU long-link record ('K') over the bound, then a symlink: the record is refused
+        # unread, before the link itself would be refused (#908).
+        target = ("t" * 70000).encode() + b"\0"
+        data = header_tar(gnu_header("././@LongLink", len(target), tarfile.GNUTYPE_LONGLINK)
+                          + block(target) + gnu_header(f"{TOP}/link", 0, tarfile.SYMTYPE))
+        for _archive, error in self.refused_records(data):
+            self.assertEqual(error.message, RECORDS_MESSAGE)
+            self.assertEqual(error.detail, {"limit": RECORDS_MAX})
+
+    def test_a_gnu_long_name_under_the_bound_opens(self):
+        # A GNU long-name record (a 200-character path) well under the bound still opens,
+        # for both package kinds.
+        name = f"{TOP}/" + "/".join(["n" * 60] * 3)
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                dest, run = self.open(self.package(None, encrypted, header_tar(long_name(name))))
+                run()
+                self.assertTrue((dest / name).is_file())
+
 
 class HeaderReaderTests(unittest.TestCase):
     """The reader that bounds header records, and what a member keeps (#908)."""
