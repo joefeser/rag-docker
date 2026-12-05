@@ -62,7 +62,7 @@ Each document goes through a review loop before the next one starts, and no code
 
 ### 3. Code
 
-- One branch, from `develop`, in your own worktree. Implement the plan on it.
+- One branch, from `develop`, in your own worktree. Implement the plan on it. Put the worktree's path in the checkpoint, so it can be removed after the PR merges (`rag-release-plan`, "Running the release").
 - Every commit ends with the trailer `Claude-Session: <your claude.ai session URL>`, after any attribution lines your session requires.
 
 ### 4. Verify
