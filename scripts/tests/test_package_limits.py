@@ -935,6 +935,30 @@ class HeaderReaderTests(unittest.TestCase):
             self.read_names(files("\u00e9"))
         self.assertEqual(caught.exception.message, names_message("p"))
 
+    def test_names_that_are_not_utf8_are_counted_without_an_error(self):
+        # Reviewer (#1050): tarfile decodes name bytes that aren't UTF-8 as lone surrogates
+        # (surrogateescape), and the name bound counts them with surrogatepass instead of
+        # failing with UnicodeEncodeError. A short such name is read; 25,000 such bytes in a
+        # GNU long-name record, within both header-record bounds, are refused PACKAGE_UNREADABLE.
+        def read(count):
+            name = TOP.encode() + b"/" + b"\xff" * count
+            data = name + b"\0"
+            raw = (gnu_header("././@LongLink", len(data), tarfile.GNUTYPE_LONGNAME) + block(data)
+                   + gnu_header(f"{TOP}/x", 0))
+            tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+            with tarfile.open(fileobj=io.BytesIO(header_tar(raw)), mode="r:gz",
+                              tarinfo=tarinfo) as tar:
+                return tar.getmembers()
+
+        members = read(100)
+        self.assertEqual(len(members), 3)
+        self.assertEqual(members[-1].name, f"{TOP}/" + "\udcff" * 100)
+        with self.assertRaises(packager.PackageError) as caught:
+            read(25000)
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message, names_message("p"))
+        self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
     def test_a_read_with_no_bound_is_refused(self):
         for args in ((), (-1,), (None,)):
             with self.subTest(args=args):
