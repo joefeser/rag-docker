@@ -46,7 +46,7 @@ Save each review (checkpoint, `log.md` line, commit and push, as "Work folder" s
 
 Write "no changes" only when nothing changed. A restart after a maintainer-directed change gets its own line, for example `- Restart (2026-11-15T10:02Z): maintainer decision of 2026-11-15 on RD-<n> changed the analysis's scope; the count starts again at review 1.` Commit it on its own, with the subject `RD-<n>: <document> restart <m>`, where `<m>` counts that document's restarts, as in `after restart <m>`.
 
-A loop that fails at review 10 is reported to the session that started you: the changes made in the last reviews, copied from the log, and the point that keeps changing.
+A loop that fails at review 5 is reported to the session that started you: the changes made in the last reviews, copied from the log, and the point that keeps changing.
 
 ## Checking a loop (the coordinating session)
 
