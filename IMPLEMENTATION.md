@@ -59822,7 +59822,8 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 ### .github/workflows/verify.yml
 
 The CI run of the verification suite on every pull request to `develop` or
-`main` (#24); see "Continuous integration" in `scripts/verify/README.md`.
+`main` (#24) and on every push to `develop` (#1036); see "Continuous
+integration" in `scripts/verify/README.md`.
 
 ```yaml
 # Run the verification suite on every pull request to develop or main (#24)
