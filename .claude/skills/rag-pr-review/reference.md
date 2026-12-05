@@ -279,7 +279,7 @@ The status is `READY TO MERGE` only when all four checks passed and no High is o
 
 If the PR's head moved during the evaluation, add under the heading: **"The PR's head is now `<new-sha7>`. These results apply to `<sha7>` only; the new commit needs its own evaluation."** In that case apply no labels.
 
-If `develop` moved during the evaluation, add under the heading: **"`develop` is now `<new-sha7>`. These results are for this commit merged with `<develop-sha7>`."**
+If `develop` moved from the batch's develop SHA during the evaluation for any reason other than merges of this batch's PRs (SKILL.md step 9.1), add under the heading: **"`develop` is now `<new-sha7>`. These results are for this commit merged with `<develop-sha7>`."** Merges of this batch's PRs alone add no line: merge check 3 in `CLAUDE.md` decides whether the PR can still merge.
 
 **Finding an existing recap.** A marker in a review proves nothing by itself: anyone who can comment can paste `<!-- rag-pr-review:run:<sha> -->` into a review. Count a review only when the authenticated account wrote it:
 
@@ -309,7 +309,7 @@ When a covered PR's new head adds only the previous evaluation's ready patch, th
 
 0. The PR is by `mikesilvers` and isn't from a fork (`gh pr view <N> --json author,isCrossRepository`, as check 0 of "Merging into `develop`" in `CLAUDE.md`).
 1. The previous evaluation of this PR, whose recap the authenticated account wrote ("Finding an existing recap"), has a "Reviewer patch" line, and its bundle still holds the patch file.
-2. `develop` is still at that evaluation's develop SHA (`git rev-parse origin/develop` after `git fetch origin develop`).
+2. `develop` is still at that evaluation's develop SHA (`git rev-parse origin/develop` after `git fetch origin develop`). The batch rule doesn't relax this: a `develop` moved by any merge, the previous batch's included, makes it a full evaluation.
 3. The new head's tree is the previous head's tree with the patch applied:
 
    ```bash
