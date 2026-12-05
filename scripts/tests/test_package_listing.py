@@ -465,6 +465,41 @@ class ListingTestCase(unittest.TestCase):
         self.assertEqual(len(held), 23)
         self.assertLessEqual(max(held), 1)
 
+    def test_members_after_the_manifest_are_not_counted(self):
+        # Reviewer (#1053): the listing counts entries only up to the manifest, since it reads
+        # nothing after it (#383). The top directory and the manifest are 2 entries, followed by
+        # 30 files: listed at a 2-entry cap, unreadable at 1.
+        body = json.dumps(MANIFEST).encode()
+        members = [(STEM, None), (f"{STEM}/manifest.json", body)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz",
+                             members + [(f"{STEM}/chunk-{i:02d}", b"") for i in range(30)])
+        with patch.object(settings, "max_package_members", 2):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+            self.assert_readable(self.listing()[path.name])
+        with patch.object(settings, "max_package_members", 1):
+            self.assert_too_many(path, 1)
+
+    def test_a_folder_already_implied_counts_once(self):
+        # Reviewer (#1053): as import counts (#599), a directory member naming a folder an
+        # earlier path implied adds nothing, and a repeated directory member counts again.
+        # STEM/a/file, then STEM/a and STEM: the file and its two implied folders are 3 entries,
+        # the two directory members add none, and the manifest makes 4.
+        body = json.dumps(MANIFEST).encode()
+        head = [(f"{STEM}/a/file", b""), (f"{STEM}/a", None), (STEM, None)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz",
+                             head + [(f"{STEM}/manifest.json", body)])
+        with patch.object(settings, "max_package_members", 4):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+            self.assert_readable(self.listing()[path.name])
+        with patch.object(settings, "max_package_members", 3):
+            self.assert_too_many(path, 3)
+        repeated = write_archive(self.exports / "ragpkg-repeated.tar.gz",
+                                 head + [(f"{STEM}/a", None), (f"{STEM}/manifest.json", body)])
+        with patch.object(settings, "max_package_members", 4):
+            self.assert_too_many(repeated, 4)
+        with patch.object(settings, "max_package_members", 5):
+            self.assertEqual(packager.read_manifest(repeated), MANIFEST)
+
     def test_embedded_copy_matches(self):
         document = (ROOT / "IMPLEMENTATION.md").read_text()
         for name in ("api/services/packager.py", "api/routers/transfer.py"):
