@@ -598,7 +598,9 @@ extracted from a `.tar.gz`; that header records exactly at the bound, for a memb
 package, open, and that a package the writer writes at the member cap opens; that header records
 over 2,048 bytes for each entry the member cap allows (40,960 with 20 entries), and a global PAX
 header, are refused `PACKAGE_UNREADABLE`; and that a read with no size is refused and members
-keep their names but not their parsed PAX records. It also checks the code defaults (16 GiB,
+keep their names but not their parsed PAX records. It also checks (#1050) that member names over
+1,024 bytes for each entry the member cap allows (20,480 with 20 entries) are refused
+`PACKAGE_UNREADABLE`, and that names exactly at that bound are read in full. It also checks the code defaults (16 GiB,
 100,000) and that a cap below 1 stops the settings (#599). The suite then
 checks that `docker-compose.yml`'s values (16 GiB, 100,000) reach the API.
 `scripts/tests/test_transfer_paths.py` (API container, through the app)
@@ -1230,7 +1232,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_export_snapshot.py` | controlled export writer-guard regressions: a mid-export re-ingest can't change the package, busy and waiting writers, guard release (#509), a cancelled export's status (#521) and its slot and registration (#529), only its own collection blocked, a waiting replace-import and a query during an export (#520), registered by transfer |
 | `../tests/test_batch_recovery.py` | controlled writer, import and tuning recovery regressions, registered by transfer |
 | `../tests/test_batch_recovery_fixture.py` | controlled check that the import package `batch_recovery.py`'s `write_import_package` writes passes the importer's real digest and source checks; run in the API image with no network and the repository mounted read-only, registered by transfer |
-| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); run in the API image with no network, registered by transfer |
+| `../tests/test_package_listing.py` | controlled package-listing regressions (#383): the listing reads each archive only up to its manifest, new archives put the manifest first, an oversized manifest and other unreadable files are listed `readable: false`, and so is a manifest with a wrongly typed listed value (#451); headers are read with import's bounds, so a 200 MiB long-name record is refused unread and it, an oversized PAX record and a global PAX header are listed `readable: false`, while a writer package lists (#1050); run in the API image with no network, registered by transfer |
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
