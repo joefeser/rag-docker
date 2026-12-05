@@ -394,6 +394,25 @@ class ListingTestCase(unittest.TestCase):
         self.assertEqual(packager.read_manifest(path), MANIFEST)
         self.assert_readable(self.listing()[path.name])
 
+    def test_member_names_over_the_bound_list_unreadable(self):
+        # Reviewer (#1050): the listing also applies import's bound on member names. An older
+        # member order, 20 chunk files before the manifest, about 1,900 bytes of names: over
+        # the 1,024 bytes a one-entry cap allows, listed unreadable; read with a 100-entry cap.
+        body = json.dumps(MANIFEST).encode()
+        members = [(STEM, None)] + [(f"{STEM}/chunk-{i:02d}-" + "c" * 40, b"")
+                                    for i in range(20)] + [(f"{STEM}/manifest.json", body)]
+        path = write_archive(self.exports / f"{STEM}.tar.gz", members)
+        with patch.object(settings, "max_package_members", 1):
+            with self.assertRaises(packager.PackageError) as caught:
+                packager.read_manifest(path)
+            self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+            self.assertEqual(caught.exception.message,
+                             f"'{path.name}' has more than 1,024 bytes of member names (1,024 for "
+                             f"each entry MAX_PACKAGE_MEMBERS allows), so nothing from it was imported.")
+            self.assert_unreadable(path)
+        with patch.object(settings, "max_package_members", 100):
+            self.assertEqual(packager.read_manifest(path), MANIFEST)
+
     def test_embedded_copy_matches(self):
         document = (ROOT / "IMPLEMENTATION.md").read_text()
         for name in ("api/services/packager.py", "api/routers/transfer.py"):

@@ -370,6 +370,12 @@ class DefaultTests(unittest.TestCase):
         self.assertEqual(fields["max_package_expanded_bytes"].default, 16 * 1024 ** 3)
         self.assertEqual(fields["max_package_members"].default, 100000)
 
+    def test_the_name_bound_with_the_default_cap(self):
+        # Reviewer (#1050): 1,024 bytes of names for each entry, 102,400,000 at the default cap.
+        self.assertEqual(packager.NAME_BYTES_PER_ENTRY, 1024)
+        with patch.object(settings, "max_package_members", 100000):
+            self.assertEqual(packager._Budget("p").max_name_bytes, 102_400_000)
+
 
 class OpenPackageTests(Fixture):
     def open(self, archive):
@@ -882,6 +888,52 @@ class HeaderReaderTests(unittest.TestCase):
             read(NAME_BYTES_MAX + 1)
         self.assertEqual(caught.exception.message, names_message("p"))
         self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
+    def read_names(self, members):
+        """Read `members` (TarInfo, after the top directory and manifest) through a bounded reader."""
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            top = tarfile.TarInfo(TOP)
+            top.type, top.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(top)
+            info = tarfile.TarInfo(f"{TOP}/manifest.json")
+            info.size = len(MANIFEST)
+            tar.addfile(info, io.BytesIO(MANIFEST))
+            for member in members:
+                tar.addfile(member)
+        tarinfo = packager._bounded_tarinfo(packager._Budget("p"))
+        with tarfile.open(fileobj=io.BytesIO(out.getvalue()), mode="r:gz", tarinfo=tarinfo) as tar:
+            return tar.getmembers()
+
+    def test_link_names_count_toward_the_name_bound(self):
+        # Reviewer (#1050): the bound adds link names to names. Nine symbolic links with
+        # short names: link names of 2,300 bytes pass 20,480 together, 2,000 don't.
+        def links(length):
+            out = []
+            for i in range(9):
+                link = tarfile.TarInfo(f"{TOP}/link-{i}")
+                link.type, link.linkname = tarfile.SYMTYPE, "t" * length
+                out.append(link)
+            return out
+
+        self.assertEqual(len(self.read_names(links(2000))), 11)
+        with self.assertRaises(packager.PackageError) as caught:
+            self.read_names(links(2300))
+        self.assertEqual(caught.exception.code, "PACKAGE_UNREADABLE")
+        self.assertEqual(caught.exception.message, names_message("p"))
+        self.assertEqual(caught.exception.detail, {"limit": NAME_BYTES_MAX})
+
+    def test_member_names_are_counted_as_utf8_bytes(self):
+        # Reviewer (#1050): names count in UTF-8 bytes, not characters. Nine names of 1,200
+        # characters: ASCII ones (about 10,900 bytes in all) are read; two-byte ones (about
+        # 21,700 bytes) are refused, with fewer characters than the bound.
+        def files(char):
+            return [tarfile.TarInfo(f"{TOP}/{i}-" + char * 1200) for i in range(9)]
+
+        self.assertEqual(len(self.read_names(files("e"))), 11)
+        with self.assertRaises(packager.PackageError) as caught:
+            self.read_names(files("\u00e9"))
+        self.assertEqual(caught.exception.message, names_message("p"))
 
     def test_a_read_with_no_bound_is_refused(self):
         for args in ((), (-1,), (None,)):
