@@ -13,7 +13,7 @@ Read `reference.md` in this directory before starting. It defines severities, th
 
 **The PR's creator is notified once:** by the recap review you post when the evaluation completes. Until then, post nothing on the PR (no comments, reviews or labels). Track the claim and progress with commit statuses instead.
 
-**A PR is evaluated as it will merge:** its unchanged head merged with the current `develop`, built locally and never pushed (the **evaluated commit**, see `reference.md`). Statuses, the recap and labels stay on the head (the **reviewed SHA**).
+**A PR is evaluated as it will merge:** its unchanged head merged with `develop` at the batch's develop SHA ("Batches" in `reference.md`), built locally and never pushed (the **evaluated commit**, see `reference.md`). Statuses, the recap and labels stay on the head (the **reviewed SHA**).
 
 ## Inputs
 
@@ -166,7 +166,7 @@ Either way, the script has already torn the verify project down: confirm it as "
 
 1. **Check the head and `develop`.** Run `gh pr view N --json headRefOid` and `git fetch -q origin develop && git rev-parse origin/develop`.
    - If the head is no longer the reviewed SHA, the recap says so (see `reference.md`), and **no labels are applied**.
-   - If `develop` has moved since the evaluated commit was built, the recap says so: the evaluated commit is no longer what would merge.
+   - If `develop` has moved from the batch's develop SHA, check how, as merge check 3 in `CLAUDE.md` does. Moved only by merges of this batch's PRs: that is normal under the batch rule, the recap adds nothing, and merge check 3 decides whether this PR can still merge. Moved for any other reason: the recap says so (see `reference.md`).
 2. **Post the recap.** First look for an existing recap for this SHA (the search in `reference.md`, "The recap review"): never post a second one. Then post one review, `event: COMMENT`, `commit_id` = the reviewed SHA. It combines every findings file: all inline comments with `side: RIGHT`, each body prefixed with its check name, plus the recap body from `reference.md`.
 
    ```bash
