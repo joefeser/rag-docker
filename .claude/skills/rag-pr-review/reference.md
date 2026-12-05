@@ -13,11 +13,20 @@ When every check has finished, the coordinator posts **one** recap review, and t
 | | What it is | Used for |
 |---|---|---|
 | **Reviewed SHA** | The PR's head commit, as its author pushed it. Bundle folder `worktree/`. | Reading and citing the PR's code (`path:line`), inline comments, commit statuses, the recap and labels. The evaluation belongs to it. |
-| **Evaluated commit** | The reviewed SHA merged with `origin/develop`, made locally by the coordinator and never pushed. Bundle folder `merged/`. It's the reviewed SHA itself when the head already contains `develop`. | Running tests, and the build check. It's what `develop` would become if the PR merged now. |
+| **Evaluated commit** | The reviewed SHA merged with `develop` at the batch's develop SHA ("Batches"), made locally by the coordinator and never pushed. Bundle folder `merged/`. It's the reviewed SHA itself when the head already contains `develop`. | Running tests, and the build check. It's what `develop` would become if the PR merged now. |
 
 - The PR's own changes are the ones in `diff.patch`. Everything else in `merged/` is `develop`, which the maintainer already controls. But `develop` decides what runs: its Dockerfiles, compose files, entrypoints and scripts can execute a file the PR added. So security reads `merged/` as well as the head, at the PR's turn.
 - Read `merged/` wherever the PR's code interacts with code that `develop` changed after the PR's base.
 - Never push the evaluated commit, and never change git config.
+
+## Batches
+
+One `rag-pr-review` run over a queue is one batch (maintainer decision, 2026-12-03, #1035).
+
+- **One develop SHA:** the coordinator fixes it before the first PR, as `origin/develop` after `git fetch origin develop`. Every PR of the run is evaluated against it, at its own turn, even when `develop` moves during the run. Each claim status carries it.
+- **A resumed run** (SKILL.md step 4) keeps the develop SHA in its claim, the batch's, whatever `develop` has done since.
+- **Merging:** the PRs the run finds READY TO MERGE may merge one after another. Merge check 3 in `CLAUDE.md` accepts a `develop` that moved only by merges of other PRs from the same batch, when no two of those PRs and the one merging change the same file. A PR that shares a file with an already-merged batch PR needs a new evaluation, in the next run's batch, like any PR evaluated later.
+- **The batch report** (SKILL.md step 10) goes to the user after the last PR: the batch's develop SHA; each PR's result as usual; the READY TO MERGE PRs in queue order; the READY PRs that change the same file, of which only the first to merge can merge on this evaluation; and that the evaluations hold while `develop` moves only by this batch's merges, with CI `verify` green on `develop` after the last one. Nothing more is posted on GitHub: each recap's "Evaluated as" field already names the batch's develop SHA.
 
 ## Severities
 
@@ -173,7 +182,7 @@ Commit statuses on the reviewed commit are the evaluation's claim and its live p
 |---|---|
 | `rag-pr-review` | The whole evaluation. `pending` = claimed or running; `success` = READY TO MERGE; `failure` = NOT READY; `error` = abandoned. |
 | `rag-pr-review/coding`, `/security`, `/tests`, `/build` | One check each. `pending` = waiting or running; `success` = passed; `failure` = failed; `error` = not run or not concluded. |
-| `rag-pr-review/go-ahead` | Cross-repository PRs only: the maintainer's answer on building and running this PR's evaluated commit. `success` = yes, `failure` = no. It sits on the head, and its description holds the UTC time of the answer and the develop SHA the evaluated commit was built on, for example `yes 2026-09-28T23:10Z, develop b69e21b2c89a20087f20c8452dab038989e0e778` (the full SHA, compared as a string with `git rev-parse origin/develop`). Head plus develop SHA identify the evaluated tree (a rebuilt `commit-tree` commit gets a new SHA, but the same tree). Set it the moment the user answers. A resumed run reuses it only if `develop` is still at that SHA; otherwise security runs again and the user is asked again. |
+| `rag-pr-review/go-ahead` | Cross-repository PRs only: the maintainer's answer on building and running this PR's evaluated commit. `success` = yes, `failure` = no. It sits on the head, and its description holds the UTC time of the answer and the develop SHA the evaluated commit was built on, for example `yes 2026-09-28T23:10Z, develop b69e21b2c89a20087f20c8452dab038989e0e778` (the full SHA, compared as a string with the claim's develop SHA). Head plus develop SHA identify the evaluated tree (a rebuilt `commit-tree` commit gets a new SHA, but the same tree). Set it the moment the user answers. A resumed run keeps its claim's develop SHA ("Batches") and reuses the go-ahead when it names that SHA; otherwise security runs again and the user is asked again. |
 
 ```bash
 gh api repos/mikesilvers/rag-docker/statuses/<sha> --method POST \

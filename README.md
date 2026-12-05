@@ -1882,9 +1882,9 @@ reads its model volume, to copy the models. That guards against accidents,
 not hostile code: a branch's scripts run on your host with full access to
 Docker. Exits non-zero if any check fails, so it can gate a commit.
 
-Every pull request to `develop` or `main` also runs it in GitHub Actions, with
-`RAG_SKIP_SLOW=1` (`.github/workflows/verify.yml`, the badge above). See
-"Continuous integration" in `scripts/verify/README.md`.
+Every pull request to `develop` or `main`, and every push to `develop`, also
+runs it in GitHub Actions, with `RAG_SKIP_SLOW=1` (`.github/workflows/verify.yml`,
+the badge above). See "Continuous integration" in `scripts/verify/README.md`.
 
 These are integration tests on purpose. Every defect this project has produced
 was invisible to a unit test of the same function: a parser dependency missing
