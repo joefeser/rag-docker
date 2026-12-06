@@ -1364,6 +1364,36 @@ read as they are.
   or a `.jsonl.gz` that decompresses to more than 512 MB, can't be re-chunked on
   1.3.1.
 
+### Upgrading to 1.4.1: stricter package checks
+
+Update from 1.4.0 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept: there is no schema,
+migration, setting, model, dependency or volume change, and there are no other
+steps to take.
+
+The only change you may see is in reading packages (#1032, #1055, #1064):
+
+- **Oversized archive headers are refused.** Import refuses a package whose tar
+  header records (long names, PAX records or a sparse map) take more than 65,536
+  bytes for one entry, or more than 2,048 bytes for each entry
+  `MAX_PACKAGE_MEMBERS` allows, and a package with a global PAX header:
+  `PACKAGE_UNREADABLE`.
+- **Member names are bounded.** Import refuses a package whose member names add
+  up to more than 1,024 bytes for each entry `MAX_PACKAGE_MEMBERS` allows:
+  `PACKAGE_UNREADABLE`.
+- **The package list applies the same limits.** The Transfer page's list
+  (`GET /packages`) reads headers with these limits and counts entries as import
+  does, so a package that breaks one of them, or has more than
+  `MAX_PACKAGE_MEMBERS` entries before its manifest, is listed as unreadable
+  (`readable: false`).
+- **Packages rag-docker exports are not affected.** Its writer uses about 1 KiB
+  of header records per member, no global PAX header and names of at most 845
+  bytes, so they import and list as before. Only a package made or changed by
+  other tools can be refused.
+- **Going back to 1.4.0.** With no schema change, 1.4.0 opens the same data:
+  check out `v1.4.0` and rebuild as in [2. Rebuild and
+  restart](#2-rebuild-and-restart).
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
