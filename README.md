@@ -1381,11 +1381,15 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
 - **Member names are bounded.** Import refuses a package whose member names add
   up to more than 1,024 bytes for each entry `MAX_PACKAGE_MEMBERS` allows:
   `PACKAGE_UNREADABLE`.
-- **The package list applies the same limits.** The Transfer page's list
-  (`GET /packages`) reads headers with these limits and counts entries as import
-  does, so a package that breaks one of them, or has more than
-  `MAX_PACKAGE_MEMBERS` entries before its manifest, is listed as unreadable
-  (`readable: false`).
+- **The package list applies the same limits to unencrypted packages.** The
+  Transfer page's list (`GET /packages`) reads an unencrypted package's headers
+  with these limits and counts entries as import does, so one that breaks one of
+  them, or has more than `MAX_PACKAGE_MEMBERS` entries before its manifest, is
+  listed as unreadable (`readable: false`). An encrypted package
+  (`.tar.gz.age`) is listed from its encryption header only, since what is
+  inside can't be read without its passphrase or key, so the list can show it
+  as readable. Import decrypts it and then applies the same checks, so one that
+  breaks a limit is refused then.
 - **Packages rag-docker exports are not affected.** Its writer uses about 1 KiB
   of header records per member, no global PAX header and names of at most 845
   bytes, so they import and list as before. Only a package made or changed by
