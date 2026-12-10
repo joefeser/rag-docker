@@ -91,8 +91,10 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
         self.wire()
 
     async def test_ollama_health_missing_models_is_error_without_exception(self):
-        llm, embed = settings.llm_model.split(':')[0], settings.embed_model.split(':')[0]
-        for models, expected in (([], 'error'), ([llm + ':x'], 'error'), ([llm + ':x', embed + ':y'], 'ok')):
+        # Reviewer: a model is present only under its exact name:tag (#673),
+        # and the build model is checked too (#671).
+        answer, build, embed = settings.answer_model, settings.build_model, settings.embed_model
+        for models, expected in (([], 'error'), ([answer], 'error'), ([answer, build, embed], 'ok')):
             with self.subTest(models=models):
                 class Client:
                     async def __aenter__(self): return self
@@ -103,7 +105,7 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(ollama.httpx, 'AsyncClient', return_value=Client()), ot.bind((self.runtime, None)):
                     health = await ollama.check_health()
                 ok = expected == 'ok'
-                self.assertEqual(health['llm']['status'] == 'ok' and health['embed']['status'] == 'ok', ok)
+                self.assertEqual(all(health[k]['status'] == 'ok' for k in ('llm', 'build_llm', 'embed')), ok)
                 result = self.spans('ollama.health')[-1]
                 self.assertEqual(result.attributes['rag.outcome'], expected)
                 self.assertNotIn('error.type', result.attributes)

@@ -73598,8 +73598,10 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
         self.wire()
 
     async def test_ollama_health_missing_models_is_error_without_exception(self):
-        llm, embed = settings.llm_model.split(':')[0], settings.embed_model.split(':')[0]
-        for models, expected in (([], 'error'), ([llm + ':x'], 'error'), ([llm + ':x', embed + ':y'], 'ok')):
+        # Reviewer: a model is present only under its exact name:tag (#673),
+        # and the build model is checked too (#671).
+        answer, build, embed = settings.answer_model, settings.build_model, settings.embed_model
+        for models, expected in (([], 'error'), ([answer], 'error'), ([answer, build, embed], 'ok')):
             with self.subTest(models=models):
                 class Client:
                     async def __aenter__(self): return self
@@ -73610,7 +73612,7 @@ class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(ollama.httpx, 'AsyncClient', return_value=Client()), ot.bind((self.runtime, None)):
                     health = await ollama.check_health()
                 ok = expected == 'ok'
-                self.assertEqual(health['llm']['status'] == 'ok' and health['embed']['status'] == 'ok', ok)
+                self.assertEqual(all(health[k]['status'] == 'ok' for k in ('llm', 'build_llm', 'embed')), ok)
                 result = self.spans('ollama.health')[-1]
                 self.assertEqual(result.attributes['rag.outcome'], expected)
                 self.assertNotIn('error.type', result.attributes)
@@ -73801,6 +73803,33 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({'http.route':'POST /query','http.method':'POST','http.status_class':'unknown','rag.outcome':'error'},labels)
         self.assertTrue(any(p['http.method']=='unknown' for p in labels))
         self.assertTrue(any(p['rag.outcome']=='cancelled' for p in labels))
+        self.assertNotIn(SECRET,str(labels))
+
+    async def test_error_after_2xx_stream_start_keeps_observed_class_and_counts_once(self):
+        # Reviewer (#508 item 2): an exception after a 200 stream has started
+        # keeps the observed 2xx class, records the error once, and releases
+        # the active-request gauge.
+        app=FastAPI()
+        app.state.telemetry=self.runtime
+        app.add_middleware(ot.RequestTracing)
+        from fastapi.responses import StreamingResponse
+        @app.get('/health')
+        async def broken_stream():
+            async def chunks():
+                yield b'a'
+                raise ValueError(SECRET)
+            return StreamingResponse(chunks())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,raise_app_exceptions=False),base_url='http://test') as client:
+            try:
+                response=await client.get('/health')
+                self.assertEqual(response.status_code,200)
+            except httpx.HTTPError:
+                pass
+        self.assertEqual(self.total('rag.api.requests'),1)
+        self.assertEqual(self.total('rag.api.duration','count'),1)
+        self.assertEqual(self.total('rag.api.active'),0)
+        labels=[dict(p.attributes) for p in self.metrics()['rag.api.requests'].data.data_points]
+        self.assertEqual(labels,[{'http.route':'GET /health','http.method':'GET','http.status_class':'2xx','rag.outcome':'error'}])
         self.assertNotIn(SECRET,str(labels))
 
     async def test_cardinality_before_aggregation_and_concurrent_job_tokens(self):
@@ -74240,6 +74269,9 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
     wire = tracing_fixture.TracingTests.wire
     until = tracing_fixture.TracingTests.until
     lineage = tracing_fixture.TracingTests.lineage
+    # Reviewer: the iterator duration test reads these (#508 item 4).
+    metrics = OperationsTests.metrics
+    total = OperationsTests.total
 
     async def asyncSetUp(self):
         await tracing_fixture.TracingTests.asyncSetUp(self)
@@ -74320,7 +74352,8 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         errors=[p for p in metrics['rag.dependency.errors'].data.data_points
                 if p.attributes['rag.dependency']=='weaviate.config']
         self.assertEqual(sum(p.value for p in errors),1)
-        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'internal':1})
+        # Reviewer: the failing fetch raises ValueError, a validation error.
+        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'validation':1})
         self.assertEqual(len([r for r in self.logs
             if r['attributes'].get('rag.dependency')=='weaviate.config']),2)
 
@@ -74348,9 +74381,11 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
                 with ot.bind((self.runtime,None)), ot.span('rag.export'):
                     iterator = ot.iterate(Pulls)
                     self.assertEqual(next(iterator),1)
-                    time.sleep(.2)
+                    # Reviewer: caller work between yields advances the
+                    # telemetry clock too, so counting it would show.
+                    time.sleep(.2); clock[0] += 1
                     self.assertEqual(next(iterator),2)
-                    time.sleep(.2)
+                    time.sleep(.2); clock[0] += 1
                     with self.assertRaises(StopIteration):
                         next(iterator)
         finally:
