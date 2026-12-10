@@ -5046,6 +5046,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
 
 - [ ] Request and dependency tracing classify Weaviate 4.23.1 timeouts as `timeout` and its connection, startup, gRPC-unavailable and closed-client failures as `connection`, including a connection error in `__cause__`; API 4xx responses retain `rag.outcome=error` with unset server-span status and 5xx responses set server-span status `ERROR` (#283, #507). Rollback deletion and listed-name iteration have dependency spans.
   *Evidence pending: `scripts/tests/test_tracing.py` and `scripts/tests/test_tracing_review.py` in the built API image with `--network none` (suite 01), after Mike's clean security review and explicit go-ahead; these tests have not been run.*
+- [ ] API request status class reflects only an observed `http.response.start`: a pre-start exception retains `unknown` while recording `rag.outcome=error`, an exception after a 2xx start retains the observed 2xx class while recording the error, and cancellation counts once and releases active-request state. Iterator calls count once per iterator; `rag.dependency.duration` sums only underlying `next()` pull time and excludes caller work between yields, while its trace span may cover iterator lifetime. Active-health suppression locking applies only to `rag.api.active` and `rag.job.active`; malformed job tokens, unapproved log bodies and error dimensions are sanitized.
+  *Evidence pending: `scripts/tests/test_telemetry_operations.py` and `scripts/tests/test_telemetry.py` after Mike's clean security review and explicit go-ahead; these tests have not been run.*
 
 ### 10.6 Authentication (#25)
 
@@ -5654,6 +5656,21 @@ scope exit and represent current process concurrency, not persisted history.
 Loading durable job records, including marking interrupted jobs after restart,
 does not create execution counts, durations or active work. Logical-name replacement
 backend calls use the existing finite dependency labels; source names remain excluded.
+
+Request status class is observation-based: only an observed
+`http.response.start` supplies the class. An exception before that point leaves
+`unknown` and records the error outcome; an exception after a 2xx response start
+keeps the observed 2xx class while recording the error. Cancellation contributes
+one request completion and releases its active gauge. For `weaviate.iterate`,
+one call is counted per iterator and duration sums time inside each `next()`
+pull only, excluding caller processing between yields; the trace span may cover
+the iterator's full lifetime.
+
+Only updates to `rag.api.active` and `rag.job.active` serialize through the
+active-health suppression lock. Updates to other counters and histograms do not
+wait on that lock. Malformed `rag.job_token` values and log bodies outside the
+fixed allowlist are dropped before queueing and at export; dependency error
+counts retain the approved `error.type` dimension.
 
 Finite dimensions are validated before aggregation, restricted per instrument
 by SDK views, and checked again during protobuf rebuilding. Valid multiple

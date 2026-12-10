@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -456,6 +457,30 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('rag.job.active',{m.name for m in metrics})
             self.assertTrue({'rag.job.completed','rag.job.duration'}<={m.name for m in metrics})
 
+    async def test_unrelated_metric_update_does_not_wait_for_active_health_lock(self):
+        self.runtime.meter.create_counter('rag.dependency.calls')
+        operation = ot.Operation(self.runtime, 'weaviate.query')
+        started = threading.Event()
+        finished = threading.Event()
+        result = []
+        def update():
+            started.set()
+            result.append(operation.measure('rag.dependency.calls', 1,
+                {'rag.dependency':'weaviate.query','rag.outcome':'ok'}))
+            finished.set()
+        self.runtime._active_health.lock.acquire()
+        worker = threading.Thread(target=update)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(5))
+            completed_without_active_lock = finished.wait(.5)
+        finally:
+            self.runtime._active_health.lock.release()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_active_lock)
+        self.assertEqual(result, [True])
+
     async def test_operation_local_rejection_keeps_active_instruments_available(self):
         from unittest.mock import Mock
         from opentelemetry.exporter.otlp.proto.common.metrics_encoder import encode_metrics
@@ -610,8 +635,35 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         errors=[p for p in metrics['rag.dependency.errors'].data.data_points
                 if p.attributes['rag.dependency']=='weaviate.config']
         self.assertEqual(sum(p.value for p in errors),1)
+        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'internal':1})
         self.assertEqual(len([r for r in self.logs
             if r['attributes'].get('rag.dependency')=='weaviate.config']),2)
+
+    async def test_iterator_duration_excludes_caller_delay_but_span_covers_lifetime(self):
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.runtime.tracer = tracer_provider.get_tracer('iterator-duration-test')
+        try:
+            with ot.bind((self.runtime,None)), ot.span('rag.export'):
+                iterator = ot.iterate(lambda: iter((1,2)))
+                self.assertEqual(next(iterator),1)
+                time.sleep(.2)
+                self.assertEqual(next(iterator),2)
+                time.sleep(.2)
+                with self.assertRaises(StopIteration):
+                    next(iterator)
+        finally:
+            tracer_provider.shutdown()
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'weaviate.iterate']
+        self.assertEqual(len(spans),1)
+        self.assertGreater(spans[0].end_time - spans[0].start_time,300_000_000)
+        self.assertEqual(self.total('rag.dependency.calls'),1)
+        duration_points = self.metrics()['rag.dependency.duration'].data.data_points
+        self.assertEqual(sum(point.count for point in duration_points),1)
+        self.assertLess(sum(point.sum for point in duration_points),.1)
 
     async def test_real_iterator_terminal_cancellation_metrics(self):
         await tracing_fixture.TracingTests.test_iterator_terminal_outcomes_and_context(self)

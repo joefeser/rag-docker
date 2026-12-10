@@ -70679,17 +70679,26 @@ class SafeInstrument:
                 return False
         except Exception:
             return False
+        # Only active gauges need serialization with their ambiguous-failure
+        # suppression state. Other metrics must not queue behind that lock.
+        if self.name in self._health.NAMES:
+            with self._health.lock:
+                if self.name in self._health.snapshot():
+                    return False
+                try:
+                    getattr(self.instrument, method)(value, clean)
+                    return True
+                except Exception:
+                    self._health.suppress(self.name)
+                    return False
         # Input rejection does not taint an instrument. Once the SDK is called,
         # a raised error cannot tell us whether it already changed aggregation.
-        with self._health.lock:
-            if self.name in self._health.snapshot():
-                return False
-            try:
-                getattr(self.instrument, method)(value, clean)
-                return True
-            except Exception:
-                self._health.suppress(self.name)
-                return False
+        try:
+            getattr(self.instrument, method)(value, clean)
+            return True
+        except Exception:
+            self._health.suppress(self.name)
+            return False
 
     def add(self, amount, attributes=None, context=None):
         return self._measure("add", amount, attributes)
@@ -71142,6 +71151,7 @@ class Operation:
         self.category = "api" if name == "rag.request" else ("job" if name in JOB_NAMES else ("dependency" if name in DEPENDENCIES else None))
         self.attributes = {"rag.outcome": "ok"}
         self.started = time.monotonic()
+        self.duration = None
         self.active = None
         self.closed = False
         if self.category == "job":
@@ -71156,7 +71166,8 @@ class Operation:
             if self.runtime.meter is not None:
                 kind = METRICS[name][0]
                 instrument = getattr(self.runtime.meter, kind)(name)
-                if name in self.runtime._active_health.snapshot():
+                if (name in self.runtime._active_health.NAMES
+                        and name in self.runtime._active_health.snapshot()):
                     return False
                 if (instrument.record if kind == "create_histogram" else instrument.add)(value, attributes) is not False:
                     return True
@@ -71186,7 +71197,10 @@ class Operation:
         attrs["rag.outcome"] = "error" if attrs["rag.outcome"] == "partial" else attrs["rag.outcome"]
         count = {"api": ".requests", "job": ".completed", "dependency": ".calls"}[self.category]
         self.measure(prefix + count, 1, attrs)
-        self.measure(prefix + ".duration", max(0, time.monotonic() - self.started), attrs)
+        duration = self.duration
+        if duration is None:
+            duration = max(0, time.monotonic() - self.started)
+        self.measure(prefix + ".duration", duration, attrs)
         if self.category == "dependency" and attrs["rag.outcome"] == "error":
             attrs.setdefault("error.type", "internal")
             self.measure(prefix + ".errors", 1, attrs)
@@ -71425,6 +71439,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             except Exception:
                 pass
     state = Operation(runtime, "weaviate.iterate", current) if runtime is not None else None
+    if state is not None:
+        # The iterator is one call, but its duration excludes caller work
+        # between pulls and includes only time inside next().
+        state.duration = 0.0
 
     @contextmanager
     def activate():
@@ -71446,10 +71464,14 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             iterator = iter(fn(*args, **kwargs))
         while True:
             with activate():
+                started = time.monotonic()
                 try:
                     item = next(iterator)
                 except StopIteration:
                     return
+                finally:
+                    if state is not None:
+                        state.duration += max(0, time.monotonic() - started)
             # Neither tracing nor operational context may escape into caller.
             yield item
     except BaseException as exc:
@@ -72153,6 +72175,28 @@ class TelemetryTests(unittest.TestCase):
                 self.assertEqual(len(processor._queue), len(malformed)*6)
                 self.assertTrue(runtime.force_flush())
                 self.assertNotIn(SECRET.encode(), dict(records)['/v1/logs'])
+            finally:
+                self.assertTrue(runtime.shutdown())
+
+    def test_malformed_job_tokens_and_unapproved_log_bodies_are_removed(self):
+        malformed_tokens = ('A' * 32, 'a' * 31, SECRET, None, 1)
+        with receiver() as (env, records):
+            runtime = bootstrap({**env, 'RAG_OTEL_TRACES':'false', 'RAG_OTEL_METRICS':'false',
+                                 'RAG_OTEL_INTERVAL_MS':'60000', 'RAG_OTEL_BATCH_SIZE':'128'})
+            try:
+                processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
+                for token in malformed_tokens:
+                    with self.subTest(token_type=type(token).__name__):
+                        runtime.logger.emit(body=SECRET, attributes={'rag.job_token':token})
+                        queued = processor._queue[-1].log_record
+                        self.assertEqual(dict(queued.attributes), {})
+                        self.assertEqual(queued.body, 'rag.operation')
+                self.assertTrue(runtime.force_flush())
+                payload = dict(records)['/v1/logs']
+                self.assertNotIn(SECRET.encode(), payload)
+                logs = ExportLogsServiceRequest.FromString(payload).resource_logs[0].scope_logs[0].log_records
+                self.assertEqual(len(logs), len(malformed_tokens))
+                self.assertTrue(all(log.body.string_value == 'rag.operation' and not log.attributes for log in logs))
             finally:
                 self.assertTrue(runtime.shutdown())
 
@@ -73645,6 +73689,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -74097,6 +74142,30 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('rag.job.active',{m.name for m in metrics})
             self.assertTrue({'rag.job.completed','rag.job.duration'}<={m.name for m in metrics})
 
+    async def test_unrelated_metric_update_does_not_wait_for_active_health_lock(self):
+        self.runtime.meter.create_counter('rag.dependency.calls')
+        operation = ot.Operation(self.runtime, 'weaviate.query')
+        started = threading.Event()
+        finished = threading.Event()
+        result = []
+        def update():
+            started.set()
+            result.append(operation.measure('rag.dependency.calls', 1,
+                {'rag.dependency':'weaviate.query','rag.outcome':'ok'}))
+            finished.set()
+        self.runtime._active_health.lock.acquire()
+        worker = threading.Thread(target=update)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(5))
+            completed_without_active_lock = finished.wait(.5)
+        finally:
+            self.runtime._active_health.lock.release()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_active_lock)
+        self.assertEqual(result, [True])
+
     async def test_operation_local_rejection_keeps_active_instruments_available(self):
         from unittest.mock import Mock
         from opentelemetry.exporter.otlp.proto.common.metrics_encoder import encode_metrics
@@ -74251,8 +74320,35 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         errors=[p for p in metrics['rag.dependency.errors'].data.data_points
                 if p.attributes['rag.dependency']=='weaviate.config']
         self.assertEqual(sum(p.value for p in errors),1)
+        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'internal':1})
         self.assertEqual(len([r for r in self.logs
             if r['attributes'].get('rag.dependency')=='weaviate.config']),2)
+
+    async def test_iterator_duration_excludes_caller_delay_but_span_covers_lifetime(self):
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.runtime.tracer = tracer_provider.get_tracer('iterator-duration-test')
+        try:
+            with ot.bind((self.runtime,None)), ot.span('rag.export'):
+                iterator = ot.iterate(lambda: iter((1,2)))
+                self.assertEqual(next(iterator),1)
+                time.sleep(.2)
+                self.assertEqual(next(iterator),2)
+                time.sleep(.2)
+                with self.assertRaises(StopIteration):
+                    next(iterator)
+        finally:
+            tracer_provider.shutdown()
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'weaviate.iterate']
+        self.assertEqual(len(spans),1)
+        self.assertGreater(spans[0].end_time - spans[0].start_time,300_000_000)
+        self.assertEqual(self.total('rag.dependency.calls'),1)
+        duration_points = self.metrics()['rag.dependency.duration'].data.data_points
+        self.assertEqual(sum(point.count for point in duration_points),1)
+        self.assertLess(sum(point.sum for point in duration_points),.1)
 
     async def test_real_iterator_terminal_cancellation_metrics(self):
         await tracing_fixture.TracingTests.test_iterator_terminal_outcomes_and_context(self)
