@@ -2379,6 +2379,10 @@ jobs keep separate contexts, and thread context is restored after execution.
 Application job/session IDs are not exported. Caught and partial failures mark
 safe outcomes without changing existing responses or durable job accounting.
 
+For HTTP requests, `http.status_class` uses only an observed response start. A
+4xx still records `rag.outcome=error` but leaves the server span status unset;
+a 5xx records the error outcome and sets the server span status to `ERROR`.
+
 Tracing preserves existing shutdown and cancellation behavior. Cancelling a
 waiter does not stop a running thread; that thread's span ends when its actual
 work exits. Async cancellation and existing timeouts close their spans. The API

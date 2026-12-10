@@ -881,9 +881,23 @@ def admitted(fn):
 
 def error_type(exc):
     import httpx
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc.__cause__, (TimeoutError, httpx.TimeoutException)):
+    try:
+        from weaviate.exceptions import (WeaviateClosedClientError, WeaviateConnectionError,
+                                         WeaviateGRPCUnavailableError, WeaviateStartUpError,
+                                         WeaviateTimeoutError)
+    except Exception:
+        weaviate_timeout_errors = ()
+        weaviate_connection_errors = ()
+    else:
+        weaviate_timeout_errors = (WeaviateTimeoutError,)
+        weaviate_connection_errors = (WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                      WeaviateStartUpError, WeaviateClosedClientError)
+    cause = getattr(exc, "__cause__", None)
+    timeout_errors = (TimeoutError, httpx.TimeoutException) + weaviate_timeout_errors
+    connection_errors = (ConnectionError, httpx.TransportError) + weaviate_connection_errors
+    if isinstance(exc, timeout_errors) or isinstance(cause, timeout_errors):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.TransportError)):
+    if isinstance(exc, connection_errors) or isinstance(cause, connection_errors):
         return "connection"
     if isinstance(exc, ValueError):
         return "validation"
@@ -1094,6 +1108,10 @@ class RequestTracing:
                             status = message["status"]
                             attribute("http.status_class", str(status // 100) + "xx", request_span)
                             if status >= 400:
+                                # Keep HTTP 4xx in the request outcome metric while
+                                # following OTel HTTP status semantics (no span error).
+                                attribute("rag.outcome", "error", request_span)
+                            if status >= 500:
                                 outcome("error", target=request_span)
                         finally:
                             _operation.reset(state_context)

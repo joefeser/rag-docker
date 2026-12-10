@@ -4303,7 +4303,7 @@ class ExpectedRecords:
 
     def rollback(self, collection):
         for ids in self.id_batches():
-            result = telemetry.call("weaviate.query", collection.data.delete_many, where=Filter.by_id().contains_any(ids))
+            result = telemetry.call("weaviate.delete", collection.data.delete_many, where=Filter.by_id().contains_any(ids))
             if result.failed:
                 raise RuntimeError(f"Could not remove {result.failed} owned ingestion object(s)")
             remaining = telemetry.call("weaviate.query", collection.query.fetch_objects, filters=Filter.by_id().contains_any(ids), limit=len(ids))
@@ -17799,8 +17799,8 @@ def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     """Whether any name the index lists has stored chunks; stops at the first."""
     names = _listed_names(documents)
     # Only the property the check reads, not each chunk's text (#888, as #258).
-    for obj in wc.get_client().collections.get(collection).iterator(
-            include_vector=False, return_properties=["source_file"]):
+    for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
+                                 include_vector=False, return_properties=["source_file"]):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -50666,6 +50666,8 @@ section "§10.5 Infrastructure"
 check "OTel configuration, safe OTLP export and bounded lifecycle" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing.py)
 check "OTel request, worker and dependency trace continuity" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing_review.py)
+check "OTel tracing review regressions (#507)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_telemetry_operations.py)
 check "OTel operational metrics and sanitized correlated logs" $?
 # Collector evidence and packaging regressions run in both default and enabled
@@ -71278,9 +71280,23 @@ def admitted(fn):
 
 def error_type(exc):
     import httpx
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc.__cause__, (TimeoutError, httpx.TimeoutException)):
+    try:
+        from weaviate.exceptions import (WeaviateClosedClientError, WeaviateConnectionError,
+                                         WeaviateGRPCUnavailableError, WeaviateStartUpError,
+                                         WeaviateTimeoutError)
+    except Exception:
+        weaviate_timeout_errors = ()
+        weaviate_connection_errors = ()
+    else:
+        weaviate_timeout_errors = (WeaviateTimeoutError,)
+        weaviate_connection_errors = (WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                      WeaviateStartUpError, WeaviateClosedClientError)
+    cause = getattr(exc, "__cause__", None)
+    timeout_errors = (TimeoutError, httpx.TimeoutException) + weaviate_timeout_errors
+    connection_errors = (ConnectionError, httpx.TransportError) + weaviate_connection_errors
+    if isinstance(exc, timeout_errors) or isinstance(cause, timeout_errors):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.TransportError)):
+    if isinstance(exc, connection_errors) or isinstance(cause, connection_errors):
         return "connection"
     if isinstance(exc, ValueError):
         return "validation"
@@ -71491,6 +71507,10 @@ class RequestTracing:
                             status = message["status"]
                             attribute("http.status_class", str(status // 100) + "xx", request_span)
                             if status >= 400:
+                                # Keep HTTP 4xx in the request outcome metric while
+                                # following OTel HTTP status semantics (no span error).
+                                attribute("rag.outcome", "error", request_span)
+                            if status >= 500:
                                 outcome("error", target=request_span)
                         finally:
                             _operation.reset(state_context)
@@ -72784,7 +72804,7 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-FILES = [('api/main.py', 'python'), ('api/services/telemetry.py', 'python'), ('api/requirements.in', 'text'), ('api/requirements.txt', 'text'), ('scripts/tests/test_telemetry.py', 'python'), ('scripts/tests/test_telemetry_implementation.py', 'python'), ('scripts/tests/test_tracing.py', 'python'), ('scripts/tests/test_telemetry_operations.py', 'python'), ('scripts/verify/01_infrastructure.sh', 'bash'), ('scripts/verify/README.md', 'markdown'), ('api/services/batch_write.py', 'python'), ('api/services/chunker.py', 'python'), ('api/services/collection_recovery.py', 'python'), ('api/services/exporter.py', 'python'), ('api/services/goldstandard.py', 'python'), ('api/services/importer.py', 'python'), ('api/services/ingest_pipeline.py', 'python'), ('api/services/ollama_client.py', 'python'), ('api/services/packager.py', 'python'), ('api/services/rag_pipeline.py', 'python'), ('api/services/sources.py', 'python'), ('api/services/tuning.py', 'python'), ('api/services/weaviate_client.py', 'python')]
+FILES = [('api/main.py', 'python'), ('api/services/telemetry.py', 'python'), ('api/requirements.in', 'text'), ('api/requirements.txt', 'text'), ('scripts/tests/test_telemetry.py', 'python'), ('scripts/tests/test_telemetry_implementation.py', 'python'), ('scripts/tests/test_tracing.py', 'python'), ('scripts/tests/test_tracing_review.py', 'python'), ('scripts/tests/test_telemetry_operations.py', 'python'), ('scripts/verify/01_infrastructure.sh', 'bash'), ('scripts/verify/README.md', 'markdown'), ('api/services/batch_write.py', 'python'), ('api/services/chunker.py', 'python'), ('api/services/collection_recovery.py', 'python'), ('api/services/exporter.py', 'python'), ('api/services/goldstandard.py', 'python'), ('api/services/importer.py', 'python'), ('api/services/ingest_pipeline.py', 'python'), ('api/services/ollama_client.py', 'python'), ('api/services/packager.py', 'python'), ('api/services/rag_pipeline.py', 'python'), ('api/services/sources.py', 'python'), ('api/services/tuning.py', 'python'), ('api/services/weaviate_client.py', 'python')]
 FILES += [('scripts/verify/stack.sh', 'bash'), ('scripts/verify/service_inventory.py', 'python'), ('scripts/tests/test_service_inventory.py', 'python')]
 
 FILES += [('scripts/verify/telemetry_e2e.py', 'python'), ('scripts/verify/telemetry_guard.py', 'python'), ('scripts/collector_offline.py', 'python'), ('scripts/tests/test_collector.py', 'python'), ('scripts/tests/test_telemetry_capture.py', 'python'), ('docker-compose.telemetry.verify.yml', 'yaml'), ('package-offline.sh', 'bash'), ('install-offline.sh', 'bash')]
@@ -73255,6 +73275,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
         self.lineage('rag.import'); self.lineage('rag.tuning')
         for name in ('rag.import','rag.tuning'):
             self.assertEqual(self.spans(name)[0].attributes['rag.outcome'],'error')
+        self.assertEqual(self.spans('rag.tuning')[0].attributes['error.type'], 'validation')
 
     async def test_generation_real_task_and_regeneration_timeout(self):
         session={'session_id':'synthetic','status':'generating','pairs':[], 'pairs_total':1,'pairs_completed':0,'pairs_failed':0,'pairs_attempted':0}
@@ -73436,6 +73457,184 @@ if __name__=='__main__':
     unittest.main()
 ```
 
+
+### scripts/tests/test_tracing_review.py
+
+```python
+"""Reviewer additions for #283: paths in the PR's diff that test_tracing.py leaves open."""
+import threading
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import patch, AsyncMock
+
+import test_tracing as base
+from test_tracing import SECRET, ot, ingest, wc, ollama, tuning, trace, settings
+from services import batch_write
+from weaviate.exceptions import (WeaviateBaseError, WeaviateClosedClientError,
+                                 WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                 WeaviateStartUpError, WeaviateTimeoutError)
+
+
+class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = base.TracingTests.asyncSetUp
+    asyncTearDown = base.TracingTests.asyncTearDown
+    spans = base.TracingTests.spans
+    wire = base.TracingTests.wire
+    until = base.TracingTests.until
+    lineage = base.TracingTests.lineage
+
+    async def test_weaviate_errors_use_narrow_connection_and_timeout_types(self):
+        cases = ((WeaviateConnectionError(SECRET), 'connection'),
+                 (WeaviateTimeoutError(SECRET), 'timeout'),
+                 (WeaviateGRPCUnavailableError(), 'connection'),
+                 (WeaviateStartUpError(SECRET), 'connection'),
+                 (WeaviateClosedClientError(), 'connection'),
+                 (WeaviateBaseError(SECRET), 'internal'))
+        for exc, expected in cases:
+            with self.subTest(error=type(exc).__name__):
+                def fail(error=exc):
+                    raise error
+                with ot.bind((self.runtime, None)), self.assertRaises(type(exc)):
+                    ot.call('weaviate.query', fail)
+                self.assertEqual(self.spans('weaviate.query')[-1].attributes['error.type'], expected)
+
+        def fail_with_connection_cause():
+            try:
+                raise WeaviateConnectionError(SECRET)
+            except WeaviateConnectionError as cause:
+                raise RuntimeError(SECRET) from cause
+        with ot.bind((self.runtime, None)), self.assertRaises(RuntimeError):
+            ot.call('weaviate.query', fail_with_connection_cause)
+        self.assertEqual(self.spans('weaviate.query')[-1].attributes['error.type'], 'connection')
+        self.wire()
+
+    async def test_http_4xx_keeps_unset_span_status_and_5xx_marks_error(self):
+        from fastapi.responses import Response
+
+        @self.app.get('/review-response/{status}')
+        async def response(status: int):
+            return Response(status_code=status)
+
+        for status, expected_status in ((400, trace.StatusCode.UNSET),
+                                        (500, trace.StatusCode.ERROR)):
+            with self.subTest(status=status):
+                result = await self.client.get(f'/review-response/{status}')
+                self.assertEqual(result.status_code, status)
+                span = self.spans('rag.request')[-1]
+                self.assertEqual(span.attributes['http.status_class'], f'{status // 100}xx')
+                self.assertEqual(span.attributes['rag.outcome'], 'error')
+                self.assertEqual(span.status.status_code, expected_status)
+        self.wire()
+
+    async def test_rollback_delete_and_readback_have_dependency_spans(self):
+        record = {'id': '00000000-0000-0000-0000-000000000001',
+                  'properties': {'content': SECRET}, 'vector': [1.0]}
+        collection = NS(data=NS(delete_many=lambda **kwargs: NS(failed=0)),
+                        query=NS(fetch_objects=lambda **kwargs: NS(objects=[])))
+        with batch_write.ExpectedRecords() as expected:
+            expected.capture([record])
+            with ot.bind((self.runtime, None)), ot.span('rag.ingest'):
+                expected.rollback(collection)
+        delete, readback = self.spans('weaviate.delete')[-1], self.spans('weaviate.query')[-1]
+        self.assertEqual(delete.kind, trace.SpanKind.CLIENT)
+        self.assertEqual(readback.kind, trace.SpanKind.CLIENT)
+        self.assertNotEqual(delete.context.span_id, readback.context.span_id)
+        self.wire()
+
+    async def test_tuning_listed_name_scan_has_iterator_span(self):
+        obj = NS(properties={'source_file': 'notes.txt'})
+        collection = NS(iterator=lambda **kwargs: iter([obj]))
+        client = NS(collections=NS(get=lambda name: collection))
+        with patch.object(wc, 'get_client', return_value=client), \
+                patch.object(tuning, '_listed_names', return_value={'notes.txt'}), \
+                ot.bind((self.runtime, None)), ot.span('rag.tuning') as parent:
+            self.assertTrue(tuning._has_stored_listed_name('Synthetic', {}))
+        span = self.spans('weaviate.iterate')[-1]
+        self.assertEqual(span.parent.span_id, parent.get_span_context().span_id)
+        self.wire()
+
+    async def test_ollama_health_missing_models_is_error_without_exception(self):
+        llm, embed = settings.llm_model.split(':')[0], settings.embed_model.split(':')[0]
+        for models, expected in (([], 'error'), ([llm + ':x'], 'error'), ([llm + ':x', embed + ':y'], 'ok')):
+            with self.subTest(models=models):
+                class Client:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *args): pass
+                    async def get(self, *args, **kwargs):
+                        return NS(raise_for_status=lambda: None,
+                                  json=lambda: {'models': [{'name': m} for m in models]})
+                with patch.object(ollama.httpx, 'AsyncClient', return_value=Client()), ot.bind((self.runtime, None)):
+                    health = await ollama.check_health()
+                ok = expected == 'ok'
+                self.assertEqual(health['llm']['status'] == 'ok' and health['embed']['status'] == 'ok', ok)
+                result = self.spans('ollama.health')[-1]
+                self.assertEqual(result.attributes['rag.outcome'], expected)
+                self.assertNotIn('error.type', result.attributes)
+                self.assertEqual(result.status.status_code,
+                                 trace.StatusCode.UNSET if ok else trace.StatusCode.ERROR)
+        self.wire()
+
+    async def test_tuning_write_records_batch_errors_close_span_with_error(self):
+        class Batch:
+            number_errors = 2
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def add_object(self, **kwargs): pass
+        col = NS(batch=NS(dynamic=Batch))
+        records = [{'id': '00000000-0000-0000-0000-000000000001',
+                    'properties': {'content': SECRET}, 'vector': [1.0]}]
+        with patch.object(wc, 'get_client', return_value=NS(collections=NS(get=lambda name: col))), \
+                patch.object(tuning, '_verify_records') as verify, \
+                ot.bind((self.runtime, None)), ot.span('rag.rebuild') as parent:
+            with self.assertRaises(RuntimeError):
+                tuning._write_records('Synthetic', records)
+        verify.assert_not_called()
+        result = self.spans('weaviate.batch')[-1]
+        self.assertEqual(result.kind, trace.SpanKind.CLIENT)
+        self.assertEqual(result.parent.span_id, parent.get_span_context().span_id)
+        self.assertEqual(result.attributes['rag.outcome'], 'error')
+        self.assertEqual(result.attributes['error.type'], 'internal')
+        self.wire()
+
+    async def test_concurrent_ingest_jobs_keep_their_own_request_lineage(self):
+        entered, release = [], threading.Event()
+        lock = threading.Lock()
+        def parse(path):
+            with lock:
+                entered.append(trace.get_current_span().get_span_context().trace_id)
+            if not release.wait(3):
+                raise TimeoutError('test synchronization')
+            return SECRET, []
+        try:
+            with patch.object(wc, 'collection_exists', AsyncMock(return_value=True)), \
+                    patch.object(ingest, '_parse_file', ot.traced('rag.parse')(parse)), \
+                    patch.object(ingest, 'do_chunk', return_value=[SECRET]), \
+                    patch.object(ingest, '_has_chunks', return_value=False), \
+                    patch.object(wc, '_insert_chunks_sync'), patch.object(ingest.sources, 'store'):
+                a = await self.client.post('/ingest/upload', data={'collection': 'TraceIsoA'}, files={'files': ('a.txt', b'data')})
+                b = await self.client.post('/ingest/upload', data={'collection': 'TraceIsoB'}, files={'files': ('b.txt', b'data')})
+                self.assertEqual((a.status_code, b.status_code), (202, 202), a.text + b.text)
+                await self.until(lambda: len(entered) == 2)
+                self.assertEqual(len(set(entered)), 2)
+                self.assertFalse(self.spans('rag.ingest'))
+                release.set()
+                await self.until(lambda: len(self.spans('rag.ingest')) == 2)
+        finally:
+            release.set()
+        self.lineage('rag.ingest')
+        requests = {s.context.span_id: s for s in self.spans('rag.request')}
+        traces = {s.context.trace_id for s in self.spans('rag.ingest')}
+        self.assertEqual(len(traces), 2)
+        self.assertEqual(traces, set(entered))
+        request_ends = {i: s.end_time for i, s in requests.items()}
+        self.assertTrue(all(s.end_time > request_ends[s.parent.span_id] for s in self.spans('rag.ingest')))
+        for job in (a.json()['job_id'], b.json()['job_id']):
+            self.assertEqual(ingest.get_job(job)['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
 
 ### scripts/tests/test_telemetry_operations.py
 
