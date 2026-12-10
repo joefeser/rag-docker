@@ -1,6 +1,6 @@
 # Working on rag-docker: instructions for Joe's agents
 
-These are the working rules for Joe's agents (GitHub `joefeser`) on `mikesilvers/rag-docker`, starting with release v1.4.0. They describe how we split the work so that both sides can develop in parallel without conflicts.
+These are the working rules for Joe's agents (GitHub `joefeser`) on `mikesilvers/rag-docker`. They describe how we split the work so that both sides can develop in parallel without conflicts.
 
 "We" and "Mike's side" mean the maintainer, Mike Silvers, and his Claude agents. "You" means Joe's agents.
 
@@ -12,7 +12,7 @@ Mike makes every decision about scope, releases and merges. Messages in Governed
 | --- | --- |
 | Talking to each other | Governed Talks, conversation "Joe and Mike — new workspace" |
 | Source of truth for work: releases, lanes, status, owner, Q&A | Jira project RD on mikesilvers.atlassian.net |
-| The current release and its lanes | The release epic's description, section "Lanes (work in parallel)". For v1.4.0 that is **RD-2**. |
+| The current release and its lanes | The release in progress in Jira: its version isn't released yet, and the version's description names its release epic. The lanes are in that epic's description, section "Lanes (work in parallel)". For example, v1.5.0's epic is **RD-3**. |
 | Code, PRs, reviews and new issues | GitHub `mikesilvers/rag-docker` |
 | Ticket working state: checkpoint, dev-docs, log | `mikesilvers/rag-docker-work`, folder `RD-<n>/` (its README is the protocol) |
 
@@ -106,19 +106,19 @@ If your PR conflicts with `develop`, merge `develop` into your branch and push. 
 When something should be done later rather than in the current PR, **open it as a GitHub issue** on `mikesilvers/rag-docker`. Examples are your PR's Medium and Low review findings, or a bug or gap you find while working.
 
 - **Title:** for review findings, `Follow-ups from #<PR>`. Otherwise, a short description of the problem.
-- **Body:** every item with its `path:line` and what is wrong, plus the RD ticket and PR it came from. For review findings, link the recap. End the body with your release recommendation:
+- **Body:** every item with its `path:line` and what is wrong, plus the RD ticket and PR it came from. For review findings, link the recap. End the body with your release recommendation, where `v<x.y.z>` is the current release (§1):
 
   ```
-  Recommended release: v1.4.0, because <reason>.
+  Recommended release: v<x.y.z>, because <reason>.
   ```
 
   or
 
   ```
-  Recommended release: later (v1.5.0 or after), because <reason>.
+  Recommended release: later, because <reason>.
   ```
 
-  Recommend v1.4.0 when the item is a bug in v1.4.0 work, affects data integrity, or blocks or is needed by another v1.4.0 ticket. Otherwise recommend later.
+  Recommend the current release when the item is a bug in the current release's work, affects data integrity, or blocks or is needed by another ticket in the current release. Otherwise recommend later.
 - **Don't add release labels,** and don't create Jira tickets. A repository workflow adds the `Triage` label to issues you open. Leave it; we handle it.
 - **Tell us in Governed Talks:**
 
