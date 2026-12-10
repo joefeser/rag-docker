@@ -646,15 +646,28 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         tracer_provider = TracerProvider()
         tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
         self.runtime.tracer = tracer_provider.get_tracer('iterator-duration-test')
+        clock = [0.0]
+        class Pulls:
+            def __init__(self):
+                self.values = iter((1,2))
+            def __iter__(self):
+                return self
+            def __next__(self):
+                clock[0] += .02
+                return next(self.values)
+        monotonic = lambda: clock[0]
         try:
-            with ot.bind((self.runtime,None)), ot.span('rag.export'):
-                iterator = ot.iterate(lambda: iter((1,2)))
-                self.assertEqual(next(iterator),1)
-                time.sleep(.2)
-                self.assertEqual(next(iterator),2)
-                time.sleep(.2)
-                with self.assertRaises(StopIteration):
-                    next(iterator)
+            # Give telemetry a deterministic pull clock; real caller sleeps below
+            # still make the trace span cover the iterator's full lifetime.
+            with patch.object(ot, 'time', NS(monotonic=monotonic)):
+                with ot.bind((self.runtime,None)), ot.span('rag.export'):
+                    iterator = ot.iterate(Pulls)
+                    self.assertEqual(next(iterator),1)
+                    time.sleep(.2)
+                    self.assertEqual(next(iterator),2)
+                    time.sleep(.2)
+                    with self.assertRaises(StopIteration):
+                        next(iterator)
         finally:
             tracer_provider.shutdown()
         spans = [span for span in exporter.get_finished_spans() if span.name == 'weaviate.iterate']
@@ -663,7 +676,7 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.total('rag.dependency.calls'),1)
         duration_points = self.metrics()['rag.dependency.duration'].data.data_points
         self.assertEqual(sum(point.count for point in duration_points),1)
-        self.assertLess(sum(point.sum for point in duration_points),.1)
+        self.assertAlmostEqual(sum(point.sum for point in duration_points),.06,places=6)
 
     async def test_real_iterator_terminal_cancellation_metrics(self):
         await tracing_fixture.TracingTests.test_iterator_terminal_outcomes_and_context(self)
