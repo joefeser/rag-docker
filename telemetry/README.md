@@ -97,9 +97,13 @@ cost. Local log rotation is not a backend retention policy.
 
 ## Offline bundle
 
-Default packaging/install commands retain their five-image behavior. To include
-the optional image, first pull the exact `image` reference in `telemetry/image.json`
-on the packaging machine, then run (Python 3.11+ required for this optional path):
+Default packaging/install commands retain their five-image behavior. The optional
+path stores the Collector separately as `offline/collector.tar`; it does not add
+that image to the default `images.tar.gz`. On the packaging machine, install
+Python 3.11 or newer before running the optional package command. On the offline
+target, install Python 3.11 or newer before using `install-offline.sh --telemetry`.
+First pull the exact `image` reference in `telemetry/image.json` on the packaging
+machine, then run:
 
 ```sh
 bash package-offline.sh --telemetry rag-docker-offline.tar
@@ -109,14 +113,16 @@ bash install-offline.sh --telemetry
 
 This adds `offline/collector.tar` and an integrity/platform manifest. A bundle
 contains the packaging host's loaded platform image, not both architectures.
-The installer fails locally on missing optional payload or unsupported/mismatched
-architecture. It verifies config identity against the tracked pinned allow-list
-and every layer against that config before passing a reconstructed, tag-free
-archive to Docker. Archive-provided tags/indexes cannot select another image.
-It then starts with the checked local image ID and `--pull never --no-build`;
-registry digest aliases need not survive Docker save/load. Metadata checksums
-alone are not authenticity proofs: obtain the whole source/bundle from a trusted
-publisher. Runtime secret files and ignored planning documents are excluded.
+The installer checks the Python version, archive and integrity/platform manifest
+before Docker commands, then fails locally on an unsupported or mismatched
+architecture. It verifies config identity against the tracked pinned allow-list and every layer
+against that config before loading a reconstructed archive with a locally
+generated tag. Archive-provided tags/indexes cannot select another image. It
+confirms the loaded image ID against the same pin and starts with that immutable
+ID and `--pull never --no-build`; registry digest aliases need not survive
+Docker save/load. Metadata checksums alone are not authenticity proofs: obtain
+the whole source/bundle from a trusted publisher. Runtime secret files and
+ignored planning documents are excluded.
 
 ## Acceptance and limits
 
