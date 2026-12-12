@@ -51,10 +51,12 @@ services:
 The second file is a YAML mapping of header names to values, supplied at runtime
 by the operator or secret manager. Keep it outside the repository and offline
 bundle, with restrictive host permissions. Never commit real credentials. For
-an unauthenticated private destination it may contain `{}`. Combine the operator
-overlay after `docker-compose.telemetry.yml` and retain `--profile telemetry`.
-HTTPS certificate verification stays enabled. The destination is an origin;
-signal paths `/v1/traces`, `/v1/metrics`, `/v1/logs` are added by the exporter.
+an unauthenticated private destination it may contain `{}`. If it contains
+credentials, use an HTTPS destination; HTTP would send those headers in
+plaintext. Combine the operator overlay after `docker-compose.telemetry.yml`
+and retain `--profile telemetry`. HTTPS certificate verification stays enabled.
+The destination is an origin; signal paths `/v1/traces`, `/v1/metrics`,
+`/v1/logs` are added by the exporter.
 This optional destination creates only the egress explicitly chosen by the
 operator. Do not print resolved secret fragments when troubleshooting.
 
