@@ -80,7 +80,7 @@ These rules are the same for both sides:
 - **Checkpoints.** After every step, save the ticket's checkpoint in `mikesilvers/rag-docker-work/RD-<n>/` and push it, so any agent can resume the ticket (see that repository's README).
 - **Run the host tests your change touches.** Don't run the verify stack. The review runs the full verification; for a Markdown-only PR (every changed file is `*.md`), it runs the host tests that read the changed files instead, and CI `verify` is the full run.
 - **Jira status:** In Progress when you start, and In Review when the PR opens. If your access doesn't allow a transition, tell us in Governed Talks and we make it.
-- **Open-PR limit.** Verification runs on one machine, one run at a time, so the release has a shared limit. No new non-Markdown PR from the release opens while 2 or more of the release's non-Markdown PRs, from either side, are waiting for or in review.
+- **Open-PR limit.** Verification runs on one machine, one run at a time, so each side has a limit of one. No new non-Markdown PR from the release opens on your side while 1 of your non-Markdown PRs from the release is waiting for or in review, and the same holds for ours (maintainer decision, 2026-12-10, #1085).
 
   When the limit is reached, finish and push your branch without opening the PR. Post `Prepared: <branch> @ <sha>, waiting for an open-PR slot` in Governed Talks. We tell you when a slot frees. Then merge the current `develop`, re-run your host tests and open the PR.
 
