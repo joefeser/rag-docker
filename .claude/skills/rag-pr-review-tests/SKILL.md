@@ -92,6 +92,30 @@ The previous evaluation already ran the full suite on this PR, and the new head 
 - **The verify record** is the previous evaluation's full run (link its recap) plus these runs.
 - Score any failure as "Flaky failures" says. Map the patch's considerations to tests as in steps 1–2; earlier considerations the patch doesn't touch keep their results from the previous recap.
 
+## The targeted stage and the gate (full path)
+
+On the full path, the tests run in two stages, and the full run happens only when the first stage and the other checks leave no High (maintainer decision, 2026-12-10, #1086). The fast path and the patch-only path have no targeted stage and no gate.
+
+**1. The targeted stage,** on the evaluated commit (`merged/`), after steps 1-3:
+- **Host tests** that read a changed file, found and run as on the fast path, each command and its result recorded.
+- **The suites that cover the changed files,** with the suites of any test you wrote in step 3, in one run in the evaluation's mode ("Choosing the mode"): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged <suites>`, or its external-Ollama form with `RAG_VERIFY_OLLAMA_PORT=11500` and the suite names, with "Machine setup" from `reference.md`, waited for as "Waiting for long runs" says. A suite covers a changed file when:
+  - the file is the suite file, or a script or helper the suite runs (the list in "Flaky failures" step 1, as for "A suite is touched" on the patch-only path);
+  - the suite exercises the file's code: `grep -rln` in `merged/scripts/verify/` for the file's path, its file name and the endpoints or pages it serves finds the suite, or the "Layout" table in `scripts/verify/README.md` gives the suite's scope as that area;
+  - the suite registers a host test that reads the file.
+
+  When in doubt, include the suite. Record each changed file and the suites it maps to. When no suite covers any changed file, the stage is the host tests alone: record the searches. When a changed file is one every check depends on (the list in "Flaky failures" step 1), every suite covers it: the stage runs the host tests only, and the full run is the suite run, if the gate lets it start.
+- **Score** every failure as "Severity guidance" and "Flaky failures" say, as for any run.
+
+**2. The gate.** Before any full run, base run or telemetry run, read coding's and security's results: `counts.high` in `<bundle>/findings-coding.json` and `<bundle>/findings-security.json`. Wait for a file that is missing or doesn't parse yet with foreground calls, as "Waiting for long runs" waits for a run (`for i in $(seq 1 16); do [ -s <file> ] && break; sleep 30; done`, `timeout` 540000), never by ending your turn: the coordinator stops you if a result can't reach you (`rag-pr-review` SKILL.md step 7). When the targeted stage already has a failure scored High, don't wait: read whichever files exist, and stop.
+
+- **Stop** when the targeted stage has a failure scored High, or either file's `counts.high` is above 0:
+  - no full run, no base run and no telemetry run: no further `stack.sh run`;
+  - Tests is FAILED. When the targeted stage has no High of its own, add a High finding: `🔴 **High** — Full run skipped: <coding | security> has <n> High finding(s) on this head.`;
+  - considerations the targeted stage didn't run get the Result `➖ not run: full run skipped`;
+  - write the Verify record as "Your extra recap section" gives it for a skipped full run, and put `full run skipped: <reason>` in the result block's `notes`;
+  - tests you wrote still go in your patch, as "Delivering the tests you wrote" says.
+- **Go on** otherwise: the full run, the bug-fix base run and the telemetry run, as step 4 says. The full run is unchanged and is still the PR's verify record.
+
 ## Steps
 
 1. **List the testable considerations.** Start from the requirements ledger. Add every behaviour change, error path, boundary value, status transition and UI state in the diff. Number them T1, T2, …
@@ -100,6 +124,7 @@ The previous evaluation already ran the full suite on this PR, and the new head 
 4. **Run.** Only when the PR is same-repository, or the coordinator has confirmed the user's go-ahead. Run everything on the **evaluated commit**, in the merged worktree (`merged/`, see `reference.md`): that's the PR as it would merge into the current `develop`. Never build or run the PR's head as it stands. On the fast path, run no `stack.sh`: the runs are those in "The fast path", and the bullets below don't apply.
    - Run on the **verify project**, never on the live `rag-docker` stack, with the main checkout's `stack.sh` after checking it against `origin/develop` ("The verify project" in `reference.md`): `bash <main>/scripts/verify/stack.sh run --checkout <bundle>/merged [suites]`. Each run builds every image from that checkout (unchanged images come from the cache), starts it on fresh, empty volumes, runs that checkout's `all.sh` (only the named suites, if you name any) and tears the project down. Never run `docker compose` without `-p rag-verify`, and never with `-p rag-docker`.
    - Before any run, apply "Machine setup" in "The verify project" in `reference.md` (the Docker CLI on PATH, host Python 3.12), in the same shell command as the run. Host Python: the suites need Python 3.12 (`05_transfer` fails on older). Where `python3` is older, put a `python3` and `python` shim pointing at a 3.12 interpreter first on PATH, for that command only, without changing the machine's Python. Example: on the maintainer's Mac, `python3` is 3.9.6 and 3.12 is `/opt/homebrew/bin/python3.12`.
+   - On the full path, run the targeted stage first and pass the gate ("The targeted stage and the gate"). The full run, the bug-fix base run and the collector-pin telemetry run below happen only when the gate says go on.
    - Run the full suite once on the evaluated commit, on the full path, in the mode "Choosing the mode" gives: `stack.sh run --checkout <bundle>/merged` with no suite argument in container mode, or `RAG_VERIFY_OLLAMA_PORT=11500 stack.sh run --external-ollama --checkout <bundle>/merged all` in external-Ollama mode; no `RAG_SKIP_SLOW` in either. Its summary is the PR's verify record (see "Your extra recap section"). Add `RAG_ALLOW_RESTART=1` when the issue concerns restart behaviour; on the verify project, restarts are harmless.
    - **A collector pin change** (#532): when the PR changes the collector pin (`telemetry/image.json`, or the `otel-collector` image in `docker-compose.telemetry.yml`), the harness refuses the PR's pin unless you supply it as a reviewed pin. Then:
      1. Check the PR's pin against the registry from the host: the tag resolves to the pinned digest, and each architecture's config ID matches the PR's `telemetry/image.json`.
@@ -112,7 +137,7 @@ The previous evaluation already ran the full suite on this PR, and the new head 
    - Wait for long runs as "Waiting for long runs" below says.
    - The PR's own changes to the harness (`scripts/verify/stack.sh`, `scripts/verify/lock.sh`, `docker-compose.verify.yml`) don't run here: list each as a consideration with the result `➖ not testable in the evaluation (trusted harness)`. The maintainer may run the PR's copy after review.
    - `stack.sh run` always tears the verify project down. Confirm it as "The verify project" in `reference.md` says. Only then remove a `base/` worktree you created. Never remove `worktree/` or `merged/`: the coordinator's build check runs from `merged/` after you, and the coordinator removes both.
-5. **Loop.** Follow the review loop in `reference.md` until every T is covered and has been run. On the fast path, the Result `➖ fast path: needs the stack` stands in for a run.
+5. **Loop.** Follow the review loop in `reference.md` until every T is covered and has been run. On the fast path, the Result `➖ fast path: needs the stack` stands in for a run. When the gate stopped the full run, the Result `➖ not run: full run skipped` stands in for a run of a consideration the targeted stage didn't run.
 
 ## Waiting for long runs
 
@@ -199,7 +224,7 @@ Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `
 ### Test coverage
 | # | Consideration | Test | Result |
 |---|---|---|---|
-| T1 | … | `scripts/verify/02_ingest.sh:88` | ✅ pass / ❌ fail / ➖ not testable (why) |
+| T1 | … | `scripts/verify/02_ingest.sh:88` | ✅ pass / ❌ fail / ➖ not run: full run skipped / ➖ not testable (why) |
 
 ### Runs
 | Suite | Base (`develop`) | Evaluated commit |
@@ -208,6 +233,15 @@ Full `stack.sh run` in <external-Ollama | container> mode (`<the command>`, no `
 
 Verify project torn down: yes (nothing labelled rag-verify left)
 ```
+
+When the gate stopped the full run:
+
+```markdown
+### Verify record
+Full run skipped: <the targeted stage's High: <check> in <suite or host test> | <coding | security> has <n> High finding(s)>. Targeted stage on the evaluated commit `<evaluated-sha7>` (`<reviewed-sha7>` merged with `develop` at `<develop-sha7>`), in <external-Ollama | container> mode: host tests <each and its result | none: `<the search>`>; suites <the suites and the changed files that chose them | none: `<the search>`>, `stack.sh exit=<code>`. No full run: the next head gets a full evaluation.
+```
+
+Then the Test coverage and Runs tables, as above, with the targeted stage's runs.
 
 On the fast path:
 
@@ -236,6 +270,6 @@ Patch-only re-evaluation: the head adds only the reviewer's patch from the evalu
 
 Then the Test coverage and Runs tables, as on the full path.
 
-On the full path, the Verify record block is the PR's verify record (the maintainer's decision of 2026-11-14). On the fast path, the full-run record is CI `verify` on the PR's head, which skips the slow LLM checks (the maintainer's decisions of 2026-11-15). On the patch-only path, the previous evaluation's full run plus the runs of this one are the record (the maintainer's decision of 2026-11-18, #799).
+On the full path, the Verify record block is the PR's verify record (the maintainer's decision of 2026-11-14). When the gate stopped the full run, the head has no full-run verify record, and the next head gets a full evaluation (#1086). On the fast path, the full-run record is CI `verify` on the PR's head, which skips the slow LLM checks (the maintainer's decisions of 2026-11-15). On the patch-only path, the previous evaluation's full run plus the runs of this one are the record (the maintainer's decision of 2026-11-18, #799).
 
 Write `findings-tests.json` per `reference.md`, with the sections above appended to your recap section, then return the result block. If you weren't allowed to run code, return `verdict: NOT RUN` and still write the coverage mapping. Post nothing on GitHub and apply no labels: the coordinator posts one recap at the end.
