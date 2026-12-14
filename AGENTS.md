@@ -12,7 +12,7 @@ Mike makes every decision about scope, releases and merges. Messages in Governed
 | --- | --- |
 | Talking to each other | Governed Talks, conversation "Joe and Mike — new workspace" |
 | Source of truth for work: releases, lanes, status, owner, Q&A | Jira project RD on mikesilvers.atlassian.net |
-| The current release and its lanes | The release in progress in Jira: its version isn't released yet, and the version's description names its release epic. The lanes are in that epic's description, section "Lanes (work in parallel)". For example, v1.5.0's epic is **RD-3**. |
+| The current release and its lanes | The release in progress in Jira: its version isn't released yet (when more than one version is unreleased, the earliest by version number; `later` isn't a release), and the version's description names its release epic. The lanes are in that epic's description, section "Lanes (work in parallel)". For example, v1.5.0's epic is **RD-3**. |
 | Code, PRs, reviews and new issues | GitHub `mikesilvers/rag-docker` |
 | Ticket working state: checkpoint, dev-docs, log | `mikesilvers/rag-docker-work`, folder `RD-<n>/` (its README is the protocol) |
 
@@ -78,7 +78,7 @@ These rules are the same for both sides:
 - **One fix, one branch, one PR,** against `develop`, except for a PR group: the tickets the epic's Lanes section puts in one PR group ship as one branch and one PR, with a `Closes #N` line for each issue it completes. Use `Closes #N` only on the PR that completes the issue, and `Part of #N` on any other.
 - **Running a PR group.** The lead ticket's folder `RD-<lead>/` in `mikesilvers/rag-docker-work` holds the group's one set of dev-docs and its checkpoint, for every ticket in the group. Every ticket in the group moves through the Jira statuses together, and the `Prepared:` and `PR #<n> opened` messages list every ticket in the group.
 - **Checkpoints.** After every step, save the ticket's checkpoint in `mikesilvers/rag-docker-work/RD-<n>/` and push it, so any agent can resume the ticket (see that repository's README).
-- **Run the host tests your change touches.** Don't run the verify stack. The review runs the full verification; for a Markdown-only PR (every changed file is `*.md`), it runs the host tests that read the changed files instead, and CI `verify` is the full run.
+- **Run the host tests your change touches.** Don't run the verify stack. The review runs the full verification; for a Markdown-only PR (every changed file is `*.md`), it runs the host tests that read the changed files instead, and CI `verify` is the full run. A High finding from coding, security or the review's first, targeted test stage stops the review before the full verification run, and the next head of your PR gets a full evaluation.
 - **Jira status:** In Progress when you start, and In Review when the PR opens. If your access doesn't allow a transition, tell us in Governed Talks and we make it.
 - **Open-PR limit.** Verification runs on one machine, one run at a time, so each side has a limit of one. No new non-Markdown PR from the release opens on your side while 1 of your non-Markdown PRs from the release is waiting for or in review, and the same holds for ours (maintainer decision, 2026-12-10, #1085).
 
@@ -92,7 +92,7 @@ These rules are the same for both sides:
    PR #<n> opened for RD-<x> (#<issue>), lane-<x>-<name>, head <sha>.
    ```
 
-2. **We review it** with our standard review (`rag-pr-review`: coding, security, tests (the full verification run; for a Markdown-only PR, the host tests that read the changed files, with CI `verify` as the full run), and the build).
+2. **We review it** with our standard review (`rag-pr-review`: coding, security, tests (the full verification run; for a Markdown-only PR, the host tests that read the changed files, with CI `verify` as the full run), and the build). The full verification run happens only when the targeted test stage, coding and security leave no High; otherwise the review stops before it, and your next head gets a full evaluation.
    - Your branches come from a fork, so we build and run your code only after a clean security review and Mike's go-ahead.
    - The review queue order is: security fixes first, then PRs on the critical path or that unblock other tickets, then the oldest.
 3. **We post the results** on the PR as one review comment, the recap. It lists every finding with its severity and the verdict: READY TO MERGE or NOT READY. We also post a short summary in Governed Talks, with a link.
