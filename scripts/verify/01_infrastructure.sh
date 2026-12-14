@@ -34,6 +34,9 @@ check "OTel embedded implementation stays synchronized" $?
 # Both distribution scripts in a scratch git repository, docker stubbed (#384).
 python3 "$REPO_ROOT/scripts/tests/test_package_archives.py"
 check "Distribution archives hold only the tracked files of HEAD (#384)" $?
+# Every embedded copy of package-offline.sh and llm_sanity.py (#270).
+python3 "$REPO_ROOT/scripts/tests/test_offline_package_and_llm_sanity.py"
+check "IMPLEMENTATION.md's copies of package-offline.sh and llm_sanity.py match the files (#270)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
