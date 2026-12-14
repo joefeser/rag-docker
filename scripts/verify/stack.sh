@@ -212,6 +212,15 @@ for arg in ${ARGS[@]+"${ARGS[@]}"}; do
   fi
 done
 
+# Other rag-docker projects (#608): run warns about them, or with 1 refuses.
+REFUSE_OTHERS="${RAG_VERIFY_REFUSE_OTHER_PROJECTS:-0}"
+if [ "$CMD" = run ]; then
+  case "$REFUSE_OTHERS" in
+    0|1) ;;
+    *) fail "RAG_VERIFY_REFUSE_OTHER_PROJECTS must be 1 (refuse) or 0 (warn), not '$REFUSE_OTHERS'." ;;
+  esac
+fi
+
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
   ''|*[!0-9]*) fail "RAG_VERIFY_PORT must be a port number, not '$PORT'." ;;
@@ -833,6 +842,40 @@ query_only_switch() {
   printf 'the verify project is up in query-only mode with %s\n' "$QO_PACKAGE"
 }
 
+# ── other rag-docker projects (#608) ─────────────────────────────────────────
+# Prints, sorted and once each, the Compose projects other than the verify
+# project with a running container built from a rag-docker checkout: one of
+# the files in its config-files label (comma-separated, as Compose writes it)
+# is named docker-compose.yml and sits in a folder that holds
+# scripts/verify/stack.sh, as a checkout and an offline package do. A failed
+# `docker ps` prints nothing.
+other_projects() {
+  local project files file rest
+  docker ps --filter label=com.docker.compose.project.config_files \
+    --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null \
+    | while IFS=$'\t' read -r project files || [ -n "$project" ]; do
+        [ -n "$project" ] && [ "$project" != "$PROJECT" ] || continue
+        rest="$files,"
+        while [ -n "$rest" ]; do
+          file="${rest%%,*}"
+          rest="${rest#*,}"
+          if [ "${file##*/}" = docker-compose.yml ] && [ -f "${file%/*}/scripts/verify/stack.sh" ]; then
+            printf '%s\n' "$project"
+            break
+          fi
+        done
+      done | sort -u
+}
+# Other projects share Docker's memory with the verify project. Warns about
+# them, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses the run.
+check_other_projects() {
+  local names
+  names=$(other_projects | paste -sd , - | sed 's/,/, /g')
+  [ -n "$names" ] || return 0
+  [ "$REFUSE_OTHERS" != 1 ] || fail "other rag-docker projects are running: $names. They share Docker's memory with the verify project, so an LLM check could fail or time out for that reason, not the code's. Stop each with \`docker compose -p <name> stop\`, or leave RAG_VERIFY_REFUSE_OTHER_PROJECTS unset to run with a warning instead."
+  printf '\nstack.sh: warning: other rag-docker projects are running: %s. They share Docker'"'"'s memory with the verify project, so an LLM check can fail or time out for that reason, not the code'"'"'s. Stop one with `docker compose -p <name> stop`; RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses instead.\n\n' "$names" >&2
+}
+
 # ── up ───────────────────────────────────────────────────────────────────────
 do_up() {
   local i code=000 service state health
@@ -904,6 +947,8 @@ case "$CMD" in
   up)
     do_up ;;
   run)
+    # Before anything is built (#608); a refusal leaves nothing to tear down.
+    check_other_projects
     TEARDOWN=1
     do_up
     rc=0

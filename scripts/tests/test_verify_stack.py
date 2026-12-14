@@ -64,6 +64,9 @@ STUB = textwrap.dedent(r'''
         sys.exit(0)
     if args[:2] == ['ps', '-aq']:
         once('ps', 'c1')
+    elif args[:1] == ['ps'] and '--format' in args:
+        # Running containers' project and config-files labels (#608).
+        print(os.environ.get('STUB_RUNNING', ''), end='')
     elif args[:2] == ['network', 'ls']:
         once('net', 'n1')
     elif args[:2] == ['volume', 'ls']:
@@ -1982,6 +1985,108 @@ class StackRunSuiteGroupTests(unittest.TestCase):
         down = ['docker', 'compose', '-p', 'rag-verify', 'down', '-v', '--remove-orphans']
         last_down = max(i for i, c in enumerate(calls) if c == down)
         self.assertLess(calls.index(['suite', 'terminated']), last_down)
+
+
+class OtherProjectsTests(unittest.TestCase):
+    """#608: `run` warns about other rag-docker Compose projects that are
+    running, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses to start."""
+
+    checkout = StackRunTeardownTests.checkout
+    NAMES = 'other rag-docker projects are running: rag-docker, rag-kb.'
+
+    def rag_checkout(self, box, name):
+        folder = box.root / name
+        (folder / 'scripts/verify').mkdir(parents=True)
+        (folder / 'docker-compose.yml').write_text('services: {}\n')
+        (folder / 'scripts/verify/stack.sh').write_text('')
+        return folder
+
+    def running(self, box):
+        kb = self.rag_checkout(box, 'kb')
+        live = self.rag_checkout(box, 'live')
+        verify = self.rag_checkout(box, 'verify-checkout')
+        other = box.root / 'other-app'
+        other.mkdir()
+        (other / 'docker-compose.yml').write_text('services: {}\n')
+        rows = [
+            ('rag-kb', f'{kb}/docker-compose.yml'),
+            ('rag-kb', f'{kb}/docker-compose.yml'),
+            ('rag-docker', f'{live}/docker-compose.lan.yml,{live}/docker-compose.yml'),
+            ('rag-verify', f'{verify}/docker-compose.yml,{verify}/docker-compose.verify.yml'),
+            ('other-app', f'{other}/docker-compose.yml'),
+            ('rag-extra', f'{kb}/docker-compose.override.yml'),
+        ]
+        return ''.join(f'{project}\t{files}\n' for project, files in rows)
+
+    def run_stack(self, box, cmd='run', **env):
+        checkout = self.checkout(box, 'echo suite-ran\n')
+        argv = ['bash', str(STACK), cmd] + (['--checkout', str(checkout)] if cmd == 'run' else [])
+        return box.run(argv, STUB_UP_OK='1', STUB_CURL_CODE='200', **env)
+
+    @staticmethod
+    def docker(box):
+        return [c[1:] for c in box.calls() if c[0] == 'docker']
+
+    def ps_calls(self, box):
+        return [c for c in self.docker(box) if c[:1] == ['ps'] and '--format' in c]
+
+    def test_nothing_running_runs_without_a_warning(self):
+        box = Sandbox(self)
+        result = self.run_stack(box)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('suite-ran', result.stdout)
+        self.assertNotIn('other rag-docker projects', result.stderr)
+        ps = self.ps_calls(box)
+        self.assertEqual(len(ps), 1, ps)
+        self.assertIn('label=com.docker.compose.project.config_files', ps[0])
+
+    def test_other_projects_are_named_in_a_warning_and_the_run_goes_on(self):
+        for value in (None, '', '0'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_RUNNING=self.running(box),
+                                        RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('suite-ran', result.stdout)
+                self.assertIn(self.NAMES, result.stderr)
+                self.assertIn('docker compose -p <name> stop', result.stderr)
+                self.assertIn('RAG_VERIFY_REFUSE_OTHER_PROJECTS=1', result.stderr)
+                docker = self.docker(box)
+                ps = next(i for i, c in enumerate(docker) if c[:1] == ['ps'] and '--format' in c)
+                compose = next(i for i, c in enumerate(docker) if c[:1] == ['compose'])
+                self.assertLess(ps, compose)
+
+    def test_opted_in_refuses_before_anything_is_built(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, STUB_RUNNING=self.running(box), RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(self.NAMES, result.stderr)
+        self.assertIn('docker compose -p <name> stop', result.stderr)
+        self.assertNotIn('suite-ran', result.stdout)
+        self.assertFalse([c for c in self.docker(box) if c[:1] == ['compose']])
+        self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists(), 'the verify lock is released')
+
+    def test_opted_in_with_nothing_running_runs(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('suite-ran', result.stdout)
+
+    def test_other_values_are_refused_before_any_docker_command(self):
+        for value in ('yes', '2', 'true', ' 1'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_RUNNING=self.running(box),
+                                        RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('RAG_VERIFY_REFUSE_OTHER_PROJECTS', result.stderr)
+                self.assertEqual(self.docker(box), [])
+
+    def test_up_does_not_check(self):
+        box = Sandbox(self)
+        self.run_stack(box, cmd='up', STUB_RUNNING=self.running(box), RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertTrue(self.docker(box), 'up called Docker')
+        self.assertEqual(self.ps_calls(box), [])
 
 
 class CraftedPackageWriteTests(unittest.TestCase):

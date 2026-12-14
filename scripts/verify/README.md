@@ -328,6 +328,21 @@ VM. With 12 GB allocated, both fit while one LLM is loaded; when both stacks
 answer LLM questions at once, each loads its own model (about 3 GB), so
 expect slower answers or a reload rather than a failure.
 
+**Other rag-docker projects (#608).** `stack.sh run` checks once, after the
+verify lock and before anything is built, for other Compose projects of
+rag-docker that are running: a running container counts when its
+`com.docker.compose.project.config_files` label lists a `docker-compose.yml`
+whose folder holds `scripts/verify/stack.sh` (a checkout or an offline
+package). The verify project `rag-verify` never counts. They share Docker's
+memory with the verify project, so an LLM check can fail or time out for that
+reason. By default `run` names them in a warning, with the command to stop one
+(`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
+live `rag-docker` stack runs beside the verify project. With
+`RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
+anything is built or removed; with any value other than `0` or `1`, `run`
+exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
+failed `docker ps`, means nothing is seen. `up` doesn't check.
+
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
@@ -1299,6 +1314,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | Variable | Default | Effect |
 |---|---|---|
 | `RAG_VERIFY_PORT` | `8081` | `stack.sh`: the verify project's host port; 8080 is refused |
+| `RAG_VERIFY_REFUSE_OTHER_PROJECTS` | `0` | `stack.sh run`: `1` refuses to start while another rag-docker Compose project is running; `0` warns and runs (#608) |
 | `RAG_EXPECTED_PROXY_PORT` | `8080` | expected resolved/live proxy host port; `stack.sh` sets it to the verify port |
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
