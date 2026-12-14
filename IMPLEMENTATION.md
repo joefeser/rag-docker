@@ -32462,7 +32462,7 @@ sent, and nothing run, created or saved; a collection Weaviate reports missing i
 `COLLECTION_NOT_FOUND` there, and one it reports present is still 409 `COLLECTION_EXISTS` at
 create (#366).
 Each of those 503s, the tune ones included, is also checked over HTTP through the app, so
-the JSON 503 reaches the client (#369), also the tune starts' re-chunk check one (#409).
+the JSON 503 reaches the client (#369), and so does the 503 from the tune starts' re-chunk coverage check (#409).
 Weaviate and sessions are mocked.
 `02_ingest.sh` runs it in the API container, then, through the proxy, ingests a file twice
 (one chunk set, `chunks_replaced`), a changed version (only its text remains, one digest
@@ -32636,6 +32636,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
 | `04_goldstandard.sh` | §10.3 — generation, the 409 and 422 guards, review 404 codes and empty-edit refusal (#381), export schema, export name refusals (#370) |
+| `../tests/test_session_persistence.py` | host-side: the `IMPLEMENTATION.md` copies of the files it names (the session-persistence sources, `04_goldstandard.sh`, `12_persistence.sh`, this README and others) match them, registered by `12_persistence.sh` (#267) |
 | `../tests/test_goldstandard_review.py` | controlled PATCH/regenerate 404 codes for unknown sessions and pairs, and the empty-edit refusal (#381), registered by `04_goldstandard.sh` outside the slow gate |
 | `../tests/test_goldstandard_exports.py` | controlled gold-standard export folder, name rule, overwrite and refusal regressions (#370), exports-folder refusal and replace-not-follow write (#402), registered by `10_validity.sh` |
 | `../tests/test_session_validity.py` | controlled retained-session validity, historical export guard, durable pre-replacement stale markers, their rollback on abort and the real tuning abort branch (#93, #275), registered by `10_validity.sh` |
@@ -51526,6 +51527,9 @@ ingest() {
   local args=() f
   for f in "$@"; do args+=(-F "files=@$f"); done
   local http_status curl_status
+  # curl -o leaves an old file in place when the upload fails, and the failure
+  # path below leaves {}, so no later check reads a previous job's record (#268).
+  rm -f /tmp/vfy_job.json
   http_status=$(curl -s -m 600 -o /tmp/vfy_job.json -w '%{http_code}' -X POST "$API/ingest/upload" \
     -F "collection=$collection" -F "strategy=$strategy" -F "chunk_size=$size" \
     -F "chunk_overlap=60" -F "min_chunk_size=$minsize" "${args[@]}")
@@ -51533,8 +51537,9 @@ ingest() {
   local job; job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_job.json'))['job_id'])" 2>/dev/null)
   if [ "$curl_status" -ne 0 ] || [[ "$http_status" != 2?? ]] || [ -z "$job" ]; then
     printf 'Upload failed: curl exit=%s HTTP=%s; response body follows:\n' "$curl_status" "$http_status" >&2
-    cat /tmp/vfy_job.json >&2
+    cat /tmp/vfy_job.json >&2 2>/dev/null
     printf '\n' >&2
+    printf '{}' > /tmp/vfy_job.json
     return 1
   fi
   wait_for_job "/ingest/job/$job" 900 >/dev/null
@@ -52674,6 +52679,7 @@ check "the ingest job still completes" $? \
 import json
 try: j=json.load(open('/tmp/vfy_busy_job.json'))
 except Exception: print('job record unreadable'); raise SystemExit
+if not isinstance(j, dict): print('job record is not an object: %s' % ' '.join(open('/tmp/vfy_busy_job.json').read().split())[:300]); raise SystemExit
 print('files_failed=%s errors=%s' % (j.get('files_failed'), json.dumps(j.get('errors'))[:300]))")"
 code=$(curl -s -m 120 -o /dev/null -w '%{http_code}' -X DELETE "$API/collections/$DC?confirm=true")
 check_eq "DELETE after the job completes succeeds" "$code" "200"
@@ -53181,8 +53187,13 @@ curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixe
 job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_q.json'))['job_id'])")
 wait_for_job "/ingest/job/$job" 900 >/dev/null
 
-ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json
-  api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.json
+ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json, and its HTTP status to /tmp/vfy_ans.code
+  # curl -o leaves an old file in place when a request fails, so no old answer
+  # or status is read after one (#595).
+  _rag_require_lock_owner
+  rm -f /tmp/vfy_ans.json /tmp/vfy_ans.code
+  curl -s -m 600 -o /tmp/vfy_ans.json -w '%{http_code}' -X POST "$API/query" -H 'Content-Type: application/json' \
+    -d "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.code
 }
 
 if [ "$SKIP_SLOW" = "1" ]; then
@@ -53252,6 +53263,10 @@ try:
     raw = open("/tmp/vfy_ans.json", "rb").read()
 except OSError:
     raw = b""
+try:
+    code = open("/tmp/vfy_ans.code").read().strip() or "none"
+except OSError:
+    code = "none"
 body = " ".join(raw.decode("utf-8", "replace").split())[:150]
 try:
     answer = json.loads(raw).get("answer")
@@ -53259,8 +53274,10 @@ except (ValueError, AttributeError):
     answer = None
 if isinstance(answer, str) and answer.strip():
     print(len(answer))
+elif body:
+    print("error: HTTP %s: %s" % (code, body))
 else:
-    print("error: " + (body or "no response (curl exit %s)" % sys.argv[1]))
+    print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
 trials="${RAG_FORMAT_TRIALS:-3}"
@@ -53640,6 +53657,8 @@ bindings=$(cd ../.. && docker compose port proxy 80) || exit 2
 python3 ./compose_target.py "$API" "$bindings" || exit 2
 require_stack
 section "Durable evaluation session updates"
+python3 ../tests/test_session_persistence.py
+check "the embedded session-persistence sources match their IMPLEMENTATION.md copies (#267)" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_API_DIR=/app api python - < scripts/verify/session_persistence_cases.py)
 check "owned persistence failure, concurrency and interruption regressions" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/session_persistence.py)
@@ -54009,11 +54028,11 @@ code=$(curl -s -o /dev/null -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
 check_eq "a status-only change is accepted" "$code" "200"
-code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
+code=$(curl -s -o /tmp/vfy_gs422.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"edited","question":""}')
 check_eq "an empty question is refused with 422 INVALID_PARAMETER" \
-  "$code $(jfield "['error']['code']" < /tmp/vfy_gs404.json)" "422 INVALID_PARAMETER"
+  "$code $(jfield "['error']['code']" < /tmp/vfy_gs422.json)" "422 INVALID_PARAMETER"
 code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/p_unknown" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
