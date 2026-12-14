@@ -542,6 +542,10 @@ class RestartGuardTests(unittest.TestCase):
                                         COMPOSE_FILE='/h/docker-compose.verify.yml/x.yml'),
             'other separator': dict(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
                                     COMPOSE_FILE='/c:/docker-compose.verify.yml.d;/c/docker-compose.yml'),
+            # Only honouring COMPOSE_PATH_SEPARATOR refuses this: split on ':', it would count.
+            'overlay behind the default separator': dict(COMPOSE_PROJECT_NAME='rag-verify',
+                                                         COMPOSE_PATH_SEPARATOR=';',
+                                                         COMPOSE_FILE='/h/docker-compose.verify.yml:/c/docker-compose.yml'),
         }
         for case, env in refused.items():
             with self.subTest(case=case):
@@ -554,6 +558,9 @@ class RestartGuardTests(unittest.TestCase):
                                       COMPOSE_FILE='/h/docker-compose.verify.yml'), '')
         self.assertEqual(self.removal(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
                                       COMPOSE_FILE='/c/docker-compose.yml;/h/docker-compose.verify.yml'), '')
+        # Only honouring COMPOSE_PATH_SEPARATOR passes this: split on ':', the last name is the base file.
+        self.assertEqual(self.removal(COMPOSE_PROJECT_NAME='rag-verify', COMPOSE_PATH_SEPARATOR=';',
+                                      COMPOSE_FILE='/h/docker-compose.verify.yml;/c/docker-compose.yml'), '')
 
     def test_api_paths_asks_before_removing_volumes(self):
         # #465: the first-start check asks the volume guard before `down -v`.
@@ -571,7 +578,6 @@ class RestartGuardTests(unittest.TestCase):
         down = re.search(r'docker compose[^\n]*down', block)
         self.assertIsNotNone(down, 'restart command not found')
         self.assertIn('restart_limit', block[:down.start()])
-
 
 
 class ApiPathsFirstStartTests(unittest.TestCase):
