@@ -122,6 +122,25 @@ class AllShTests(unittest.TestCase):
         self.assertNotIn('LLM pre-check skipped', result.stdout)
         self.assertIn('ran 03_query', result.stdout)
 
+    def test_unmatched_suite_name_stops_before_the_precheck(self):
+        self.suite('03_query')
+        result = self.run_all('99')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.prechecks(), 0)
+        self.assertIn('No suite matched: 99', result.stdout)
+        self.assertNotIn('ran ', result.stdout)
+
+    def test_degraded_precheck_in_external_mode_names_the_host_ollama(self):
+        self.suite('03_query')
+        result = self.run_all('03', RAG_VERIFY_EXTERNAL_OLLAMA='1', STUB_SANITY_EXIT='2',
+                              STUB_SANITY_TEXT='no answer from stub-model')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.prechecks(), 1)
+        self.assertIn('no answer from stub-model', result.stdout)
+        self.assertIn('Restart the Ollama on this host', result.stdout)
+        self.assertNotIn('docker compose restart ollama', result.stdout)
+        self.assertNotIn('ran ', result.stdout)
+
     def test_llm_suites_are_suites_all_sh_runs(self):
         llm, every = bash_array('LLM_SUITES'), bash_array('ALL')
         self.assertTrue(llm)
