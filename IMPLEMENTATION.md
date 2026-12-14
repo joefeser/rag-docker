@@ -34386,6 +34386,11 @@ case "$CMD" in
     # Its stdin is /dev/null: a background job keeps the terminal otherwise,
     # and run from one, its first read (docker compose exec -T) would be
     # stopped by SIGTTIN and the run would hang.
+    # The suite ignores TTOU (#213): with `stty tostop` set on the caller's
+    # terminal, its first output there would stop it with SIGTTOU and the run
+    # would hang. The trade-off: the suite can change the caller's terminal
+    # settings without being stopped, which adds little, since it already has
+    # full Docker access on the host.
     # Record signals until the new process group has a registered owner.
     SPAWN_SIGNAL=0
     trap 'SPAWN_SIGNAL=130' INT
@@ -49786,7 +49791,9 @@ _rag_lock_owner_ok() {
   [ ! -L "$lock" ] || return 1
   owner=$(cat "$lock/pid" 2>/dev/null) || return 1
   case "$owner" in ''|*[!0-9]*) return 1 ;; esac
-  # PID 1 is every orphan’s ancestor; it cannot authorize this run.
+  # PID 1 is every orphan’s ancestor and 0 is no process: neither can
+  # authorize this run. An owner longer than 10 digits is refused first, so
+  # `[ -gt ]` never fails with an integer error on a huge value.
   [ "${#owner}" -le 10 ] && [ "$owner" -gt 1 ] || return 1
   pid=$$
   while [ "$steps" -lt 64 ]; do

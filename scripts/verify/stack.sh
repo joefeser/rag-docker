@@ -924,6 +924,11 @@ case "$CMD" in
     # Its stdin is /dev/null: a background job keeps the terminal otherwise,
     # and run from one, its first read (docker compose exec -T) would be
     # stopped by SIGTTIN and the run would hang.
+    # The suite ignores TTOU (#213): with `stty tostop` set on the caller's
+    # terminal, its first output there would stop it with SIGTTOU and the run
+    # would hang. The trade-off: the suite can change the caller's terminal
+    # settings without being stopped, which adds little, since it already has
+    # full Docker access on the host.
     # Record signals until the new process group has a registered owner.
     SPAWN_SIGNAL=0
     trap 'SPAWN_SIGNAL=130' INT

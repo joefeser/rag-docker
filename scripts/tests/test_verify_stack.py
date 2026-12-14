@@ -1757,7 +1757,7 @@ class StackLockTests(unittest.TestCase):
     shell; stack.sh inherits it, doesn't release it, and a second run waits."""
 
     def test_init_or_zero_cannot_authorize_an_inherited_lock(self):
-        for owner in ('0', '1'):
+        for owner in ('0', '1', '01', '12345678901'):
             with self.subTest(owner=owner):
                 box = Sandbox(self)
                 lock = Path(box.env['RAG_VERIFY_LOCK'])
@@ -1922,21 +1922,25 @@ class StackRunSuiteGroupTests(unittest.TestCase):
         self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists(), 'the verify lock is released')
 
     def test_term_between_fork_and_pid_registration_stops_the_suite(self):
-        box = Sandbox(self)
-        child = box.root / 'child.pid'
-        checkout = self.checkout(box, f'echo $$ > "{child}"\nsleep 300\n')
-        instrumented = box.root / 'stack.sh'
-        source = STACK.read_text()
-        source = re.sub(r'^HARNESS=.*$', f'HARNESS="{ROOT}"', source, count=1, flags=re.M)
-        source = source.replace('    SUITE=$!', '    kill -TERM $$\n    SUITE=$!')
-        instrumented.write_text(source)
-        self.addCleanup(lambda: child.exists() and alive(int(child.read_text()))
-                        and os.kill(int(child.read_text()), signal.SIGKILL))
-        result = box.run(['bash', str(instrumented), 'run', '--checkout', str(checkout)],
-                         STUB_UP_OK='1', STUB_CURL_CODE='200')
-        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
-        if child.exists(): self.assert_gone(int(child.read_text()))
-        self.assert_torn_down_after_up(box)
+        for sig, code in (('TERM', 143), ('INT', 130)):
+            with self.subTest(signal=sig):
+                box = Sandbox(self)
+                child = box.root / 'child.pid'
+                checkout = self.checkout(box, f'echo $$ > "{child}"\nsleep 300\n')
+                instrumented = box.root / 'stack.sh'
+                source = STACK.read_text()
+                source = re.sub(r'^HARNESS=.*$', f'HARNESS="{ROOT}"', source, count=1, flags=re.M)
+                source = source.replace('    SUITE=$!', f'    kill -{sig} $$\n    SUITE=$!')
+                instrumented.write_text(source)
+                # The suite leads its own process group: kill the group, so a
+                # failing run doesn't leave the suite's sleep 300 behind.
+                self.addCleanup(lambda child=child: child.exists() and alive(int(child.read_text()))
+                                and os.killpg(int(child.read_text()), signal.SIGKILL))
+                result = box.run(['bash', str(instrumented), 'run', '--checkout', str(checkout)],
+                                 STUB_UP_OK='1', STUB_CURL_CODE='200')
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if child.exists(): self.assert_gone(int(child.read_text()))
+                self.assert_torn_down_after_up(box)
 
     def test_background_output_signal_cannot_stop_suite(self):
         box = Sandbox(self)
