@@ -2262,5 +2262,173 @@ class LlmSplitExternalSkipTests(unittest.TestCase):
         self.assertEqual(sandbox.calls(), [], 'no docker or curl call in external-Ollama mode')
 
 
+def suite_function(suite, start, end='\n}\n'):
+    """The text of one shell function of a verify suite, from `start` to its closing brace."""
+    text = (VERIFY / suite).read_text()
+    assert text.count(start) == 1, (suite, start)
+    first = text.index(start)
+    return text[first:text.index(end, first) + len(end)]
+
+
+# A scripted `curl` for a sliced suite helper: it records its arguments, writes
+# $BODY (when set) to the -o file, prints $CODE and exits $EXIT, as curl does.
+CURL_STUB = textwrap.dedent(r"""
+    curl() {
+      local out="" prev="" a
+      for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done
+      printf 'curl' >> "$CALLS"; printf '\x1f%s' "$@" >> "$CALLS"; echo >> "$CALLS"
+      [ -n "${BODY+set}" ] && [ -n "$out" ] && printf '%s' "$BODY" > "$out"
+      printf '%s' "$CODE"
+      return "$EXIT"
+    }
+""")
+
+
+class IngestUploadFailureTests(unittest.TestCase):
+    """#268: 02_ingest.sh's ingest() on a failed upload, run on the host with curl scripted.
+
+    It prints curl's exit code, the HTTP status and the body, returns 1, and
+    leaves {} in the job file, never a previous job's record.
+    """
+
+    PREVIOUS = '{"job_id":"old","status":"completed","chunks_stored":9}'
+
+    def run_ingest(self, code, exit_status=0, body=None, previous=None):
+        box = Sandbox(self)
+        job = box.root / 'vfy_job.json'
+        calls = box.root / 'calls'
+        if previous is not None:
+            job.write_text(previous)
+        function = suite_function('02_ingest.sh', 'ingest() {').replace('/tmp/vfy_job.json', str(job))
+        stubs = CURL_STUB + textwrap.dedent(r"""
+            wait_for_job() { printf 'wait_for_job\x1f%s\n' "$*" >> "$CALLS"; echo completed; }
+            api_get() { printf 'api_get\x1f%s\n' "$*" >> "$CALLS"; printf '{"job_id":"j_1","status":"completed"}'; }
+        """)
+        env = dict(API='http://localhost:9/api', CALLS=str(calls), CODE=code, EXIT=str(exit_status))
+        if body is not None:
+            env['BODY'] = body
+        result = box.run(['bash', '-c', f'{stubs}\n{function}\n'
+                          'ingest VfyIngest fixed 200 40 a.txt b.txt; echo "RC=$?"'], **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        return result, job.read_text() if job.exists() else None, lines
+
+    def test_an_http_error_prints_its_status_and_body_and_leaves_an_empty_record(self):
+        body = '{"error":{"code":"INVALID_PARAMETER","message":"chunk_size"}}'
+        result, job, lines = self.run_ingest('422', body=body, previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('Upload failed: curl exit=0 HTTP=422; response body follows:\n' + body, result.stderr)
+        self.assertEqual(job, '{}')
+        self.assertEqual([line.split('\x1f')[0] for line in lines], ['curl'])
+
+    def test_a_transport_failure_never_leaves_the_previous_record(self):
+        result, job, _ = self.run_ingest('000', exit_status=7, previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('Upload failed: curl exit=7 HTTP=000; response body follows:\n', result.stderr)
+        self.assertNotIn('"old"', result.stderr)
+        self.assertNotIn('No such file', result.stderr)
+        self.assertEqual(job, '{}')
+
+    def test_a_success_status_without_a_job_id_fails(self):
+        result, job, _ = self.run_ingest('200', body='{"status":"queued"}', previous=self.PREVIOUS)
+        self.assertIn('RC=1', result.stdout)
+        self.assertIn('curl exit=0 HTTP=200', result.stderr)
+        self.assertEqual(job, '{}')
+
+    def test_an_accepted_upload_waits_and_saves_the_job_record(self):
+        result, job, lines = self.run_ingest('202', body='{"job_id":"j_1"}', previous=self.PREVIOUS)
+        self.assertIn('RC=0', result.stdout)
+        self.assertNotIn('Upload failed', result.stderr)
+        self.assertEqual(job, '{"job_id":"j_1","status":"completed"}')
+        self.assertEqual(lines[1:], ['wait_for_job\x1f/ingest/job/j_1 900', 'api_get\x1f/ingest/job/j_1'])
+        request = lines[0].split('\x1f')[1:]
+        self.assertEqual(request[request.index('-X') + 1], 'POST')
+        self.assertIn('http://localhost:9/api/ingest/upload', request)
+        self.assertIn('files=@a.txt', request)
+        self.assertIn('files=@b.txt', request)
+
+
+class BusyJobDetailTests(unittest.TestCase):
+    """#595: the detail of 02_ingest.sh's "the ingest job still completes" survives any job record."""
+
+    def detail(self, record):
+        text = (VERIFY / '02_ingest.sh').read_text()
+        at = text.index('check "the ingest job still completes"')
+        start = text.index('$(python3 -c "', at) + len('$(python3 -c "')
+        code = text[start:text.index('")"', start)]
+        box = Sandbox(self)
+        path = box.root / 'vfy_busy_job.json'
+        if record is not None:
+            path.write_text(record)
+        result = box.run(['python3', '-c', code.replace('/tmp/vfy_busy_job.json', str(path))])
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        return result.stdout.strip()
+
+    def test_an_object_record_gives_its_failures_and_errors(self):
+        self.assertEqual(self.detail('{"files_failed": 1, "errors": ["x.txt: boom"]}'),
+                         'files_failed=1 errors=["x.txt: boom"]')
+
+    def test_a_record_that_is_not_an_object_falls_back_to_its_text(self):
+        for record in ('["a", "b"]', '"busy"', 'null', '42'):
+            with self.subTest(record=record):
+                self.assertEqual(self.detail(record + '\n'), 'job record is not an object: ' + record)
+
+    def test_the_fallback_is_bounded(self):
+        out = self.detail(json.dumps(['x' * 50] * 20))
+        self.assertEqual(len(out), len('job record is not an object: ') + 300)
+
+    def test_an_unreadable_record_says_so(self):
+        self.assertEqual(self.detail('not json'), 'job record unreadable')
+        self.assertEqual(self.detail(None), 'job record unreadable')
+
+
+class AnswerLengthTests(unittest.TestCase):
+    """#595: 03_query.sh's ask keeps the HTTP status, and answer_length's detail shows it."""
+
+    OLD = '{"answer":"an old answer from an earlier request"}'
+
+    def ask(self, code, exit_status=0, body=None):
+        box = Sandbox(self)
+        answer, status, calls = box.root / 'vfy_ans.json', box.root / 'vfy_ans.code', box.root / 'calls'
+        answer.write_text(self.OLD)
+        status.write_text('200')
+        functions = (suite_function('03_query.sh', 'ask() {')
+                     + suite_function('03_query.sh', 'answer_length() {', 'ENDPY\n}\n'))
+        functions = functions.replace('/tmp/vfy_ans.json', str(answer)).replace('/tmp/vfy_ans.code', str(status))
+        stubs = CURL_STUB + '_rag_require_lock_owner() { echo lock >> "$CALLS"; }\n'
+        env = dict(API='http://localhost:9/api', C='VfyQuery', CALLS=str(calls), CODE=code, EXIT=str(exit_status))
+        if body is not None:
+            env['BODY'] = body
+        result = box.run(['bash', '-c', f'{stubs}\n{functions}\nask flat end_user false; answer_length $?'], **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = calls.read_text().splitlines()
+        return result.stdout.strip(), status.read_text() if status.exists() else None, lines
+
+    def test_an_answer_gives_its_length_and_the_status_is_kept(self):
+        out, status, lines = self.ask('200', body='{"answer":"Managers approve overtime."}')
+        self.assertEqual(out, str(len('Managers approve overtime.')))
+        self.assertEqual(status, '200')
+        self.assertEqual([line.split('\x1f')[0] for line in lines], ['lock', 'curl'])
+        request = lines[1].split('\x1f')[1:]
+        self.assertEqual(request[request.index('-m') + 1], '600')
+        self.assertEqual(request[request.index('-X') + 1], 'POST')
+        self.assertIn('http://localhost:9/api/query', request)
+        self.assertEqual(json.loads(request[request.index('-d') + 1]),
+                         {'question': 'who approves overtime?', 'collection': 'VfyQuery', 'retrieval_mode': 'flat',
+                          'top_k': 3, 'alpha': 0.5, 'include_citations': False, 'response_format': 'end_user'})
+
+    def test_an_error_body_gives_the_status_and_the_body(self):
+        out, _, _ = self.ask('500', body='{"error": {"code": "LLM_UNAVAILABLE"}}')
+        self.assertEqual(out, 'error: HTTP 500: {"error": {"code": "LLM_UNAVAILABLE"}}')
+
+    def test_an_empty_body_gives_the_status(self):
+        out, _, _ = self.ask('200', body='')
+        self.assertEqual(out, 'error: no response (curl exit 0, HTTP 200)')
+
+    def test_a_transport_failure_never_reads_the_old_answer(self):
+        out, status, _ = self.ask('000', exit_status=28)
+        self.assertEqual(out, 'error: no response (curl exit 28, HTTP 000)')
+        self.assertEqual(status, '000')
+
 if __name__ == '__main__':
     unittest.main()
