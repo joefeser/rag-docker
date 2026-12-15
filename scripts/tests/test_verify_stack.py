@@ -49,9 +49,17 @@ STUB = textwrap.dedent(r'''
             print(text)
     if args[:1] == ['compose']:
         if 'config' in args:
+            # The env_file check's read without env resolution (#156): a Compose
+            # without the flag fails; STUB_CONFIG_RAW stands in for its output.
+            raw = '--no-env-resolution' in args
+            if raw and os.environ.get('STUB_NO_ENV_RESOLUTION_FAIL'):
+                sys.stderr.write('unknown flag: --no-env-resolution\n')
+                sys.exit(1)
             # LAN mode's configuration once stack.sh has switched to it (#26).
             lan = os.environ.get('STUB_CONFIG_LAN')
-            if lan and 'docker-compose.lan.yml' in os.environ.get('COMPOSE_FILE', ''):
+            if raw and os.environ.get('STUB_CONFIG_RAW'):
+                print(open(os.environ['STUB_CONFIG_RAW']).read())
+            elif lan and 'docker-compose.lan.yml' in os.environ.get('COMPOSE_FILE', ''):
                 print(open(lan).read())
             else:
                 print(open(os.environ['STUB_CONFIG']).read())
@@ -262,11 +270,31 @@ class ConfigGuardTests(unittest.TestCase):
         self.exports.mkdir()
         self.block = guard_block()
 
-    def guard(self, config, port='8081'):
+    def guard(self, config, port='8081', raw=None):
         path = self.dir / 'config.json'
         path.write_text(json.dumps(config))
-        return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path)],
-                              capture_output=True, text=True)
+        extra = []
+        if raw is not None:
+            # The configuration read without env resolution (#156), as stack.sh passes it.
+            unresolved = self.dir / 'config-raw.json'
+            unresolved.write_text(json.dumps(raw))
+            extra = [str(self.checkout), 'default', '', str(unresolved)]
+        return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path),
+                               *extra], capture_output=True, text=True)
+
+    def test_env_file_is_refused(self):
+        # #156: compose merges env_file into environment, so the guard reads it from
+        # the configuration without env resolution and refuses it in any form.
+        config = passing_config(self.checkout, self.exports)
+        result = self.guard(config, raw=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for entries in ([{'path': '/x/.env'}], [{'path': '/x/.env', 'required': False}], '/x/.env'):
+            with self.subTest(env_file=entries):
+                raw = passing_config(self.checkout, self.exports)
+                raw['services']['api']['env_file'] = entries
+                result = self.guard(config, raw=raw)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("(l) service 'api' loads env_file ['/x/.env']", result.stdout)
 
     def test_verify_configuration_passes(self):
         result = self.guard(passing_config(self.checkout, self.exports))
@@ -957,6 +985,7 @@ class StackArgumentTests(unittest.TestCase):
             (['up', '--checkout'], {}),
             (['down', '--pull'], {}),
             (['run', '--pull'], {}),
+            (['up', '--pull'], {}),  # #156: no longer an option
             (['down', '--lan'], {}),
             (['run', '--lan', '--telemetry'], {}),
             (['up', '--telemetry', '--lan'], {}),
@@ -1375,6 +1404,11 @@ class StackDockerCallTests(unittest.TestCase):
                  next(i for i, c in enumerate(docker) if 'up' in c)]
         self.assertEqual(order, sorted(order), 'seed, guard, build, up must run in that order')
         self.assertIn('logs', [a for c in compose for a in c])
+        # #156: no --pull on the build, and the env_file check's read before it.
+        builds = [c for c in compose if 'build' in c]
+        self.assertEqual(builds, [['compose', '-p', 'rag-verify', 'build']])
+        raw = docker.index(['compose', '-p', 'rag-verify', 'config', '--no-env-resolution', '--format', 'json'])
+        self.assertLess(raw, docker.index(builds[0]))
         self.assert_no_live_object(box.calls())
 
     def test_up_telemetry_exports_only_the_option_pin(self):
@@ -1532,10 +1566,12 @@ class StackDockerCallTests(unittest.TestCase):
         steps = [c[3:] for c in compose if c[3:4] in (['config'], ['build'], ['up'], ['exec'])]
         self.assertEqual(steps, [
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['build'],
             ['up', '-d', '--wait', '--wait-timeout', '900'],
             ['exec', '-T', 'api', 'python', '-m', 'auth', 'bootstrap', 'vfy-engineer'],
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '300'],
             ['exec', '-T', 'proxy', 'cat', '/etc/nginx/certs/live/cert.pem'],
         ])
@@ -1586,6 +1622,7 @@ class StackDockerCallTests(unittest.TestCase):
         self.assertEqual([c[3:] for c in compose], [
             ['down', '-v', '--remove-orphans'],
             ['config', '--format', 'json'],
+            ['config', '--no-env-resolution', '--format', 'json'],
             ['up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '900'],
         ])
         self.assertFalse(any(c[:2] in (['image', 'rm'], ['volume', 'rm']) for c in docker))
@@ -1620,6 +1657,26 @@ class StackDockerCallTests(unittest.TestCase):
         self.assertIn('(c)', result.stdout + result.stderr)
         compose = [c[1:] for c in box.calls() if c[0] == 'docker' and c[1:2] == ['compose']]
         self.assertEqual(len([c for c in compose if 'up' in c]), 1, 'only the default up may run')
+
+    def test_env_file_check_fails_closed_and_refuses_before_build(self):
+        # #156: a Compose that can't read the configuration without env
+        # resolution stops the run, and an env_file is refused, before any build.
+        for name, extra, expect in (
+                ('no --no-env-resolution', {'STUB_NO_ENV_RESOLUTION_FAIL': '1'}, "the env_file check can't run"),
+                ('env_file', {}, "(l) service 'api' loads env_file ['/elsewhere/.env']")):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                config = passing_config(ROOT, box.exports)
+                (box.root / 'config.json').write_text(json.dumps(config))
+                if name == 'env_file':
+                    config['services']['api']['env_file'] = [{'path': '/elsewhere/.env'}]
+                    (box.root / 'config-raw.json').write_text(json.dumps(config))
+                    extra = {'STUB_CONFIG_RAW': str(box.root / 'config-raw.json')}
+                result = box.run(['bash', str(STACK), 'up'], **extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(expect, result.stdout + result.stderr)
+                docker = [c[1:] for c in box.calls() if c[0] == 'docker']
+                self.assertFalse(any('build' in c or 'up' in c for c in docker if c[:1] == ['compose']))
 
     def test_guard_refusal_stops_before_build(self):
         box = Sandbox(self)
@@ -1930,6 +1987,10 @@ class StackRunSuiteGroupTests(unittest.TestCase):
     def test_term_between_fork_and_pid_registration_stops_the_suite(self):
         for sig, code in (('TERM', 143), ('INT', 130)):
             with self.subTest(signal=sig):
+                if sig == 'INT' and signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+                    # #1103: a background job of a non-interactive shell starts with
+                    # SIGINT ignored, and bash can't trap a signal ignored on entry.
+                    self.skipTest('SIGINT is ignored in this process (a background job), so bash cannot trap it')
                 box = Sandbox(self)
                 child = box.root / 'child.pid'
                 checkout = self.checkout(box, f'echo $$ > "{child}"\nsleep 300\n')
@@ -2196,6 +2257,22 @@ class ModelSyncTests(unittest.TestCase):
         self.assertFalse((self.copy / self.manifest).is_symlink())
         self.assertEqual(outside.read_bytes(), b'untouched')
         self.assert_same_files()
+
+    def test_directory_symlink_in_the_copy_is_removed_not_followed(self):
+        # #156: a directory symlink planted in the copy is deleted before the
+        # sync, so one sync completes the copy and its target is left alone.
+        outside = self.copy.parent / 'outside'
+        outside.mkdir()
+        (outside / 'keep.txt').write_bytes(b'untouched')
+        (self.copy / 'models').mkdir()
+        (self.copy / 'models/manifests').symlink_to(outside, target_is_directory=True)
+        result = self.sync()
+        self.assertIn('copied=2 repaired=0 removed=1', result.stdout)
+        self.assertFalse((self.copy / 'models/manifests').is_symlink())
+        self.assertTrue((self.copy / 'models/manifests').is_dir())
+        self.assert_same_files()
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['keep.txt'])
+        self.assertEqual((outside / 'keep.txt').read_bytes(), b'untouched')
 
     def test_a_live_blob_that_does_not_match_its_name_warns(self):
         bad = self.live / 'models/blobs/sha256-0000'
