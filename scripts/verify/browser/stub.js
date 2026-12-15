@@ -1,7 +1,8 @@
 // Shared fixture for the UI control checks (#400): the real built UI in a fresh
 // browser context, with every /api/ request answered by the check itself. Nothing
 // reaches the backend: an /api/ request with no stub is answered 599 and recorded,
-// and the case fails on it. So does a route that throws or gives no answer (#462).
+// and the case fails on it. A route that throws or gives no answer is answered 500
+// and fails the case too (#462).
 const { makeReporter, readNav, openMenu, chooseFromMenu } = require('./lib');
 
 const json = (status, body) => ({ status, type: 'application/json', body: JSON.stringify(body) });
@@ -76,7 +77,7 @@ async function openPage(browser, base, { role = 'engineer', routes = {}, path = 
       if (!a?.status) throw new Error('the route gave no answer');
     } catch (e) {
       failedStubs.push(`${method} ${url.pathname}: ${e?.message || e}`);
-      a = { status: 599, type: 'text/plain', body: 'failed stub' };
+      a = { status: 500, type: 'text/plain', body: 'failed stub' };
     }
     try { await request.respond({ status: a.status, contentType: a.type || 'application/json', body: a.body }); }
     catch { /* the page navigated away while the answer was held */ }
