@@ -2678,7 +2678,9 @@ GET /export/job/{job_id}
   "key_filename": "ragpkg-policies-20260918T153127Z-c5c39e72.tar.gz.age.key",
   "key_on_server": true,
   "warnings": [],
-  "error": null
+  "error": null,
+  "error_code": null,
+  "error_detail": null
 }
 ```
 
@@ -2686,6 +2688,14 @@ GET /export/job/{job_id}
 `passphrase` when `encrypted` is true, else `none`). A key export names its key
 file in `key_filename`, never its contents, and `key_on_server` is true while
 that file is still in `./exports`; `GET /export/jobs` entries carry both (#676).
+
+`error_code` and `error_detail` are `null` except on a typed refusal. An export refused
+because the collection's stored embedding model is unknown, a named vector or not the
+configured model reads `failed` with `error_code` `EMBEDDING_MISMATCH` and `error_detail`
+`{"collection": "<name>", "stored_model": <the stored model or null>, "configured_model":
+"<this instance's model>"}` (`RAG_EXPORT_SPECIFICATIONS.md` §6.1, E30). The generic failure
+path leaves both `null`, and a job a restart interrupted reads `error_code` `INTERRUPTED`
+(below).
 
 `status` is `queued`, `running`, `completed` or `failed`; an export waiting for its
 collection's writer guard reads `queued` (#509). On failure `error`

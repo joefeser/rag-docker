@@ -2671,12 +2671,12 @@ class ExportJobStatusResponse(BaseModel):
     # it is still in ./exports (it is deleted by its own full download).
     key_filename: Optional[str] = None
     key_on_server: bool = False
-
     error_code: Optional[str] = None
     error_detail: Optional[dict] = None
     # When the package expires (UTC, #677): set for a completed export whose
     # package is still recorded, null once it is downloaded or swept.
     expires_at: Optional[str] = None
+
 
 class ImportRequest(BaseModel):
     filename: str
@@ -32623,6 +32623,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
+| `../tests/test_retrieval_import.py` (Transfer page check) | the Transfer page's `replace` option names the recovery collection (#385), in a container from the API image with the repository mounted read-only and no network, with `RAG_TEST_REQUIRE_UI=1` so a missing page fails; registered by suite 01 (#463), since suite 05 runs the file in the api container, which has no `ui/` tree |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
 | `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
@@ -50780,6 +50781,11 @@ check "the collection registry is written atomically and kept when unreadable (#
 # The Authlib installed in the built API image is the one api/requirements.txt pins (#565).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_installed_authlib.py)
 check "the Authlib installed in the API image is the version api/requirements.txt pins (#565)" $?
+# The Transfer page's replace text (#385). Suite 05 runs test_retrieval_import.py in the api
+# container, which has no ui/ tree, so this check skips there; here the checkout is mounted,
+# and RAG_TEST_REQUIRE_UI=1 makes a missing page fail rather than skip (#463).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api -e RAG_TEST_REQUIRE_UI=1 "$(docker compose images -q api)" python scripts/tests/test_retrieval_import.py RetrievalImportTests.test_transfer_page_replace_description_names_the_recovery_collection)
+check "the Transfer page's replace option names the recovery collection (#463)" $?
 
 RAG_INFRA_TMP=$(mktemp -d "${TMPDIR:-/tmp}/rag-infra.XXXXXX") || exit 2
 export RAG_INFRA_TMP
@@ -54356,6 +54362,8 @@ import json; d=json.load(open('/tmp/vfy_expjob.json'))
 print(d['filename'], d['fidelity'], d['retrieve_script'])")"
 check_eq "a collection with retained sources exports with-sources" "$fidelity" "with-sources"
 check_eq "a tuned collection ships retrieve.py" "$script" "True"
+check_eq "a completed export reports no error_code or error_detail" \
+  "$(python3 -c "import json; d=json.load(open('/tmp/vfy_expjob.json')); print(d.get('error_code', 'missing'), d.get('error_detail', 'missing'))")" "None None"
 
 python3 ./validate_package.py "$EXPORTS/$PKG" > /tmp/vfy_val.txt 2>&1
 check "package satisfies every §4 clause" $? "$(tail -2 /tmp/vfy_val.txt | head -1)"
@@ -54531,7 +54539,11 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
   e30err=$(api_get "/export/job/$e30job" | jfield "['error']")
   [ "$e30status" = "failed" ] && [[ "$e30err" == PackageError:*Re-embed* ]]
   check "E30: export of $e30c refuses with the re-embedding remedy" $? "status '$e30status', error '$e30err'"
-  check_eq "E30: refusal exposes EMBEDDING_MISMATCH" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  check_eq "E30: refusal exposes EMBEDDING_MISMATCH ($e30c)" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  e30want="None"; [ "$e30c" = "$E30_DRIFT" ] && e30want="${EMBED_MODEL}-e30-other"
+  check_eq "E30: refusal error_detail names the collection, stored and configured models ($e30c)" \
+    "$(api_get "/export/job/$e30job" | python3 -c "import json,sys; d=json.load(sys.stdin).get('error_detail') or {}; print(d.get('collection'), d.get('stored_model'), d.get('configured_model'))")" \
+    "$e30c $e30want $EMBED_MODEL"
   after=$(ls -A "$EXPORTS" | sort)
   [ "$before" = "$after" ]
   check "E30: ... and leaves nothing in the exports folder ($e30c)" $? "$(diff <(echo "$before") <(echo "$after") | tail -3)"
@@ -65086,6 +65098,25 @@ IMPORT_NOTE = ("the package's retrieval setting ef={} is outside 16-512 and was 
 
 
 class RetrievalImportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.pkg = self.root / 'package'
+        self.pkg.mkdir()
+        self.uploads = self.root / 'uploads'
+        self.uploads.mkdir()
+        self.exports = self.root / 'exports'
+        self.exports.mkdir()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
+                           ('sources_dir', self.root / 'sources')]:
+            self.stack.enter_context(patch.object(settings, key, str(value)))
+        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
+        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
+        self.stack.enter_context(patch.object(importer, '_log'))
+
     def test_export_job_preserves_package_refusal_through_response_schema(self):
         from services import exporter
         from models.schemas import ExportJobStatusResponse
@@ -65106,25 +65137,6 @@ class RetrievalImportTests(unittest.TestCase):
             self.assertIn('Re-embed', result['error'])
             traceback.assert_not_called()
             self.assertNotIn('Owned', exporter._active)
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.pkg = self.root / 'package'
-        self.pkg.mkdir()
-        self.uploads = self.root / 'uploads'
-        self.uploads.mkdir()
-        self.exports = self.root / 'exports'
-        self.exports.mkdir()
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
-                           ('sources_dir', self.root / 'sources')]:
-            self.stack.enter_context(patch.object(settings, key, str(value)))
-        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
-        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
-        self.stack.enter_context(patch.object(importer, '_log'))
 
     def archive(self, data):
         (self.pkg / 'retrieval_config.json').write_text(data)
@@ -65585,9 +65597,13 @@ class RetrievalImportTests(unittest.TestCase):
         self.assertIn('recovered_as', tuning)
 
     def test_transfer_page_replace_description_names_the_recovery_collection(self):
-        root = Path(os.environ.get('RAG_TEST_API_DIR') or '.').resolve().parent  # repo root on the host
+        api_dir = os.environ.get('RAG_TEST_API_DIR')
+        # The repo root: the API directory's parent when it is set, else this checkout (#463).
+        root = Path(api_dir).resolve().parent if api_dir else Path(__file__).resolve().parents[2]
         page = root / 'ui' / 'src' / 'pages' / 'TransferPage.tsx'
         if not page.is_file():  # the api container has no ui/ tree
+            if os.environ.get('RAG_TEST_REQUIRE_UI') == '1':  # suite 01 mounts it (#463)
+                self.fail(f'{page} is missing, but RAG_TEST_REQUIRE_UI=1 says the ui source is mounted')
             self.skipTest('ui source not mounted')
         line = next(l for l in page.read_text(encoding='utf-8').splitlines() if "id: 'replace'" in l)
         self.assertNotIn('leaves it intact', line)
@@ -70252,6 +70268,9 @@ def run(api, collection, exports, repo_root):
                                                             'include_models': False})['job_id'])
             error = job.get('error') or ''
             expect(f'invalid saved settings {value!r}: export fails', job['status'] == 'failed', job)
+            expect(f'invalid saved settings {value!r}: an untyped failure has no error_code',
+                   'error_code' in job and job['error_code'] is None
+                   and job.get('error_detail') is None, job)
             expect(f'invalid saved settings {value!r}: the error is actionable',
                    all(n in error for n in needles) and 'Retrieval page' in error
                    and f"'{collection}'" in error, error)

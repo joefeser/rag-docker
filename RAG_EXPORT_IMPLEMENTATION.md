@@ -340,8 +340,11 @@ on failure   delete the temporary collection; leave the target untouched
 ```
 
 For `on_conflict=replace`, the existing collection is removed **after** the
-temporary one has been built successfully, never before. This is what makes a
-failed replace non-destructive.
+temporary one has been built successfully, never before. The original is kept
+until the incoming package is proven: a failure before the existing collection
+is deleted leaves it as it was, but a failure while the final copy is built can
+leave the name missing or partial, with the incoming data kept in the recovery
+collection the error names (`recovered_as`).
 
 ### 8.3 Insertion
 
