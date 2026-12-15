@@ -786,6 +786,15 @@ class ScriptTests(unittest.TestCase):
         (self.checkout / '.env').write_text('COMPOSE_PROJECT_NAME={}\n'.format(self.prefix))
         names(self.prefix)
 
+    def test_the_name_follows_compose_file(self):
+        # COMPOSE_FILE counts as it does for Compose (#1121, reviewer).
+        self.create_volume('weaviate_data', fill=False)
+        (self.checkout / 'other.yml').write_text('name: "{}"\n{}'.format(self.prefix, COMPOSE.format(image=self.image)))
+        result = self.script('backup.sh', env={'COMPOSE_FILE': 'other.yml'})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Back up project '{}'".format(self.prefix), result.stdout, result.stderr)
+        self.assertIn('no terminal to confirm on', result.stderr)
+
     def test_a_name_compose_cannot_give_stops_both_scripts(self):
         self.create_volume('weaviate_data')
         _, run = self.backup()
@@ -947,6 +956,105 @@ class ScriptTests(unittest.TestCase):
         refused("Docker Compose can't read the files it was started with")
         self.start_container(project__working_dir='/srv', project__config_files='/srv/a.yml')
         refused("don't all name the same compose files")
+
+    def test_restart_waits_for_a_stop_an_interruption_cut_short(self):
+        # The signal ends the script's `docker stop` while Docker is still stopping
+        # the container: a start at once would be undone (#1122, reviewer).
+        self.create_volume('weaviate_data')
+        (self.checkout / 'docker-compose.yml').write_text(
+            'services: {{web: {{image: "{}", init: true, network_mode: none, stop_grace_period: 4s, '
+            'command: [sh, -c, "trap \'\' TERM; sleep 600"]}}}}\n'.format(self.image))
+        self.compose('up', '-d')
+        web = self.service('web')
+        before = self.started_at(web)
+        mark = self.tmp / 'mark'
+        env = self.wrapped('if [ "$1" = stop ] && [ ! -e "{0}" ]; then "$REAL_DOCKER" "$@" & sleep 1; '
+                           'touch "{0}"; sleep 60; exit 1; fi'.format(mark))
+        running = subprocess.Popen(['bash', str(self.checkout / 'scripts/backup.sh'), '--prefix', self.prefix, '--yes',
+                                    '--restart'], env=self.environment(env), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                                   start_new_session=True)
+        deadline = time.time() + 60
+        while not mark.exists() and running.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(mark.exists(), 'the backup never reached the stop')
+        self.assertTrue(self.running(web), 'the container stopped before the signal')
+        os.killpg(running.pid, signal.SIGTERM)
+        output = running.communicate(timeout=120)[0]
+        self.assertEqual(running.returncode, 143, output)
+        self.assertIn('Started again: web\n', output)
+        time.sleep(5)  # longer than the grace period: a stop still in progress would end it
+        self.assertTrue(self.running(web), 'the stop in progress undid the start')
+        self.assertNotEqual(self.started_at(web), before, 'the container was never stopped')
+
+    def test_restart_starts_the_stack_after_a_stop_that_fails(self):
+        ids = self.start_stack()
+        before = self.started_at(ids[0])
+        env = self.wrapped('if [ "$1" = stop ]; then "$REAL_DOCKER" "$@"; exit 1; fi')
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart', env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('could not stop the containers', result.stderr)
+        self.assertIn('Started again: web\n', result.stdout)
+        self.assert_only_web_runs_again(ids, before)
+
+    def test_restart_refuses_when_the_containers_cannot_be_listed(self):
+        # A failed `docker ps` is not "nothing is running" (#1122, reviewer).
+        ids = self.start_stack()
+        env = self.wrapped('[ "$1 $2" = "ps -q" ] && exit 1')
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart', env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('could not list the containers', result.stderr)
+        self.assertIn('Nothing was changed.', result.stderr)
+        self.assertTrue(self.running(ids[0]))
+        self.assertFalse((self.home / 'rag-docker-backups').exists())
+
+    def test_restart_uses_the_project_folder_the_stack_was_started_in(self):
+        # The compose file is in a subfolder and its env_file is relative to the
+        # project folder, so Compose can read it only with that folder (#1122, reviewer).
+        self.create_volume('weaviate_data', fill=False)
+        (self.checkout / 'sub').mkdir()
+        (self.checkout / 'web.env').write_text('A=b\n')
+        (self.checkout / 'sub' / 'a.yml').write_text(
+            'services: {{web: {{image: "{}", command: [sleep, "600"], init: true, network_mode: none, '
+            'env_file: web.env}}}}\n'.format(self.image))
+        self.compose('--project-directory', '.', '-f', 'sub/a.yml', 'up', '-d')
+        web = self.service('web')
+        before = self.started_at(web)
+        result, _ = self.backup('--restart')
+        self.assertIn('Started again: web\n', result.stdout)
+        self.assertTrue(self.running(web))
+        self.assertNotEqual(self.started_at(web), before, 'the container was never stopped')
+
+    # The README's restore example (#1123)
+
+    def test_the_readmes_restore_example_restores_the_five_volumes(self):
+        readme = (ROOT / 'README.md').read_text()
+        example = re.search(r'```bash\n(T=\S+\nB=\S+\nK=\S+\nscripts/restore\.sh .*?)```', readme, re.S).group(1)
+        table = readme.split('| Left out | What is missing |', 1)[1].split('\n\n', 1)[0]
+        self.assertEqual(tuple(re.findall(r'^\| `(\w+)` \|', table, re.M)), VOLUMES)
+        main = VOLUMES[:5]
+        for name in main:
+            self.create_volume(name)
+        before = {name: self.listing(name) for name in main}
+        _, run = self.backup()
+        keys = self.tmp / 'keys'
+        keys.mkdir()
+        for key in run.glob('*.key'):
+            key.rename(keys / key.name)
+        for name in main:
+            self.in_volume(name, 'rm -r /data/docs')
+        stamp = run.name[len(self.prefix) + 1:]
+        # Only the three values the README says to set change, and the prompt is skipped.
+        command = re.sub(r'(?m)^T=.*$', 'T=' + stamp, example)
+        command = re.sub(r'(?m)^B=~/rag-docker-backups/rag-docker-', 'B=~/rag-docker-backups/' + self.prefix + '-', command)
+        command = re.sub(r'(?m)^K=.*$', 'K=' + shlex.quote(str(keys)), command)
+        command = command.replace('scripts/restore.sh ', 'scripts/restore.sh --prefix ' + self.prefix + ' --yes ', 1)
+        result = subprocess.run(['bash', '-c', command], cwd=str(self.checkout), env=self.environment(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in main:
+            self.assertEqual(self.listing(name), before[name], name + ' did not come back the same')
 
 
 if __name__ == '__main__':
