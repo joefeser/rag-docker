@@ -34,6 +34,15 @@ check "OTel embedded implementation stays synchronized" $?
 # Both distribution scripts in a scratch git repository, docker stubbed (#384).
 python3 "$REPO_ROOT/scripts/tests/test_package_archives.py"
 check "Distribution archives hold only the tracked files of HEAD (#384)" $?
+# Every embedded copy of package-offline.sh and llm_sanity.py (#270).
+python3 "$REPO_ROOT/scripts/tests/test_offline_package_and_llm_sanity.py"
+check "IMPLEMENTATION.md's copies of package-offline.sh and llm_sanity.py match the files (#270)" $?
+# llm_sanity.py's judgement with httpx mocked (#119), in the isolated API image.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_llm_sanity.py)
+check "llm_sanity.py judges replies and reports an unreachable model (#119)" $?
+# all.sh's LLM pre-check gate (#119) and summary times (#1087), docker stubbed.
+python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
+check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
