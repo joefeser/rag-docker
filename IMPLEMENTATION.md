@@ -27106,7 +27106,7 @@ const EXPLANATIONS: Record<string, string> = {
   overlap: 'Like Fixed Size, but each piece shares some text with the next one. This helps the system find answers that fall near a boundary. A good general-purpose choice.',
   language: 'Splits at natural sentence and paragraph breaks before falling back to character count. Keeps sentences intact. Recommended for most narrative documents.',
   context_aware: "Uses the document's own structure — headings, paragraphs, tables — to define boundaries. Best for structured reports, policies, or manuals with clear section headings.",
-  semantic: 'Groups sentences that are about the same topic together, regardless of their position. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
+  semantic: 'Groups consecutive sentences that are about the same topic, starting a new piece where the topic changes. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
 }
 
 export default function StrategyExplainer({ strategy }: { strategy: string }) {
@@ -27408,6 +27408,9 @@ export default function QAPage() {
   const [error, setError] = useState('')
   // A failed collection list is shown, not swallowed (#379).
   const [listError, setListError] = useState('')
+  // The list loaded and the account can use no collection. False while the list
+  // is loading and after a first load that failed (#1128).
+  const [noCollections, setNoCollections] = useState(false)
   // Each query belongs to a request generation (#511). A new question or a
   // collection change starts a new one; only the current generation's query
   // may show its answer or error, or end the loading state.
@@ -27421,6 +27424,7 @@ export default function QAPage() {
     api.getCollections().then(r => {
       setCollections(r.collections)
       setListError('')
+      setNoCollections(r.collections.length === 0)
       if (r.collections.length > 0) setCollection(c => c || r.collections[0].name)
     }).catch((e: unknown) => setListError(`Could not load the collections: ${e instanceof Error ? e.message : String(e)}`))
   }
@@ -27500,6 +27504,9 @@ export default function QAPage() {
           {listError}
           <button type="button" onClick={() => loadCollections()} className="ml-2 underline hover:text-red-800">Retry</button>
         </p>
+      )}
+      {noCollections && !listError && (
+        <p className="text-gray-600 text-sm mb-3">No collections yet: import documents, or ask an AI Engineer for access.</p>
       )}
       <textarea
         value={question}
@@ -32907,14 +32914,22 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
 cases: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -33271,8 +33286,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 
@@ -57785,7 +57802,20 @@ async function runQueryConfigTests(browser, base, reporter) {
     await setValue(page, '() => document.querySelector("input[type=range]")', '19');
     await release(page, '/api/retrieval/config', A, { method: 'POST' });
     await assertSettings(page, { ...A, top_k: 19 });
-    assert.equal(await page.evaluate(() => document.body.innerText.includes('Saved!')), false);
+    assert.equal(await shows(page, 'Saved!'), false, 'the late older save showed "Saved!"');
+    assert.equal(await shows(page, 'Newest failed'), true, "the newest save's error was cleared by the older saves");
+  }]);
+  // Testing reviewer case (#229): a published save is not republished when the next save fails.
+  cases.push(['a newest failure after a published save keeps the failed draft and the saved query settings', async page => {
+    await save(page);
+    await release(page, '/api/retrieval/config', A, { method: 'POST' });
+    assert.equal(await shows(page, 'Saved!'), true, 'the first save showed no "Saved!"');
+    await setValue(page, '() => document.querySelector("input[type=range]")', '17');
+    await save(page);
+    await release(page, '/api/retrieval/config', { error: { message: 'Second save failed' } }, { method: 'POST', status: 500 });
+    assert.equal(await shows(page, 'Second save failed'), true, 'the newest save failure was not shown');
+    await assertSettings(page, { ...A, top_k: 17 });
+    await assertQuery(page, A);
   }]);
   // #376: a citation's score is a number (higher is better) or null when Weaviate gave none.
   cases.push(['citations show a numeric score and n/a for a null score', async page => {
@@ -70020,7 +70050,8 @@ if (require.main === module) (async () => {
 // Q&A answers belong to the query that produced them (#511). Every API call is
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
-// after a newer query. Non-ASCII UI text is written as \u escapes.
+// after a newer query. The page also says when the account can use no collection
+// (#1128). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -70039,12 +70070,14 @@ const reply = (answer, over = {}) => ({
 });
 
 // Each POST /api/query gets its own held answer, in the order the page sent them.
-function qaOpen(held) {
+// `routes` replaces or adds answers.
+function qaOpen(held, routes = {}) {
   return {
     role: 'engineer', path: '/qa', routes: {
       'GET /api/collections': json(200, { collections: COLS }),
       'GET /api/retrieval/config/*': call => json(200, retrievalConfig(call.path.split('/').pop())),
       'POST /api/query': () => { const h = hold(); held.push(h); return h; },
+      ...routes,
     },
   };
 }
@@ -70188,12 +70221,96 @@ function qaCases() {
     await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
     assert.equal((await shown(s.page)).answer, 'Answer on B.');
   });
+  // T9: a stale response that arrives while the latest query is still in flight
+  // neither shows itself nor ends the latest query's wait.
+  add('A late A answer that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A answer was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A answer ended B's wait");
+    await fill(s.page, 'textarea', 'Third question?');
+    await ctrlEnter(s.page);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(queries(s).length, 2, 'Ctrl+Enter sent a query while B was still in flight');
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T10: the same, for a stale failure.
+  add('A late A failure that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], apiError(500, 'INTERNAL_ERROR', 'Synthetic failure on A.'), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A failure was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A failure ended B's wait");
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T11: a collection change keeps the question and the citations toggle.
+  add('Changing the collection keeps the question and the citations toggle', async (s, held) => {
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply('Answer on A.')), 'Question on A?');
+    await choose(s.page, B);
+    const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
+    assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
+  });
+  return cases;
+}
+
+// The page's message for an account that can use no collection (#1128).
+const NO_COLLECTIONS = 'No collections yet: import documents, or ask an AI Engineer for access.';
+const LIST_FAILED = 'Could not load the collections:';
+const notices = page => page.evaluate(want => ({
+  message: document.body.innerText.includes(want),
+  alert: document.querySelector('[role=alert]')?.textContent.trim() || null,
+  asError: [...document.querySelectorAll('p.text-red-600')].some(p => p.textContent.includes(want)),
+}), NO_COLLECTIONS);
+
+function noCollectionsCases() {
+  const cases = [];
+  const add = (name, list, run) => cases.push({ name, open: qaOpen([], { 'GET /api/collections': list }), run });
+
+  add('An empty collection list shows the no-collections message, not as an error', json(200, { collections: [] }), async s => {
+    await waitText(s.page, NO_COLLECTIONS);
+    assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+  });
+  const list = hold();
+  add('The no-collections message is not shown while the list is loading, nor once it has collections', () => list, async s => {
+    await waitText(s.page, 'Ask a Question');
+    await waitFor(s.page, () => document.querySelector('select'), 'the collection select');
+    assert.equal((await notices(s.page)).message, false, 'the message was shown while the list was loading');
+    list.release(json(200, { collections: COLS }));
+    await ready(s.page);
+    assert.equal((await notices(s.page)).message, false, 'the message was shown with two collections');
+  });
+  let failing = true;
+  add('A failed list shows only its alert, and a Retry that loads an empty list shows the message instead',
+    () => failing ? apiError(500, 'INTERNAL_ERROR', 'Synthetic list failure.') : json(200, { collections: [] }), async s => {
+      await waitText(s.page, LIST_FAILED);
+      assert.equal((await notices(s.page)).message, false, 'the message was shown with the alert');
+      failing = false;
+      await press(s.page, 'Retry');
+      await waitText(s.page, NO_COLLECTIONS);
+      assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+    });
   return cases;
 }
 
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
+  await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
 }
 
 module.exports = { runQaPageTests };

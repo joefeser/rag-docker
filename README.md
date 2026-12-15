@@ -2121,7 +2121,7 @@ confirms the weights came from the bundle rather than the network.
 
 ## Troubleshooting
 
-**UI shows "no collections" after ingest** — The collection must exist before ingesting. AI Engineers can create one on the Collections page; Developers can use the **+ New** button on the Import page.
+**UI shows "no collections" after ingest** — The collection must exist before ingesting. AI Engineers can create one on the Collections page; Developers can use the **+ New** button on the Import page. The list shows only the collections your account may use, so one that another account created can be missing: an AI Engineer grants access with **Access** on the Collections page ([Who may use each collection](#accounts-and-roles)).
 
 **`docker compose up -d` hangs on "Pulling" with no progress** — Docker's image pull has no built-in timeout; a dropped or stalled TCP connection sits silently with only a timer incrementing and no download bars. This is a Docker-level pull that happens before any application code runs, so the retry logic in `entrypoint.sh` cannot help here.
 
@@ -2230,6 +2230,8 @@ Raise it in **Docker Desktop → Settings → Resources → Memory**, then resta
 | reference `MYDOCS` | **404 `COLLECTION_NOT_FOUND`** |
 
 So a lowercase first letter is fine, but `mydocs` will not find `MyDocs`. The API applies the same rule to every collection name it receives, so the collection's settings, retained originals, gold-standard sessions and query metrics are all kept under `MyDocs` whichever of the two spellings you use (#372). State saved under a lowercase-first spelling before that change is not migrated: re-ingest the documents and save the settings again to put them under the stored name. If you get a 404 for a collection you are sure exists, run `curl -b ~/.rag-session http://localhost:8080/api/collections` (logged in as in "Calling the API from the command line") and copy the name exactly as listed.
+
+A collection your account may not use answers the same **404 `COLLECTION_NOT_FOUND`** and isn't in that list. An AI Engineer grants access with **Access** on the Collections page ([Who may use each collection](#accounts-and-roles)).
 
 To check the behaviour yourself without waiting on the LLM, use the ingest endpoint — it validates the collection name and returns immediately:
 
