@@ -4303,7 +4303,7 @@ class ExpectedRecords:
 
     def rollback(self, collection):
         for ids in self.id_batches():
-            result = telemetry.call("weaviate.query", collection.data.delete_many, where=Filter.by_id().contains_any(ids))
+            result = telemetry.call("weaviate.delete", collection.data.delete_many, where=Filter.by_id().contains_any(ids))
             if result.failed:
                 raise RuntimeError(f"Could not remove {result.failed} owned ingestion object(s)")
             remaining = telemetry.call("weaviate.query", collection.query.fetch_objects, filters=Filter.by_id().contains_any(ids), limit=len(ids))
@@ -17799,8 +17799,8 @@ def _has_stored_listed_name(collection: str, documents: dict) -> bool:
     """Whether any name the index lists has stored chunks; stops at the first."""
     names = _listed_names(documents)
     # Only the property the check reads, not each chunk's text (#888, as #258).
-    for obj in wc.get_client().collections.get(collection).iterator(
-            include_vector=False, return_properties=["source_file"]):
+    for obj in telemetry.iterate(wc.get_client().collections.get(collection).iterator,
+                                 include_vector=False, return_properties=["source_file"]):
         filename = (obj.properties or {}).get("source_file")
         # A part counts for its original (#621).
         if isinstance(filename, str) and parts.resolve(filename, names) is not None:
@@ -31470,6 +31470,18 @@ container, network or volume. A warm image avoids rebuilding the API dependency
 layers. A cold build may take longer. This gate complements the full stack-based
 verification suite above; it does not replace it.
 
+Before the suites, when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, `all.sh`
+asks the answer LLM one question with a known answer (`llm_sanity.py`) and stops with restart
+advice if the Ollama runner is degraded (#119). The run ends with a summary: the total time, then
+one line per suite with that suite's own time (#1087), for example:
+
+```
+  Summary  (63m12s)
+  ok    01_infrastructure  (2m31s)
+  ok    02_ingest  (16m40s)
+  FAIL  03_query  (4m05s)
+```
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
@@ -32623,6 +32635,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -32633,6 +32646,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
+| `../tests/test_offline_package_and_llm_sanity.py` | host-side: every embedded copy of `package-offline.sh` and `llm_sanity.py` in `IMPLEMENTATION.md` matches the file (#270); registered by suite 01 |
+| `../tests/test_llm_sanity.py` | `llm_sanity.py`'s judgement and exit codes with `httpx` mocked (#119), in a container from the API image with the repository mounted read-only and no network; registered by suite 01 |
+| `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
@@ -33397,6 +33413,9 @@ Without the option, the harness's own pin applies, as before.
 #   RAG_ALLOW_RESTART=1 bash scripts/verify/all.sh  # also restart the stack
 #   bash scripts/verify/all.sh 02 04        # only the named suites
 #
+# Before the suites it checks that the answer LLM isn't degraded (llm_sanity.py,
+# #119), only when a selected suite calls the LLM and RAG_SKIP_SLOW isn't 1.
+#
 # Normally started by scripts/verify/stack.sh run, on the disposable verify
 # project. It refuses the live rag-docker stack (#152).
 #
@@ -33424,29 +33443,11 @@ if [ "$code" != "200" ]; then
   exit 2
 fi
 
-# A degraded Ollama runner keeps /health ok while every answer is garbage, and
-# then every LLM check fails for reasons unrelated to the code (#119). Ask one
-# question with a known answer first, unless LLM work is being skipped.
-if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
-  if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
-    printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
-    if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
-      # External-Ollama mode (#673): the Ollama is the host's own.
-      printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
-    else
-      printf 'Restart it and run again:  docker compose restart ollama\n'
-    fi
-    printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
-    exit 2
-  fi
-  printf '\n%s\n' "$sanity"
-fi
-
-printf '\nBuilding fixtures in %s\n' "$FIX"
-rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
-export RAG_FIXTURES="$FIX"
-
 ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
+# The suites that make real model calls (#119): the LLM pre-check below runs
+# only when one of them is selected. 15_telemetry calls the model only with
+# RAG_VERIFY_TELEMETRY=1.
+LLM_SUITES=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 15_telemetry 21_prepare 22_ui_ingest 23_llm_split 24_query_only 26_external_ollama)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do
@@ -33459,6 +33460,39 @@ else
 fi
 [ "${#SUITES[@]}" -gt 0 ] || { printf 'No suite matched: %s\n' "$*"; exit 2; }
 
+# A degraded Ollama runner keeps /health ok while every answer is garbage, and
+# then every LLM check fails for reasons unrelated to the code (#119). Ask one
+# question with a known answer first, when a selected suite calls the LLM and
+# LLM work isn't being skipped.
+needs_llm=0
+for suite in "${SUITES[@]}"; do
+  for s in "${LLM_SUITES[@]}"; do
+    [ "$suite" = "$s" ] && needs_llm=1
+  done
+done
+if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
+  if [ "$needs_llm" = 1 ]; then
+    if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
+      printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
+      if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+        # External-Ollama mode (#673): the Ollama is the host's own.
+        printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
+      else
+        printf 'Restart it and run again:  docker compose restart ollama\n'
+      fi
+      printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
+      exit 2
+    fi
+    printf '\n%s\n' "$sanity"
+  else
+    printf '\nLLM pre-check skipped: no selected suite calls the LLM.\n'
+  fi
+fi
+
+printf '\nBuilding fixtures in %s\n' "$FIX"
+rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
+export RAG_FIXTURES="$FIX"
+
 started=$(python3 -c "import time;print(time.time())")
 declare -a RESULTS
 overall=0
@@ -33466,12 +33500,16 @@ for suite in "${SUITES[@]}"; do
   printf '\n──────────────────────────────────────────────────────────────\n'
   printf '  %s\n' "$suite"
   printf '──────────────────────────────────────────────────────────────\n'
+  suite_started=$SECONDS
   if bash "./$suite.sh"; then
-    RESULTS+=("  ok    $suite")
+    status='ok  '
   else
-    RESULTS+=("  FAIL  $suite")
+    status=FAIL
     overall=1
   fi
+  # Each suite's own time (#1087), as the total: minutes, then two-digit seconds.
+  took=$((SECONDS - suite_started))
+  RESULTS+=("$(printf '  %s  %s  (%dm%02ds)' "$status" "$suite" "$((took / 60))" "$((took % 60))")")
 done
 elapsed=$(python3 -c "import time;print(int(time.time()-$started))")
 
@@ -50696,6 +50734,8 @@ section "§10.5 Infrastructure"
 check "OTel configuration, safe OTLP export and bounded lifecycle" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing.py)
 check "OTel request, worker and dependency trace continuity" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_tracing_review.py)
+check "OTel tracing review regressions (#507)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_telemetry_operations.py)
 check "OTel operational metrics and sanitized correlated logs" $?
 # Collector evidence and packaging regressions run in both default and enabled
@@ -50714,6 +50754,15 @@ check "OTel embedded implementation stays synchronized" $?
 # Both distribution scripts in a scratch git repository, docker stubbed (#384).
 python3 "$REPO_ROOT/scripts/tests/test_package_archives.py"
 check "Distribution archives hold only the tracked files of HEAD (#384)" $?
+# Every embedded copy of package-offline.sh and llm_sanity.py (#270).
+python3 "$REPO_ROOT/scripts/tests/test_offline_package_and_llm_sanity.py"
+check "IMPLEMENTATION.md's copies of package-offline.sh and llm_sanity.py match the files (#270)" $?
+# llm_sanity.py's judgement with httpx mocked (#119), in the isolated API image.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_llm_sanity.py)
+check "llm_sanity.py judges replies and reports an unreachable model (#119)" $?
+# all.sh's LLM pre-check gate (#119) and summary times (#1087), docker stubbed.
+python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
+check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
@@ -70936,8 +70985,11 @@ instructions, thousands of characters, or a timeout (#119). Every LLM check
 then fails for reasons that have nothing to do with the code under test.
 
 This asks one question with a known answer and judges only the shape of the
-reply. Exit 0: sensible. Exit 1: degraded. Exit 2: Ollama didn't answer.
+reply: not empty, short, mostly ASCII, no prompt-template fragments, at most a
+few lines, and the word "manager" in it. Exit 0: sensible. Exit 1: degraded.
+Exit 2: Ollama didn't answer.
 """
+import re
 import sys
 
 import httpx
@@ -70948,6 +71000,11 @@ QUESTION = ("Policy: department managers approve overtime. "
             "Question: who approves overtime? Answer in one sentence.")
 TIMEOUT_S = 120
 MAX_CHARS = 600
+MAX_LINES = 3
+# Pieces of a prompt template that a degraded runner echoes (#119: "### Instruction",
+# "# Solution"), or a special token such as <|end|>.
+TEMPLATE = re.compile(r"^\s*#|<\|[^|\n]*\|>", re.M)
+KEYWORD = re.compile(r"\bmanagers?\b", re.I)
 
 try:
     resp = httpx.post(
@@ -70970,7 +71027,12 @@ if len(answer) > MAX_CHARS:
     problems.append(f"{len(answer)} characters for a one-sentence question")
 if answer and printable / len(answer) < 0.9:
     problems.append("mostly non-ASCII text")
-if "manager" not in answer.lower():
+if TEMPLATE.search(answer):
+    problems.append("prompt template fragments")
+lines = [line for line in answer.splitlines() if line.strip()]
+if len(lines) > MAX_LINES:
+    problems.append(f"{len(lines)} lines for a one-sentence question")
+if not KEYWORD.search(answer):
     problems.append("doesn't mention managers")
 
 if problems:
@@ -71264,17 +71326,26 @@ class SafeInstrument:
                 return False
         except Exception:
             return False
+        # Only active gauges need serialization with their ambiguous-failure
+        # suppression state. Other metrics must not queue behind that lock.
+        if self.name in self._health.NAMES:
+            with self._health.lock:
+                if self.name in self._health.snapshot():
+                    return False
+                try:
+                    getattr(self.instrument, method)(value, clean)
+                    return True
+                except Exception:
+                    self._health.suppress(self.name)
+                    return False
         # Input rejection does not taint an instrument. Once the SDK is called,
         # a raised error cannot tell us whether it already changed aggregation.
-        with self._health.lock:
-            if self.name in self._health.snapshot():
-                return False
-            try:
-                getattr(self.instrument, method)(value, clean)
-                return True
-            except Exception:
-                self._health.suppress(self.name)
-                return False
+        try:
+            getattr(self.instrument, method)(value, clean)
+            return True
+        except Exception:
+            self._health.suppress(self.name)
+            return False
 
     def add(self, amount, attributes=None, context=None):
         return self._measure("add", amount, attributes)
@@ -71727,6 +71798,7 @@ class Operation:
         self.category = "api" if name == "rag.request" else ("job" if name in JOB_NAMES else ("dependency" if name in DEPENDENCIES else None))
         self.attributes = {"rag.outcome": "ok"}
         self.started = time.monotonic()
+        self.duration = None
         self.active = None
         self.closed = False
         if self.category == "job":
@@ -71741,7 +71813,8 @@ class Operation:
             if self.runtime.meter is not None:
                 kind = METRICS[name][0]
                 instrument = getattr(self.runtime.meter, kind)(name)
-                if name in self.runtime._active_health.snapshot():
+                if (name in self.runtime._active_health.NAMES
+                        and name in self.runtime._active_health.snapshot()):
                     return False
                 if (instrument.record if kind == "create_histogram" else instrument.add)(value, attributes) is not False:
                     return True
@@ -71771,7 +71844,10 @@ class Operation:
         attrs["rag.outcome"] = "error" if attrs["rag.outcome"] == "partial" else attrs["rag.outcome"]
         count = {"api": ".requests", "job": ".completed", "dependency": ".calls"}[self.category]
         self.measure(prefix + count, 1, attrs)
-        self.measure(prefix + ".duration", max(0, time.monotonic() - self.started), attrs)
+        duration = self.duration
+        if duration is None:
+            duration = max(0, time.monotonic() - self.started)
+        self.measure(prefix + ".duration", duration, attrs)
         if self.category == "dependency" and attrs["rag.outcome"] == "error":
             attrs.setdefault("error.type", "internal")
             self.measure(prefix + ".errors", 1, attrs)
@@ -71865,9 +71941,23 @@ def admitted(fn):
 
 def error_type(exc):
     import httpx
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(exc.__cause__, (TimeoutError, httpx.TimeoutException)):
+    try:
+        from weaviate.exceptions import (WeaviateClosedClientError, WeaviateConnectionError,
+                                         WeaviateGRPCUnavailableError, WeaviateStartUpError,
+                                         WeaviateTimeoutError)
+    except Exception:
+        weaviate_timeout_errors = ()
+        weaviate_connection_errors = ()
+    else:
+        weaviate_timeout_errors = (WeaviateTimeoutError,)
+        weaviate_connection_errors = (WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                      WeaviateStartUpError, WeaviateClosedClientError)
+    cause = getattr(exc, "__cause__", None)
+    timeout_errors = (TimeoutError, httpx.TimeoutException) + weaviate_timeout_errors
+    connection_errors = (ConnectionError, httpx.TransportError) + weaviate_connection_errors
+    if isinstance(exc, timeout_errors) or isinstance(cause, timeout_errors):
         return "timeout"
-    if isinstance(exc, (ConnectionError, httpx.TransportError)):
+    if isinstance(exc, connection_errors) or isinstance(cause, connection_errors):
         return "connection"
     if isinstance(exc, ValueError):
         return "validation"
@@ -71996,6 +72086,10 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             except Exception:
                 pass
     state = Operation(runtime, "weaviate.iterate", current) if runtime is not None else None
+    if state is not None:
+        # The iterator is one call, but its duration excludes caller work
+        # between pulls and includes only time inside next().
+        state.duration = 0.0
 
     @contextmanager
     def activate():
@@ -72017,10 +72111,14 @@ def _iterate(snapshot, job_token, fn, args, kwargs):
             iterator = iter(fn(*args, **kwargs))
         while True:
             with activate():
+                started = time.monotonic()
                 try:
                     item = next(iterator)
                 except StopIteration:
                     return
+                finally:
+                    if state is not None:
+                        state.duration += max(0, time.monotonic() - started)
             # Neither tracing nor operational context may escape into caller.
             yield item
     except BaseException as exc:
@@ -72078,6 +72176,10 @@ class RequestTracing:
                             status = message["status"]
                             attribute("http.status_class", str(status // 100) + "xx", request_span)
                             if status >= 400:
+                                # Keep HTTP 4xx in the request outcome metric while
+                                # following OTel HTTP status semantics (no span error).
+                                attribute("rag.outcome", "error", request_span)
+                            if status >= 500:
                                 outcome("error", target=request_span)
                         finally:
                             _operation.reset(state_context)
@@ -72720,6 +72822,28 @@ class TelemetryTests(unittest.TestCase):
                 self.assertEqual(len(processor._queue), len(malformed)*6)
                 self.assertTrue(runtime.force_flush())
                 self.assertNotIn(SECRET.encode(), dict(records)['/v1/logs'])
+            finally:
+                self.assertTrue(runtime.shutdown())
+
+    def test_malformed_job_tokens_and_unapproved_log_bodies_are_removed(self):
+        malformed_tokens = ('A' * 32, 'a' * 31, SECRET, None, 1)
+        with receiver() as (env, records):
+            runtime = bootstrap({**env, 'RAG_OTEL_TRACES':'false', 'RAG_OTEL_METRICS':'false',
+                                 'RAG_OTEL_INTERVAL_MS':'60000', 'RAG_OTEL_BATCH_SIZE':'128'})
+            try:
+                processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
+                for token in malformed_tokens:
+                    with self.subTest(token_type=type(token).__name__):
+                        runtime.logger.emit(body=SECRET, attributes={'rag.job_token':token})
+                        queued = processor._queue[-1].log_record
+                        self.assertEqual(dict(queued.attributes), {})
+                        self.assertEqual(queued.body, 'rag.operation')
+                self.assertTrue(runtime.force_flush())
+                payload = dict(records)['/v1/logs']
+                self.assertNotIn(SECRET.encode(), payload)
+                logs = ExportLogsServiceRequest.FromString(payload).resource_logs[0].scope_logs[0].log_records
+                self.assertEqual(len(logs), len(malformed_tokens))
+                self.assertTrue(all(log.body.string_value == 'rag.operation' and not log.attributes for log in logs))
             finally:
                 self.assertTrue(runtime.shutdown())
 
@@ -73371,7 +73495,7 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-FILES = [('api/main.py', 'python'), ('api/services/telemetry.py', 'python'), ('api/requirements.in', 'text'), ('api/requirements.txt', 'text'), ('scripts/tests/test_telemetry.py', 'python'), ('scripts/tests/test_telemetry_implementation.py', 'python'), ('scripts/tests/test_tracing.py', 'python'), ('scripts/tests/test_telemetry_operations.py', 'python'), ('scripts/verify/01_infrastructure.sh', 'bash'), ('scripts/verify/README.md', 'markdown'), ('api/services/batch_write.py', 'python'), ('api/services/chunker.py', 'python'), ('api/services/collection_recovery.py', 'python'), ('api/services/exporter.py', 'python'), ('api/services/goldstandard.py', 'python'), ('api/services/importer.py', 'python'), ('api/services/ingest_pipeline.py', 'python'), ('api/services/ollama_client.py', 'python'), ('api/services/packager.py', 'python'), ('api/services/rag_pipeline.py', 'python'), ('api/services/sources.py', 'python'), ('api/services/tuning.py', 'python'), ('api/services/weaviate_client.py', 'python')]
+FILES = [('api/main.py', 'python'), ('api/services/telemetry.py', 'python'), ('api/requirements.in', 'text'), ('api/requirements.txt', 'text'), ('scripts/tests/test_telemetry.py', 'python'), ('scripts/tests/test_telemetry_implementation.py', 'python'), ('scripts/tests/test_tracing.py', 'python'), ('scripts/tests/test_tracing_review.py', 'python'), ('scripts/tests/test_telemetry_operations.py', 'python'), ('scripts/verify/01_infrastructure.sh', 'bash'), ('scripts/verify/README.md', 'markdown'), ('api/services/batch_write.py', 'python'), ('api/services/chunker.py', 'python'), ('api/services/collection_recovery.py', 'python'), ('api/services/exporter.py', 'python'), ('api/services/goldstandard.py', 'python'), ('api/services/importer.py', 'python'), ('api/services/ingest_pipeline.py', 'python'), ('api/services/ollama_client.py', 'python'), ('api/services/packager.py', 'python'), ('api/services/rag_pipeline.py', 'python'), ('api/services/sources.py', 'python'), ('api/services/tuning.py', 'python'), ('api/services/weaviate_client.py', 'python')]
 FILES += [('scripts/verify/stack.sh', 'bash'), ('scripts/verify/service_inventory.py', 'python'), ('scripts/tests/test_service_inventory.py', 'python')]
 
 FILES += [('scripts/verify/telemetry_e2e.py', 'python'), ('scripts/verify/telemetry_guard.py', 'python'), ('scripts/collector_offline.py', 'python'), ('scripts/tests/test_collector.py', 'python'), ('scripts/tests/test_telemetry_capture.py', 'python'), ('docker-compose.telemetry.verify.yml', 'yaml'), ('package-offline.sh', 'bash'), ('install-offline.sh', 'bash')]
@@ -73842,6 +73966,7 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
         self.lineage('rag.import'); self.lineage('rag.tuning')
         for name in ('rag.import','rag.tuning'):
             self.assertEqual(self.spans(name)[0].attributes['rag.outcome'],'error')
+        self.assertEqual(self.spans('rag.tuning')[0].attributes['error.type'], 'validation')
 
     async def test_generation_real_task_and_regeneration_timeout(self):
         session={'session_id':'synthetic','status':'generating','pairs':[], 'pairs_total':1,'pairs_completed':0,'pairs_failed':0,'pairs_attempted':0}
@@ -74024,6 +74149,186 @@ if __name__=='__main__':
 ```
 
 
+### scripts/tests/test_tracing_review.py
+
+```python
+"""Reviewer additions for #283: paths in the PR's diff that test_tracing.py leaves open."""
+import threading
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import patch, AsyncMock
+
+import test_tracing as base
+from test_tracing import SECRET, ot, ingest, wc, ollama, tuning, trace, settings
+from services import batch_write
+from weaviate.exceptions import (WeaviateBaseError, WeaviateClosedClientError,
+                                 WeaviateConnectionError, WeaviateGRPCUnavailableError,
+                                 WeaviateStartUpError, WeaviateTimeoutError)
+
+
+class ReviewTracingTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = base.TracingTests.asyncSetUp
+    asyncTearDown = base.TracingTests.asyncTearDown
+    spans = base.TracingTests.spans
+    wire = base.TracingTests.wire
+    until = base.TracingTests.until
+    lineage = base.TracingTests.lineage
+
+    async def test_weaviate_errors_use_narrow_connection_and_timeout_types(self):
+        cases = ((WeaviateConnectionError(SECRET), 'connection'),
+                 (WeaviateTimeoutError(SECRET), 'timeout'),
+                 (WeaviateGRPCUnavailableError(), 'connection'),
+                 (WeaviateStartUpError(SECRET), 'connection'),
+                 (WeaviateClosedClientError(), 'connection'),
+                 (WeaviateBaseError(SECRET), 'internal'))
+        for exc, expected in cases:
+            with self.subTest(error=type(exc).__name__):
+                def fail(error=exc):
+                    raise error
+                with ot.bind((self.runtime, None)), self.assertRaises(type(exc)):
+                    ot.call('weaviate.query', fail)
+                self.assertEqual(self.spans('weaviate.query')[-1].attributes['error.type'], expected)
+
+        def fail_with_connection_cause():
+            try:
+                raise WeaviateConnectionError(SECRET)
+            except WeaviateConnectionError as cause:
+                raise RuntimeError(SECRET) from cause
+        with ot.bind((self.runtime, None)), self.assertRaises(RuntimeError):
+            ot.call('weaviate.query', fail_with_connection_cause)
+        self.assertEqual(self.spans('weaviate.query')[-1].attributes['error.type'], 'connection')
+        self.wire()
+
+    async def test_http_4xx_keeps_unset_span_status_and_5xx_marks_error(self):
+        from fastapi.responses import Response
+
+        @self.app.get('/review-response/{status}')
+        async def response(status: int):
+            return Response(status_code=status)
+
+        for status, expected_status in ((400, trace.StatusCode.UNSET),
+                                        (500, trace.StatusCode.ERROR)):
+            with self.subTest(status=status):
+                result = await self.client.get(f'/review-response/{status}')
+                self.assertEqual(result.status_code, status)
+                span = self.spans('rag.request')[-1]
+                self.assertEqual(span.attributes['http.status_class'], f'{status // 100}xx')
+                self.assertEqual(span.attributes['rag.outcome'], 'error')
+                self.assertEqual(span.status.status_code, expected_status)
+        self.wire()
+
+    async def test_rollback_delete_and_readback_have_dependency_spans(self):
+        record = {'id': '00000000-0000-0000-0000-000000000001',
+                  'properties': {'content': SECRET}, 'vector': [1.0]}
+        collection = NS(data=NS(delete_many=lambda **kwargs: NS(failed=0)),
+                        query=NS(fetch_objects=lambda **kwargs: NS(objects=[])))
+        with batch_write.ExpectedRecords() as expected:
+            expected.capture([record])
+            with ot.bind((self.runtime, None)), ot.span('rag.ingest'):
+                expected.rollback(collection)
+        delete, readback = self.spans('weaviate.delete')[-1], self.spans('weaviate.query')[-1]
+        self.assertEqual(delete.kind, trace.SpanKind.CLIENT)
+        self.assertEqual(readback.kind, trace.SpanKind.CLIENT)
+        self.assertNotEqual(delete.context.span_id, readback.context.span_id)
+        self.wire()
+
+    async def test_tuning_listed_name_scan_has_iterator_span(self):
+        obj = NS(properties={'source_file': 'notes.txt'})
+        collection = NS(iterator=lambda **kwargs: iter([obj]))
+        client = NS(collections=NS(get=lambda name: collection))
+        with patch.object(wc, 'get_client', return_value=client), \
+                patch.object(tuning, '_listed_names', return_value={'notes.txt'}), \
+                ot.bind((self.runtime, None)), ot.span('rag.tuning') as parent:
+            self.assertTrue(tuning._has_stored_listed_name('Synthetic', {}))
+        span = self.spans('weaviate.iterate')[-1]
+        self.assertEqual(span.parent.span_id, parent.get_span_context().span_id)
+        self.wire()
+
+    async def test_ollama_health_missing_models_is_error_without_exception(self):
+        # Reviewer: a model is present only under its exact name:tag (#673),
+        # and the build model is checked too (#671).
+        answer, build, embed = settings.answer_model, settings.build_model, settings.embed_model
+        for models, expected in (([], 'error'), ([answer], 'error'), ([answer, build, embed], 'ok')):
+            with self.subTest(models=models):
+                class Client:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *args): pass
+                    async def get(self, *args, **kwargs):
+                        return NS(raise_for_status=lambda: None,
+                                  json=lambda: {'models': [{'name': m} for m in models]})
+                with patch.object(ollama.httpx, 'AsyncClient', return_value=Client()), ot.bind((self.runtime, None)):
+                    health = await ollama.check_health()
+                ok = expected == 'ok'
+                self.assertEqual(all(health[k]['status'] == 'ok' for k in ('llm', 'build_llm', 'embed')), ok)
+                result = self.spans('ollama.health')[-1]
+                self.assertEqual(result.attributes['rag.outcome'], expected)
+                self.assertNotIn('error.type', result.attributes)
+                self.assertEqual(result.status.status_code,
+                                 trace.StatusCode.UNSET if ok else trace.StatusCode.ERROR)
+        self.wire()
+
+    async def test_tuning_write_records_batch_errors_close_span_with_error(self):
+        class Batch:
+            number_errors = 2
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def add_object(self, **kwargs): pass
+        col = NS(batch=NS(dynamic=Batch))
+        records = [{'id': '00000000-0000-0000-0000-000000000001',
+                    'properties': {'content': SECRET}, 'vector': [1.0]}]
+        with patch.object(wc, 'get_client', return_value=NS(collections=NS(get=lambda name: col))), \
+                patch.object(tuning, '_verify_records') as verify, \
+                ot.bind((self.runtime, None)), ot.span('rag.rebuild') as parent:
+            with self.assertRaises(RuntimeError):
+                tuning._write_records('Synthetic', records)
+        verify.assert_not_called()
+        result = self.spans('weaviate.batch')[-1]
+        self.assertEqual(result.kind, trace.SpanKind.CLIENT)
+        self.assertEqual(result.parent.span_id, parent.get_span_context().span_id)
+        self.assertEqual(result.attributes['rag.outcome'], 'error')
+        self.assertEqual(result.attributes['error.type'], 'internal')
+        self.wire()
+
+    async def test_concurrent_ingest_jobs_keep_their_own_request_lineage(self):
+        entered, release = [], threading.Event()
+        lock = threading.Lock()
+        def parse(path):
+            with lock:
+                entered.append(trace.get_current_span().get_span_context().trace_id)
+            if not release.wait(3):
+                raise TimeoutError('test synchronization')
+            return SECRET, []
+        try:
+            with patch.object(wc, 'collection_exists', AsyncMock(return_value=True)), \
+                    patch.object(ingest, '_parse_file', ot.traced('rag.parse')(parse)), \
+                    patch.object(ingest, 'do_chunk', return_value=[SECRET]), \
+                    patch.object(ingest, '_has_chunks', return_value=False), \
+                    patch.object(wc, '_insert_chunks_sync'), patch.object(ingest.sources, 'store'):
+                a = await self.client.post('/ingest/upload', data={'collection': 'TraceIsoA'}, files={'files': ('a.txt', b'data')})
+                b = await self.client.post('/ingest/upload', data={'collection': 'TraceIsoB'}, files={'files': ('b.txt', b'data')})
+                self.assertEqual((a.status_code, b.status_code), (202, 202), a.text + b.text)
+                await self.until(lambda: len(entered) == 2)
+                self.assertEqual(len(set(entered)), 2)
+                self.assertFalse(self.spans('rag.ingest'))
+                release.set()
+                await self.until(lambda: len(self.spans('rag.ingest')) == 2)
+        finally:
+            release.set()
+        self.lineage('rag.ingest')
+        requests = {s.context.span_id: s for s in self.spans('rag.request')}
+        traces = {s.context.trace_id for s in self.spans('rag.ingest')}
+        self.assertEqual(len(traces), 2)
+        self.assertEqual(traces, set(entered))
+        request_ends = {i: s.end_time for i, s in requests.items()}
+        self.assertTrue(all(s.end_time > request_ends[s.parent.span_id] for s in self.spans('rag.ingest')))
+        for job in (a.json()['job_id'], b.json()['job_id']):
+            self.assertEqual(ingest.get_job(job)['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
 ### scripts/tests/test_telemetry_operations.py
 
 ```python
@@ -74033,6 +74338,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -74144,6 +74450,33 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({'http.route':'POST /query','http.method':'POST','http.status_class':'unknown','rag.outcome':'error'},labels)
         self.assertTrue(any(p['http.method']=='unknown' for p in labels))
         self.assertTrue(any(p['rag.outcome']=='cancelled' for p in labels))
+        self.assertNotIn(SECRET,str(labels))
+
+    async def test_error_after_2xx_stream_start_keeps_observed_class_and_counts_once(self):
+        # Reviewer (#508 item 2): an exception after a 200 stream has started
+        # keeps the observed 2xx class, records the error once, and releases
+        # the active-request gauge.
+        app=FastAPI()
+        app.state.telemetry=self.runtime
+        app.add_middleware(ot.RequestTracing)
+        from fastapi.responses import StreamingResponse
+        @app.get('/health')
+        async def broken_stream():
+            async def chunks():
+                yield b'a'
+                raise ValueError(SECRET)
+            return StreamingResponse(chunks())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,raise_app_exceptions=False),base_url='http://test') as client:
+            try:
+                response=await client.get('/health')
+                self.assertEqual(response.status_code,200)
+            except httpx.HTTPError:
+                pass
+        self.assertEqual(self.total('rag.api.requests'),1)
+        self.assertEqual(self.total('rag.api.duration','count'),1)
+        self.assertEqual(self.total('rag.api.active'),0)
+        labels=[dict(p.attributes) for p in self.metrics()['rag.api.requests'].data.data_points]
+        self.assertEqual(labels,[{'http.route':'GET /health','http.method':'GET','http.status_class':'2xx','rag.outcome':'error'}])
         self.assertNotIn(SECRET,str(labels))
 
     async def test_cardinality_before_aggregation_and_concurrent_job_tokens(self):
@@ -74485,6 +74818,30 @@ class OperationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('rag.job.active',{m.name for m in metrics})
             self.assertTrue({'rag.job.completed','rag.job.duration'}<={m.name for m in metrics})
 
+    async def test_unrelated_metric_update_does_not_wait_for_active_health_lock(self):
+        self.runtime.meter.create_counter('rag.dependency.calls')
+        operation = ot.Operation(self.runtime, 'weaviate.query')
+        started = threading.Event()
+        finished = threading.Event()
+        result = []
+        def update():
+            started.set()
+            result.append(operation.measure('rag.dependency.calls', 1,
+                {'rag.dependency':'weaviate.query','rag.outcome':'ok'}))
+            finished.set()
+        self.runtime._active_health.lock.acquire()
+        worker = threading.Thread(target=update)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(5))
+            completed_without_active_lock = finished.wait(.5)
+        finally:
+            self.runtime._active_health.lock.release()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(completed_without_active_lock)
+        self.assertEqual(result, [True])
+
     async def test_operation_local_rejection_keeps_active_instruments_available(self):
         from unittest.mock import Mock
         from opentelemetry.exporter.otlp.proto.common.metrics_encoder import encode_metrics
@@ -74559,6 +74916,9 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
     wire = tracing_fixture.TracingTests.wire
     until = tracing_fixture.TracingTests.until
     lineage = tracing_fixture.TracingTests.lineage
+    # Reviewer: the iterator duration test reads these (#508 item 4).
+    metrics = OperationsTests.metrics
+    total = OperationsTests.total
 
     async def asyncSetUp(self):
         await tracing_fixture.TracingTests.asyncSetUp(self)
@@ -74639,8 +74999,51 @@ class ProducerOperationsTests(unittest.IsolatedAsyncioTestCase):
         errors=[p for p in metrics['rag.dependency.errors'].data.data_points
                 if p.attributes['rag.dependency']=='weaviate.config']
         self.assertEqual(sum(p.value for p in errors),1)
+        # Reviewer: the failing fetch raises ValueError, a validation error.
+        self.assertEqual({p.attributes['error.type']:p.value for p in errors},{'validation':1})
         self.assertEqual(len([r for r in self.logs
             if r['attributes'].get('rag.dependency')=='weaviate.config']),2)
+
+    async def test_iterator_duration_excludes_caller_delay_but_span_covers_lifetime(self):
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.runtime.tracer = tracer_provider.get_tracer('iterator-duration-test')
+        clock = [0.0]
+        class Pulls:
+            def __init__(self):
+                self.values = iter((1,2))
+            def __iter__(self):
+                return self
+            def __next__(self):
+                clock[0] += .02
+                return next(self.values)
+        monotonic = lambda: clock[0]
+        try:
+            # Give telemetry a deterministic pull clock; real caller sleeps below
+            # still make the trace span cover the iterator's full lifetime.
+            with patch.object(ot, 'time', NS(monotonic=monotonic)):
+                with ot.bind((self.runtime,None)), ot.span('rag.export'):
+                    iterator = ot.iterate(Pulls)
+                    self.assertEqual(next(iterator),1)
+                    # Reviewer: caller work between yields advances the
+                    # telemetry clock too, so counting it would show.
+                    time.sleep(.2); clock[0] += 1
+                    self.assertEqual(next(iterator),2)
+                    time.sleep(.2); clock[0] += 1
+                    with self.assertRaises(StopIteration):
+                        next(iterator)
+        finally:
+            tracer_provider.shutdown()
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'weaviate.iterate']
+        self.assertEqual(len(spans),1)
+        self.assertGreater(spans[0].end_time - spans[0].start_time,300_000_000)
+        self.assertEqual(self.total('rag.dependency.calls'),1)
+        duration_points = self.metrics()['rag.dependency.duration'].data.data_points
+        self.assertEqual(sum(point.count for point in duration_points),1)
+        self.assertAlmostEqual(sum(point.sum for point in duration_points),.06,places=6)
 
     async def test_real_iterator_terminal_cancellation_metrics(self):
         await tracing_fixture.TracingTests.test_iterator_terminal_outcomes_and_context(self)
@@ -75031,6 +75434,21 @@ def cleanup(actions, primary=None):
             raise AssertionError(detail) from None
 
 
+def service_authorization():
+    if not isinstance(KEY, str) or not KEY:
+        raise AssertionError('telemetry requests require an issued service key')
+    return 'Bearer ' + KEY
+
+
+def identity_cleanup(admin, name, key_id, principal_created):
+    actions = []
+    if key_id:
+        actions.append(('key', lambda: admin_post(admin, name+'/keys/'+key_id+'/revoke')))
+    if principal_created:
+        actions.append(('principal', lambda: admin_post(admin, name+'/disable')))
+    return actions
+
+
 def sink(path, post=False):
     code = ('import urllib.request; print(urllib.request.urlopen(urllib.request.Request('
             + repr('http://127.0.0.1:4319' + path) + ',method=' + repr('POST' if post else 'GET')
@@ -75040,6 +75458,7 @@ def sink(path, post=False):
 
 
 def request(path, body=None, headers=None, method=None):
+    authorization = service_authorization()
     owner()
     data = json.dumps(body).encode() if body is not None else None
     session = auth_headers.headers()
@@ -75047,7 +75466,7 @@ def request(path, body=None, headers=None, method=None):
     # decides, #552); the sentinel cookie and the real session go beside it.
     # None of them may be exported.
     cookie = '; '.join(c for c in ('session='+SENTINELS[0], session.get('Cookie')) if c)
-    h = {'Content-Type': 'application/json', 'Authorization': 'Bearer '+KEY,
+    h = {'Content-Type': 'application/json', 'Authorization': authorization,
          **session, 'Cookie': cookie, **(headers or {})}
     with urllib.request.urlopen(urllib.request.Request(API+path, data=data, headers=h, method=method),
                                 timeout=600) as response:
@@ -75060,6 +75479,7 @@ def trace_headers():
 
 
 def upload(collection):
+    authorization = service_authorization()
     owner()
     h, remote = trace_headers()
     boundary = uuid.uuid4().hex
@@ -75072,7 +75492,7 @@ def upload(collection):
     data = ''.join(chunks).encode()
     with urllib.request.urlopen(urllib.request.Request(API+'/ingest/upload', data=data,
             headers={**h, **auth_headers.headers(), 'Content-Type': 'multipart/form-data; boundary='+boundary,
-                     'Authorization': 'Bearer '+KEY}), timeout=120) as r:
+                     'Authorization': authorization}), timeout=120) as r:
         job = json.load(r)['job_id']
     wait_job('/ingest/job/'+job)
     return remote
@@ -75321,11 +75741,17 @@ def main():
               'modes': {}}
     primary = None
     admin = name = key_id = None
+    principal_created = False
     try:
         owner()
         admin = auth_headers.session_token(os.environ.get('RAG_AUTH_JAR', ''))
         assert admin, 'no suite session to issue the service key with'
-        name, key_id, KEY = auth_stack.new_principal(admin, 'engineer')
+        name = 'vfy-s-' + uuid.uuid4().hex[:8]
+        status, raw, _ = auth_stack.code('POST', '/auth/service-principals',
+            {'name':name, 'role':'engineer'}, token=admin)
+        assert status == 201, 'creating telemetry service principal failed: ' + auth_stack.error_code(raw)
+        principal_created = True
+        key_id, KEY = auth_stack.issue(admin, name)
         for c in collections:
             request('/collections', {'name': c, 'index_type': 'hnsw', 'distance_metric': 'cosine',
                     'hnsw_config': {'efConstruction': 128, 'maxConnections': 64, 'ef': 64}})
@@ -75388,8 +75814,7 @@ def main():
                  ('api_mode', lambda: enabled(True)),
                  *([('collection', lambda c=c: request('/collections/'+c+'?confirm=true', method='DELETE'))
                     for c in collections] if KEY else []),
-                 *([('key', lambda: admin_post(admin, name+'/keys/'+key_id+'/revoke')),
-                    ('principal', lambda: admin_post(admin, name+'/disable'))] if KEY else [])], primary)
+                 *identity_cleanup(admin, name, key_id, principal_created)], primary)
 
 
 if __name__ == '__main__':
@@ -76242,6 +76667,40 @@ class EvidenceTests(unittest.TestCase):
         m = load('e2e', 'scripts/verify/telemetry_e2e.py')
         with self.assertRaisesRegex(AssertionError, 'overflow'):
             m.inspect({'overflow': 1, 'batches': []}, [])
+
+
+class ServiceIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.m = load('e2e_identity', 'scripts/verify/telemetry_e2e.py')
+
+    def test_requests_refuse_to_build_a_bearer_header_without_a_key(self):
+        self.m.KEY = None
+        with patch.object(self.m, 'owner') as owner, \
+             patch.object(self.m.urllib.request, 'urlopen') as urlopen:
+            with self.assertRaisesRegex(AssertionError, 'require an issued service key'):
+                self.m.request('/health')
+            with self.assertRaisesRegex(AssertionError, 'require an issued service key'):
+                self.m.upload('Synthetic')
+        owner.assert_not_called()
+        urlopen.assert_not_called()
+
+    def test_failed_key_issuance_cleanup_disables_created_principal_only(self):
+        with patch.object(self.m, 'admin_post') as post:
+            actions = self.m.identity_cleanup('admin', 'vfy-s-test', None, True)
+            self.assertEqual([stage for stage, _ in actions], ['principal'])
+            for _, action in actions:
+                action()
+        post.assert_called_once_with('admin', 'vfy-s-test/disable')
+
+    def test_successful_identity_cleanup_revokes_key_then_disables_principal(self):
+        from unittest.mock import call
+        with patch.object(self.m, 'admin_post') as post:
+            actions = self.m.identity_cleanup('admin', 'vfy-s-test', 'key-123', True)
+            for _, action in actions:
+                action()
+        self.assertEqual(post.call_args_list, [
+            call('admin', 'vfy-s-test/keys/key-123/revoke'),
+            call('admin', 'vfy-s-test/disable')])
 
 
 class SamplingTests(unittest.TestCase):

@@ -25,7 +25,7 @@ For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.m
 - **20 GB disk minimum allocated to Docker, 32 GB recommended** — see [Storage requirements](#storage-requirements) below. Check your current limit before building — a small virtual disk (8 GB or so) cannot hold this stack, and the build fails partway through with a confusing error.
 - Port **8080** free on the host — `docker-compose.yml` publishes the proxy as `127.0.0.1:8080:80`, bound to host loopback on supported engines
 
-Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
+Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. Nothing in the stack or in `install-offline.sh` checks the version for you (only the verify suite, `scripts/verify/01_infrastructure.sh`, does), so check it yourself. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
 
 No API keys, no cloud accounts, no Python or Node installs required on your machine.
 
@@ -240,8 +240,11 @@ password-change page counts the same way. Every failure answers the same
 publishing every browser on the host may reach the API from the same address,
 so in practice the throttle is per username. The proxy also allows at most 10 logins a minute from one
 address, with a burst of 5 (`429 LOGIN_RATE_LIMITED`, "Too many login attempts. Wait a minute and try
-again."). A change (POST, PATCH, DELETE) sent with the cookie must
-come from this same origin, or it is refused `403 CROSS_ORIGIN_REFUSED`. Each
+again."). A change (POST, PUT, PATCH, DELETE) sent with the cookie must
+come from this same origin, or it is refused `403 CROSS_ORIGIN_REFUSED`. So is a
+download of a package (`GET /packages/{filename}`; a full download removes a
+package this instance exported) sent with the cookie from another site, as the browser's
+`Sec-Fetch-Site` header says. Each
 login, success or failure, is one line in `docker compose logs api`, with the
 username and address and never the password.
 
@@ -266,8 +269,10 @@ curl -H "Authorization: Bearer $RAG_KEY" http://localhost:8080/api/collections
 
 - A key can do what its principal's role allows at the time of each request: a
   role change applies at once. It can't manage accounts, principals or keys,
-  log out or change a password, whatever the role (`403 KEY_NOT_ALLOWED`), so a
-  leaked key can't mint new credentials. `GET /auth/me` tells a program which
+  groups or collection access, set up or manage two-step verification, read
+  the audit log, log out or change a password, whatever the role
+  (`403 KEY_NOT_ALLOWED`), so a leaked key can't mint new credentials or open a
+  collection to someone else. `GET /auth/me` tells a program which
   principal and role its key has.
 - Every key expires. Choose its lifetime in whole days when issuing it, 1 to
   365, 90 by default. It can't be extended.
@@ -1895,9 +1900,11 @@ curl -b ~/.rag-session -H 'Origin: http://localhost:8080' -X POST http://localho
 `GET /api/tune/<collection>` says which of these the collection can do — a
 `chunks-only` collection cannot be re-chunked, because the originals are not
 there to re-split. Nor can a collection where a stored file has no single
-retained original (a file uploaded more than once under the same name, or the
-same content uploaded under a second name), or where a retained original is
-missing from disk.
+retained original (a name uploaded more than once before re-ingesting replaced
+its chunks, or a name whose chunks repeat a `chunk_index`), where a retained
+original is missing from disk, or where no retained original has stored chunks,
+so there is nothing to rebuild (#328). The same content uploaded under a second
+name is re-chunked too, once for each name (#22).
 
 Each rebuild verifies a staging copy before cutover. A failure before cutover
 leaves the original collection, and the stale markers of its gold-standard
@@ -1980,8 +1987,9 @@ needs a session or a service key, so its other calls would be refused
 `401 AUTH_REQUIRED`. Bringing it back also needs a code change so that the
 client authenticates ([Service keys](#service-keys)).
 
-`./ingest-inbox/` is kept for the same reason — it is the read-only mount the MCP
-server uses for file ingestion, and is otherwise unused.
+`./ingest-inbox/` is kept for the same reason: the MCP server's compose service
+in `MCP_IMPLEMENTATION.md` §7 mounts it read-only for file ingestion. No compose
+file in the stack mounts it now, and nothing else uses it.
 
 
 ## Moving to another Mac
@@ -1995,7 +2003,7 @@ internet access.
 | Contains | source only | source + all 5 images + the backup scripts' age image + model weights |
 | Target needs internet | **yes** (~11–13 GB downloaded) | **no** |
 | First-run time on target | 15–25 min (downloads + build) | a few min (decompress + load only) |
-| Docker disk on target | 20 GB | ~15 GB (no build cache needed) |
+| Docker disk on target | 20 GB, plus the size of your document corpus | ~15 GB (no build cache needed), plus the size of your document corpus |
 
 Use the offline bundle for an air-gapped machine, a slow link, or to guarantee the
 target gets byte-identical images rather than rebuilding them.
@@ -2027,7 +2035,7 @@ does not depend on its own executable bit.
 |---|---|
 | Hardware | Apple Silicon (arm64) |
 | Docker Desktop | installed and running, Engine 28.0.0+ |
-| Docker disk | 20 GB minimum, 32 GB recommended |
+| Docker disk | 20 GB minimum, 32 GB recommended, plus the size of your document corpus ([Storage requirements](#storage-requirements)) |
 | Docker memory | 12 GB, plus 2 GB swap (llama3.1:8b is ~6 GB resident) |
 | Free host port | 8080 |
 | Network | ~11–13 GB downloaded on first run |
@@ -2093,7 +2101,7 @@ project's volume, and runs `docker compose up -d --no-build`. Nothing is pulled
 and nothing is compiled. The target needs only Docker Desktop, running with Engine 28.0.0 or newer.
 
 **Requirements on the target:** Apple Silicon, Docker Desktop with Engine 28.0.0+, ~15 GB of Docker
-disk, ~16 GB of free space on the host filesystem for the archive plus its
+disk plus the size of your document corpus, ~16 GB of free space on the host filesystem for the archive plus its
 extraction, and port 8080 free. No Python, Node, compiler or network needed.
 
 The bundle deliberately omits the Weaviate index and uploaded files — those are
@@ -2379,6 +2387,10 @@ jobs keep separate contexts, and thread context is restored after execution.
 Application job/session IDs are not exported. Caught and partial failures mark
 safe outcomes without changing existing responses or durable job accounting.
 
+For HTTP requests, `http.status_class` uses only an observed response start. A
+4xx still records `rag.outcome=error` but leaves the server span status unset;
+a 5xx records the error outcome and sets the server span status to `ERROR`.
+
 Tracing preserves existing shutdown and cancellation behavior. Cancelling a
 waiter does not stop a running thread; that thread's span ends when its actual
 work exits. Async cancellation and existing timeouts close their spans. The API
@@ -2419,11 +2431,21 @@ as errors. Dependency errors exclude cancellation; their error type is
 `timeout`, `connection`, `validation` or `internal`. Jobs cover ingest, export,
 import, tuning and evaluation generation. Dependency operations are the finite
 `ollama.*` and `weaviate.*` names in the same source registry. Iterator duration
-covers its entire consumption lifetime, including time between pulls; premature
-close is cancellation. Iterator construction captures the originating runtime,
-parent span and job token; factory execution and pulls remain lazy and rebind
-that context without leaking it across yields. An unconsumed iterator emits
+for `weaviate.iterate` is the sum of time spent inside the underlying `next()`
+pulls; it excludes caller processing between yields. One iterator contributes
+one call count, while its `weaviate.iterate` trace span may cover the entire
+consumption lifetime. Premature close is cancellation. Iterator construction
+captures the originating runtime, parent span and job token; factory execution
+and pulls remain lazy and rebind that context without leaking it across yields.
+An unconsumed iterator emits
 nothing. Model token usage is not available and is not invented.
+
+Request status classes reflect only an observed `http.response.start`. An
+exception before response start leaves the status class `unknown` while the
+outcome is `error`; an exception after a 2xx response start retains that observed
+2xx class and records the error outcome. A 4xx error leaves server-span status
+unset, while a 5xx response sets it to `ERROR`; exceptions are not inferred to
+be 5xx responses.
 
 Histograms use explicit boundaries in seconds: 0.005, 0.01, 0.025, 0.05, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 (plus the implicit overflow bucket).

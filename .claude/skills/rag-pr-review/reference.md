@@ -252,6 +252,9 @@ One GitHub review with `event: COMMENT` on the reviewed commit. Never use `APPRO
 **Blocking (High):**
 - <check> — <path:line> — <one line>
 
+<only when Tests skipped its full run at the gate, see `rag-pr-review-tests` "The targeted stage and the gate">
+**Full run skipped:** <reason: the targeted stage's High, or coding's or security's High>. This head has no full-run verify record; the next head gets a full evaluation.
+
 <only when Tests scored a check as flaky or environmental>
 **Failed here, scored as flaky or environmental (the maintainer can overrule):**
 - <check> — <path:line> — <failed once, passed on re-run | failed twice, passed on `develop`>
@@ -276,6 +279,8 @@ _One evaluation per commit. A new commit gets its own evaluation. Ready to merge
 ```
 
 The status is `READY TO MERGE` only when all four checks passed and no High is open. It's `NOT READY` for any other outcome.
+
+When Tests skipped its full run at the gate, its row's Result is `❌ FAILED (full run skipped)`, and the "Full run skipped" line above is shown.
 
 If the PR's head moved during the evaluation, add under the heading: **"The PR's head is now `<new-sha7>`. These results apply to `<sha7>` only; the new commit needs its own evaluation."** In that case apply no labels.
 
@@ -308,7 +313,7 @@ When a covered PR's new head adds only the previous evaluation's ready patch, th
 **Detection,** at the start of step 6 of SKILL.md. All four must hold, or the evaluation is a full one, as usual:
 
 0. The PR is by `mikesilvers` and isn't from a fork (`gh pr view <N> --json author,isCrossRepository`, as check 0 of "Merging into `develop`" in `CLAUDE.md`).
-1. The previous evaluation of this PR, whose recap the authenticated account wrote ("Finding an existing recap"), has a "Reviewer patch" line, and its bundle still holds the patch file.
+1. The previous evaluation of this PR, whose recap the authenticated account wrote ("Finding an existing recap"), has a "Reviewer patch" line, and its bundle still holds the patch file. Its recap has no "Full run skipped" line: a head that follows an evaluation whose Tests stopped at the gate gets a full evaluation, even when it adds only that evaluation's ready patch (#1086).
 2. `develop` is still at that evaluation's develop SHA (`git rev-parse origin/develop` after `git fetch origin develop`). The batch rule doesn't relax this: a `develop` moved by any merge, the previous batch's included, makes it a full evaluation.
 3. The new head's tree is the previous head's tree with the patch applied:
 
