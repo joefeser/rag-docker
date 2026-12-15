@@ -90,6 +90,11 @@ check "the collection registry is written atomically and kept when unreadable (#
 # The Authlib installed in the built API image is the one api/requirements.txt pins (#565).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_installed_authlib.py)
 check "the Authlib installed in the API image is the version api/requirements.txt pins (#565)" $?
+# The Transfer page's replace text (#385). Suite 05 runs test_retrieval_import.py in the api
+# container, which has no ui/ tree, so this check skips there; here the checkout is mounted,
+# and RAG_TEST_REQUIRE_UI=1 makes a missing page fail rather than skip (#463).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api -e RAG_TEST_REQUIRE_UI=1 "$(docker compose images -q api)" python scripts/tests/test_retrieval_import.py RetrievalImportTests.test_transfer_page_replace_description_names_the_recovery_collection)
+check "the Transfer page's replace option names the recovery collection (#463)" $?
 
 RAG_INFRA_TMP=$(mktemp -d "${TMPDIR:-/tmp}/rag-infra.XXXXXX") || exit 2
 export RAG_INFRA_TMP
