@@ -66,6 +66,9 @@ STUB = textwrap.dedent(r'''
         once('ps', 'c1')
     elif args[:1] == ['ps'] and '--format' in args:
         # Running containers' project and config-files labels (#608).
+        if os.environ.get('STUB_PS_FAIL'):
+            sys.stderr.write('Cannot connect to the Docker daemon\n')
+            sys.exit(1)
         print(os.environ.get('STUB_RUNNING', ''), end='')
     elif args[:2] == ['network', 'ls']:
         once('net', 'n1')
@@ -2087,6 +2090,26 @@ class OtherProjectsTests(unittest.TestCase):
         self.run_stack(box, cmd='up', STUB_RUNNING=self.running(box), RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
         self.assertTrue(self.docker(box), 'up called Docker')
         self.assertEqual(self.ps_calls(box), [])
+
+    def test_down_does_not_check(self):
+        box = Sandbox(self)
+        result = self.run_stack(box, cmd='down', STUB_RUNNING=self.running(box),
+                                RAG_VERIFY_REFUSE_OTHER_PROJECTS='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.docker(box), 'down called Docker')
+        self.assertEqual(self.ps_calls(box), [])
+        self.assertNotIn('other rag-docker projects', result.stderr)
+
+    def test_a_failed_docker_ps_finds_nothing(self):
+        # A failed `docker ps` neither warns nor refuses, even when opted in.
+        for value in ('0', '1'):
+            with self.subTest(value=value):
+                box = Sandbox(self)
+                result = self.run_stack(box, STUB_PS_FAIL='1', RAG_VERIFY_REFUSE_OTHER_PROJECTS=value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('suite-ran', result.stdout)
+                self.assertNotIn('other rag-docker projects', result.stderr)
+                self.assertEqual(len(self.ps_calls(box)), 1)
 
 
 class CraftedPackageWriteTests(unittest.TestCase):
