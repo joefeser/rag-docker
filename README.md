@@ -20,9 +20,10 @@ For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.m
 
 ## Prerequisites
 
+- **An Apple Silicon Mac.** Windows, Intel Macs and x86 Linux aren't supported yet. Docker on a Mac has no GPU, so an answer takes about 50 s (less with short sources); [External Ollama](#external-ollama-native) uses the Mac's GPU and is faster
 - **Docker Desktop with Engine 28.0.0 or newer** (or Docker Engine 28.0.0+ with Compose v2) — [install](https://docs.docker.com/get-docker/)
 - **12 GB RAM and 2 GB swap allocated to Docker** (Docker Desktop → Settings → Resources → Memory and Swap). llama3.1:8b alone is ~6 GB resident; at 10 GB, full verification runs still hit Ollama timeouts under memory pressure, and below that the model is repeatedly evicted and reloaded and queries time out. Swap turns a short spike into a slowdown instead of a failure. Leave macOS at least 4 GB: on a 16 GB Mac, 12 GB is the practical ceiling. `/health/details` reports what Docker actually has against this recommendation
-- **20 GB disk minimum allocated to Docker, 32 GB recommended** — see [Storage requirements](#storage-requirements) below. Check your current limit before building — a small virtual disk (8 GB or so) cannot hold this stack, and the build fails partway through with a confusing error.
+- **20 GB disk minimum allocated to Docker, 32 GB recommended** — see [Storage requirements](#storage-requirements) below. The preparation area can take up to 20 GiB more by default. Check your current limit before building — a small virtual disk (8 GB or so) cannot hold this stack, and the build fails partway through with a confusing error.
 - Port **8080** free on the host — `docker-compose.yml` publishes the proxy as `127.0.0.1:8080:80`, bound to host loopback on supported engines
 
 Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. Nothing in the stack or in `install-offline.sh` checks the version for you (only the verify suite, `scripts/verify/01_infrastructure.sh`, does), so check it yourself. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
@@ -31,24 +32,24 @@ No API keys, no cloud accounts, no Python or Node installs required on your mach
 
 ### Storage requirements
 
-All of this lives inside Docker's virtual disk, not your host filesystem. Measured on a clean build (Apple Silicon, linux/arm64):
+All of this lives inside Docker's virtual disk, not your host filesystem. Image sizes are what `docker images` shows on Docker Engine 29.8.2 (Apple Silicon, linux/arm64). That counts a compressed copy of each image too, so the downloads are smaller:
 
 | What | Size | When |
 |---|---|---|
-| `ollama/ollama` image | 3.2 GB | first pull |
-| `rag-docker-api` image | 2.8 GB | build |
-| `rag-docker-ui` image | 149 MB | build |
-| `weaviate` image | 200 MB | first pull |
-| `nginx` image | 50 MB | first pull |
-| **Images after a full build** | **~6.5 GB** | |
+| `ollama/ollama` image | 4.8 GB | first pull |
+| `rag-docker-api` image | 4.0 GB | build |
+| `rag-docker-ui` image | 286 MB | build |
+| `weaviate` image | 294 MB | first pull |
+| `nginx` image | 93 MB | first pull |
+| **Images after a full build** | **~9.5 GB** | |
 | Model weights (llama3.1:8b 4.9 GB, nomic-embed-text 274 MB) | ~5.2 GB | first run, into the `ollama_models` volume |
-| **Total steady state** | **~11.7 GB** | |
+| **Total steady state** | **~14.7 GB** | |
 
 Build cache adds several GB on top, though much of it shares layers with the images rather than duplicating them. A rebuild also holds the old and new image layers at once until you prune.
 
-**Allocate 20 GB minimum.** That covers the steady-state ~11.7 GB plus build cache and rebuild headroom. **32 GB is recommended** if you plan to ingest a meaningful document corpus, since the Weaviate index, the uploaded files and the retained originals all grow on top of everything above.
+**Allocate 20 GB minimum.** That covers the steady-state ~14.7 GB plus one rebuild of the api image (about 4 GB). The preparation area (**Data → Prepare**) can take up to 20 GiB more by default, so allow for it if you use it. **32 GB is recommended** if you plan to ingest a meaningful document corpus, since the Weaviate index, the uploaded files and the retained originals all grow on top of everything above.
 
-Three things scale with your corpus rather than with the stack:
+Four things scale with your corpus rather than with the stack:
 
 - the **Weaviate index** and its vectors,
 - **retained source documents** (`rag_sources`), which hold one copy of every ingested file so a collection can be exported at `with-sources` fidelity and re-chunked later,
@@ -57,7 +58,7 @@ Three things scale with your corpus rather than with the stack:
 
 So budget the figures above **plus the size of your document corpus** — counted twice if you keep exports of it alongside the live collections.
 
-> The api image is 2.8 GB rather than 7.6 GB because `api/Dockerfile` installs CPU-only torch from the PyTorch CPU index before resolving `requirements.txt`. The default PyPI torch wheel drags in ~4.1 GB of NVIDIA CUDA and Triton packages that cannot execute without an NVIDIA GPU. See the comment in `api/Dockerfile` before changing those pins.
+> The api image would be several GB larger with the default PyPI torch wheel, so `api/Dockerfile` installs CPU-only torch from the PyTorch CPU index before resolving `requirements.txt`. The default wheel drags in ~4.1 GB of NVIDIA CUDA and Triton packages that cannot execute without an NVIDIA GPU. See the comment in `api/Dockerfile` before changing those pins.
 
 To change the disk allocation: **Docker Desktop → Settings → Resources → Virtual disk limit**, then apply and restart. On Docker Engine (Linux) there is no virtual disk — the limit is simply free space on `/var/lib/docker`.
 
@@ -66,16 +67,27 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 ## Quick start
 
 ```bash
-# 1. Clone and enter the project
-git clone <repo-url> rag-docker
+# 1. Clone the latest release and enter the project
+git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
+# Print the release you have, for example v1.4.1
+git describe --tags
 
-# 2. Start the stack
+# 2. Start the stack. The first time takes about 15-25 minutes, and the command
+#    returns only when the models are downloaded
 docker compose up -d
+```
 
-# 3. Watch Ollama download the models (first run only — ~8 minutes)
+To watch the model download while step 2 runs, open a second Terminal window, go to the `rag-docker` folder and run step 3. It prints nothing until the ollama container exists; if it ends right away, run it again a few minutes later. Ctrl-C stops only the watching, not the download.
+
+```bash
+# 3. Watch Ollama download the models (first run only)
 docker compose logs -f ollama
+```
 
+When step 2 has returned, go on in the first window:
+
+```bash
 # 4. Create the first AI Engineer (first start only); it prints a one-time password
 docker compose exec api python -m auth bootstrap <username>
 
@@ -83,6 +95,8 @@ docker compose exec api python -m auth bootstrap <username>
 open http://localhost:8080       # macOS
 # or visit http://localhost:8080 in your browser
 ```
+
+**Without git:** the zip on the [latest release's page](https://github.com/mikesilvers/rag-docker/releases/latest) works too. Unpack it, rename its folder to `rag-docker`, and start at step 2 in that folder. Updating it later takes [one extra step](#updating-to-a-newer-version).
 
 The stack is ready when `docker compose ps` shows **weaviate**, **ollama**, and **api** as healthy. The ui and proxy services have no healthcheck and show as running — wait an additional 10–15 seconds after api becomes healthy before opening the browser.
 
@@ -94,10 +108,10 @@ bandwidth-bound, so a slower link stretches them proportionally.
 
 | Time | What happens |
 |---|---|
-| 0s | Docker starts pulling base images (~3.8 GB on disk: ollama 3.2 GB, weaviate 200 MB, python 158 MB, node 136 MB, nginx 50 MB) and building api and ui in parallel |
-| ~1min | Weaviate starts — its image is only 200 MB, so it is ready well before the others |
+| 0s | Docker starts pulling base images (about 5.7 GB on disk: ollama 4.8 GB, weaviate 294 MB, node 258 MB, python 215 MB, nginx 93 MB) and building api and ui in parallel |
+| ~1min | Weaviate starts — its image is under 300 MB, so it is ready well before the others |
 | ~4min | api image finishes building. That build measures **~3 min from scratch**: apt 32s, pip install 97s, sentence-transformers pre-cache 19s. The ui image finishes sooner |
-| ~5min | The 3.2 GB ollama image finishes pulling; the container starts and immediately begins downloading models |
+| ~5min | The ollama image (4.8 GB on disk) finishes pulling; the container starts and immediately begins downloading models |
 | ~13min | llama3.1:8b (4.9 GB) and nomic-embed-text (274 MB) finish; ollama passes its healthcheck and api, ui and nginx start |
 
 **Total first run: roughly 15–25 minutes**, dominated by downloads rather than CPU. The ollama health check waits up to 30 minutes for the first download (enough down to about 23 Mbps), so api, ui and nginx simply start later on a slow link. Only a slower download makes `docker compose up` stop with ollama unhealthy; the download carries on, so wait for it in `docker compose logs -f ollama`, then run `docker compose up -d` again.
@@ -382,7 +396,7 @@ Log in once with a cookie jar only you can read, then send the jar, and an
 
 ```bash
 umask 077
-read -rs -p 'Password: ' RAG_PW; echo
+printf 'Password: '; read -rs RAG_PW; echo
 # printf is a shell builtin, so the password never appears in the process list.
 # (A password containing " or \ needs JSON escaping.)
 printf '{"username": "alice", "password": "%s"}' "$RAG_PW" \
@@ -523,7 +537,16 @@ docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
 ```
 
 Use the same two `-f` options for every `docker compose` command while in LAN
-mode (or `export COMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml`).
+mode. Easier: put this line in `.env`, next to `docker-compose.yml`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml
+```
+
+Plain `docker compose` commands then use LAN mode, in every Terminal window. If
+you have a `docker-compose.override.yml`, list it between the two, or it isn't
+read ([Local settings](#local-settings)).
+
 Clients open `https://office-mac.local/` (one of your names). Port 443 taken?
 Set `RAG_LAN_PORT=8443` the same way as the names and open
 `https://office-mac.local:8443/`.
@@ -532,6 +555,9 @@ Allow incoming connections to Docker in the host firewall if it asks; the
 firewall, not this project, decides which networks can reach the port.
 
 ### Going back to the default
+
+If you put `COMPOSE_FILE` in `.env`, remove that line first, or the plain
+`docker compose up -d` starts LAN mode again.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml down
@@ -577,7 +603,11 @@ It is opt-in, with `docker-compose.query-only.yml` next to the base file:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.query-only.yml up -d
-# and to share it with your office, with LAN mode's file too (#26):
+```
+
+To share it with your office too, add LAN mode's file (#26) and use this instead:
+
+```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml up -d
 ```
 
@@ -687,7 +717,9 @@ what to pull.
 
 Tested with Ollama v0.40.18, the release the CI job pins: on Linux by that
 job; on macOS the stack's relay (step 3) was checked against v0.40.18, and a
-full verify run on macOS is still to come. Older than 0.3.14, the version the
+full verify run in this mode passed, with some checks skipped in it
+([details](scripts/verify/README.md)). Test it on your own machine before
+others rely on it. Older than 0.3.14, the version the
 contained stack runs, isn't supported. The Windows steps below are **not yet
 verified**.
 
@@ -834,8 +866,18 @@ Otherwise its `ollama` container keeps running next to the relay, the name
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
-# with LAN mode or query-only mode, their files first and this one last:
+```
+
+With LAN mode and query-only mode too, use this instead: their files first and
+this one last. With only one of them, leave the other's file out.
+
+```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml -f docker-compose.external-ollama.yml up -d
+```
+
+Then check it:
+
+```bash
 bash scripts/check-external-ollama.sh
 ```
 
@@ -890,7 +932,8 @@ the overlay.
   `bash scripts/check-external-ollama.sh`.
 - **Back to the contained default:** `docker compose -f docker-compose.yml -f
   docker-compose.external-ollama.yml down`, then `docker compose up -d`
-  without the overlay. The `ollama` container pulls its models into the
+  without the overlay. If your `.env` has a `COMPOSE_FILE` line, take the
+  overlay out of it first, or the plain `up -d` uses it again. The `ollama` container pulls its models into the
   `ollama_models` volume on its first start (about 5.2 GB). Your collections
   keep working: both modes reach Ollama as `http://ollama:11434`.
 
@@ -994,9 +1037,6 @@ docker compose up -d
 # Stop
 docker compose down
 
-# Stop and wipe all data (volumes)
-docker compose down -v
-
 # View logs for a specific service
 docker compose logs -f api
 docker compose logs -f ollama
@@ -1016,9 +1056,104 @@ replaces a changed file instead of rewriting it, so a running proxy keeps readin
 `POST /api/goldstandard/regenerate` (regenerating a gold-standard pair) keeps the old configuration's generic
 300 s read timeout and can end in a 504 from the proxy (#278).
 
+### Deleting all data
+
+**This deletes every collection, account, upload and downloaded model, and can't be undone.** To keep a copy, [back up](#backing-up-and-restoring) first.
+
+```bash
+docker compose down -v
+```
+
+### Local settings
+
+Put your own changes in a file named `docker-compose.override.yml`, next to `docker-compose.yml`, instead of editing `docker-compose.yml`. Git ignores the file, so an update doesn't touch it or stop on it. For example, to use port 9090:
+
+```yaml
+services:
+  proxy:
+    ports: !override
+      - "127.0.0.1:9090:80"
+```
+
+Keep `!override`: without it, Compose adds the port and still publishes 8080.
+
+To use another LLM, set it on both services:
+
+```yaml
+services:
+  ollama:
+    environment:
+      LLM_MODEL: llama3.2
+  api:
+    environment:
+      LLM_MODEL: llama3.2
+```
+
+For both changes, put them under one `services:` line. Apply them with `docker compose up -d`.
+
+Compose reads this file by itself only when you give no `-f` option and set no `COMPOSE_FILE`. Otherwise list it yourself, after `docker-compose.yml` and before the LAN and external Ollama files: listed after the LAN file, the port above would replace LAN mode's. "Your own override file" in [external Ollama's step 7](#7-turn-it-on-and-check) has one more rule for that mode.
+
+### A second install on the same computer
+
+Two installs would build and use the same image names (`rag-docker-api:latest` and `rag-docker-ui:latest`), so rebuilding one changes the other, and both want port 8080. Before the second one's first `docker compose up -d`, clone it into a folder of its own and give it its own names and port:
+
+1. In its `.env` file (create it next to `docker-compose.yml`):
+
+   ```bash
+   COMPOSE_PROJECT_NAME=rag-docker-second
+   ```
+
+2. In its `docker-compose.override.yml`:
+
+   ```yaml
+   services:
+     api:
+       image: rag-docker-second-api:latest
+     ui:
+       image: rag-docker-second-ui:latest
+     proxy:
+       ports: !override
+         - "127.0.0.1:9090:80"
+   ```
+
+Then:
+
+- **Data and models are separate.** The second install has its own volumes, so it downloads the models again (about 5.2 GB).
+- **Memory:** if both run at once, Docker needs enough for both models.
+- **Open them under different names:** the first at `http://localhost:8080`, the second at `http://127.0.0.1:9090`. Browsers share cookies between ports of one name, so with the same name, logging in to one logs you out of the other.
+- **Backups:** add `--prefix rag-docker-second` to `scripts/backup.sh` and `scripts/restore.sh`.
+- **LAN mode:** if both use it, set another `RAG_LAN_PORT` in the second one's `.env`. LAN mode's `tls-init` service uses the api image too, so name it in a further file, `docker-compose.second-lan.local.yml`:
+
+  ```yaml
+  services:
+    tls-init:
+      image: rag-docker-second-api:latest
+  ```
+
+  and list the files in this order in `.env`:
+
+  ```bash
+  COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.lan.yml:docker-compose.second-lan.local.yml
+  ```
+
 ## Updating to a newer version
 
 Run these commands in the `rag-docker` folder. Your collections, accounts and downloaded models are kept: they live in Docker volumes that these steps don't touch. There are two ways to get the new code: the latest release, for normal use, or `develop`, for testing.
+
+**These steps need a git checkout.** A folder unpacked from a release zip, or from a zip made by `package.sh`, has no git history, so `git fetch` fails in it. Replace it with a clone once:
+
+1. Stop the stack with `docker compose down` (never add `-v`), with the same `-f` options you started it with.
+2. Rename the old folder, for example to `rag-docker-old`.
+3. Clone the latest release into a folder with the **old folder's name** (here `rag-docker`). Compose names the project, and so your data volumes, after the folder: with another name the stack starts empty.
+
+   ```bash
+   git clone --branch main https://github.com/mikesilvers/rag-docker.git rag-docker
+   ```
+
+4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/` and `exports/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
+5. Continue at [step 2](#2-rebuild-and-restart), in the new folder.
+
+**Edited `docker-compose.yml` yourself?** Then `git switch` or `git pull` can stop with "Your local changes to the following files would be overwritten". See your changes with `git diff docker-compose.yml`, move them to [`docker-compose.override.yml`](#local-settings), then run `git restore docker-compose.yml`, which discards them from `docker-compose.yml`. Later updates then go through.
 
 Back up first: [Backing up and restoring](#backing-up-and-restoring) makes an encrypted copy of your data that you can restore if the update goes wrong.
 
@@ -1037,7 +1172,7 @@ Pick one of the two.
 ```bash
 # Download the newest branches and release tags
 git fetch origin --tags
-# Switch to the release branch (a fresh clone starts on develop)
+# Switch to the release branch (a clone made without --branch main starts on develop)
 git switch main
 # Bring it up to date
 git pull
@@ -1126,7 +1261,7 @@ Optional, to also remove old versions of the ollama, weaviate and nginx images: 
 docker image prune -a
 ```
 
-With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads about 3.8 GB again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
+With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads the ollama, weaviate and nginx images again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
 
 ### Don't run these
 
@@ -1188,7 +1323,7 @@ Follow these steps once, to move an instance from 1.1.0 to 1.2.0. The first star
 
 **Update**
 
-4. **Get the new code.** The block downloads the newest branches and release tags, switches to the release branch `main` (a fresh clone starts on `develop`), brings it up to date, and prints the release this folder is on.
+4. **Get the new code.** The block downloads the newest branches and release tags, switches to the release branch `main` (a clone made without `--branch main` starts on `develop`), brings it up to date, and prints the release this folder is on.
 
    ```bash
    git fetch origin --tags
@@ -1473,7 +1608,7 @@ LAN mode reads two more settings from your shell or a `.env` file next to `docke
 | `RAG_LAN_HOSTNAMES` | empty | The names and IP addresses clients use to reach this machine, comma-separated. The self-signed certificate names them plus `localhost`. Required unless `proxy/certs/` holds your own `cert.pem` and `key.pem` |
 | `RAG_LAN_PORT` | `443` | The host port LAN mode publishes HTTPS on, on every interface |
 
-To swap the LLM (e.g. to `llama3.2`), set `LLM_MODEL`, or `BUILD_LLM_MODEL` or `ANSWER_LLM_MODEL` for one task only, in the ollama service's `environment` in `docker-compose.yml`, then `docker compose up -d`. That is the one place they are set: the api reads the same three through the `llm-models` anchor, and Ollama pulls each distinct model when it starts.
+To swap the LLM (e.g. to `llama3.2`), set `LLM_MODEL`, or `BUILD_LLM_MODEL` or `ANSWER_LLM_MODEL` for one task only, in `docker-compose.override.yml`, under both the `ollama` and the `api` service ([Local settings](#local-settings) has the example), then `docker compose up -d`. Both need it because the `llm-models` anchor that shares the three values works only inside `docker-compose.yml`. Ollama pulls each distinct model when it starts.
 
 **Upload size limit.** One upload (all files in it together, or one ZIP) can be at most **512 MB**. The proxy enforces it with `client_max_body_size` in `proxy/locations.conf`. To change it, edit that value and `MAX_UPLOAD_MB` in `ui/src/api/client.ts` (the Import page uses it to warn before sending), then rebuild the UI and recreate the proxy:
 
@@ -1499,7 +1634,7 @@ Six named Docker volumes persist data across restarts:
 
 LAN mode adds a seventh, `lan_certs`: the certificate and key it serves ([Sharing with your office](#sharing-with-your-office)).
 
-Run `docker compose down -v` to delete all volumes and start fresh. Updating keeps every volume; see [Don't run these](#dont-run-these) for the commands that delete them. To keep a copy of them, see [Backing up and restoring](#backing-up-and-restoring).
+To delete all volumes and start fresh, see [Deleting all data](#deleting-all-data). Updating keeps every volume; see [Don't run these](#dont-run-these) for the commands that delete them. To keep a copy of them, see [Backing up and restoring](#backing-up-and-restoring).
 
 ## Backing up and restoring
 
@@ -1926,9 +2061,15 @@ replacing a collection marks its sessions `orphaned` and reports how many.
 ## Verifying a change
 
 ```bash
-bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
+bash scripts/verify/stack.sh run                  # everything, about 73 min plus start-up
 RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
 ```
+
+The plain run skips 15 checks and says so: 11 that restart containers (set
+`RAG_ALLOW_RESTART=1` to run them) and 4 of optional modes, one each for
+`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Run it in a full
+clone: the Weaviate upgrade suite (25) reads the last release from
+`origin/main`, which a `git clone --depth 1` of `develop` doesn't have.
 
 Runs the acceptance criteria in this project's specifications — ingest,
 retrieval, gold standard, export/import, tuning, and the UI in a real headless
@@ -2003,7 +2144,7 @@ internet access.
 | Contains | source only | source + all 5 images + the backup scripts' age image + model weights |
 | Target needs internet | **yes** (~11–13 GB downloaded) | **no** |
 | First-run time on target | 15–25 min (downloads + build) | a few min (decompress + load only) |
-| Docker disk on target | 20 GB, plus the size of your document corpus | ~15 GB (no build cache needed), plus the size of your document corpus |
+| Docker disk on target | 20 GB, plus the size of your document corpus | about 15 GB used (allow 20 GB; no build cache needed), plus the size of your document corpus |
 
 Use the offline bundle for an air-gapped machine, a slow link, or to guarantee the
 target gets byte-identical images rather than rebuilding them.
@@ -2100,8 +2241,8 @@ bash install-offline.sh
 project's volume, and runs `docker compose up -d --no-build`. Nothing is pulled
 and nothing is compiled. The target needs only Docker Desktop, running with Engine 28.0.0 or newer.
 
-**Requirements on the target:** Apple Silicon, Docker Desktop with Engine 28.0.0+, ~15 GB of Docker
-disk plus the size of your document corpus, ~16 GB of free space on the host filesystem for the archive plus its
+**Requirements on the target:** Apple Silicon, Docker Desktop with Engine 28.0.0+, about 15 GB of Docker
+disk used (allow 20 GB) plus the size of your document corpus, ~16 GB of free space on the host filesystem for the archive plus its
 extraction, and port 8080 free. No Python, Node, compiler or network needed.
 
 The bundle deliberately omits the Weaviate index and uploaded files — those are
@@ -2164,14 +2305,15 @@ If this fails after Docker restarts, Docker's internal networking is broken — 
 
 **LLM answers are garbage or time out** — Answers come back in mixed scripts or as fragments of unrelated instructions, run to thousands of characters, or time out, while `/api/health/details` still reports the LLM as ok. Ollama's model runner has degraded; it does not recover on its own. Restart it with `docker compose restart ollama`; with an [external Ollama](#external-ollama-native), restart it on the host (the app, `brew services restart ollama` or `sudo systemctl restart ollama`). `scripts/verify/all.sh` checks for this before its LLM suites and stops with the same advice.
 
-**Port 8080 already in use** — The proxy publishes on host loopback port 8080 (`docker-compose.yml`, the `proxy` service: `"127.0.0.1:8080:80"`). Change the middle number to any free port, for example `"127.0.0.1:9090:80"`, then access the UI at `http://localhost:9090`. Keep the `127.0.0.1` host address and container port 80. In LAN mode the port is 443 on every interface instead; set `RAG_LAN_PORT` to use another (see [Sharing with your office](#sharing-with-your-office)).
+**Port 8080 already in use** — The proxy publishes on host loopback port 8080 (`docker-compose.yml`, the `proxy` service: `"127.0.0.1:8080:80"`). Set any free port in `docker-compose.override.yml`, for example `"127.0.0.1:9090:80"`, as [Local settings](#local-settings) shows, then run `docker compose up -d` and access the UI at `http://localhost:9090`. Keep the `127.0.0.1` host address and container port 80. In LAN mode the port is 443 on every interface instead; set `RAG_LAN_PORT` to use another (see [Sharing with your office](#sharing-with-your-office)).
 
 **Other computers can't reach the workbench** — By default it answers only on the Docker host (`127.0.0.1`). To share it on your network, use LAN mode: see [Sharing with your office](#sharing-with-your-office).
 
 **LAN mode doesn't start** — `docker compose -f docker-compose.yml -f docker-compose.lan.yml logs api tls-init` says why in one line: no enabled AI Engineer yet (create one in the default mode first), `AUTH_COOKIE_SECURE` not `true`, `RAG_LAN_HOSTNAMES` empty or holding something that isn't a name or address, or a `proxy/certs` key that doesn't match its certificate.
+
 **Upload fails with "larger than the 512 MB limit" or HTTP 413** — The upload is over the proxy's limit (see [Configuration](#configuration)). The limit covers the whole request, so split a large batch into several uploads, or raise the limit. Before issue #21 the proxy used nginx's 1 MB default, so a 413 on an ordinary PDF means the proxy is running an old configuration: run `docker compose up -d --force-recreate proxy`.
 
-**Build fails with `ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device`** — Docker's virtual disk is full, not your host disk — the two are reported separately, and `df -h` on the host will look fine. A virtual disk of 8 GB or so cannot hold ~6.5 GB of images plus build cache, so the build runs out of room partway through `pip install`. Check the real numbers with:
+**Build fails with `ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device`** — Docker's virtual disk is full, not your host disk — the two are reported separately, and `df -h` on the host will look fine. A virtual disk of 8 GB or so cannot hold about 9.5 GB of images plus build cache, so the build runs out of room partway through `pip install`. Check the real numbers with:
 
 ```bash
 docker system df                  # what Docker is holding
