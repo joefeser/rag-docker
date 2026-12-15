@@ -19,6 +19,9 @@ ingest() {
   local args=() f
   for f in "$@"; do args+=(-F "files=@$f"); done
   local http_status curl_status
+  # curl -o leaves an old file in place when the upload fails, and the failure
+  # path below leaves {}, so no later check reads a previous job's record (#268).
+  rm -f /tmp/vfy_job.json
   http_status=$(curl -s -m 600 -o /tmp/vfy_job.json -w '%{http_code}' -X POST "$API/ingest/upload" \
     -F "collection=$collection" -F "strategy=$strategy" -F "chunk_size=$size" \
     -F "chunk_overlap=60" -F "min_chunk_size=$minsize" "${args[@]}")
@@ -26,8 +29,9 @@ ingest() {
   local job; job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_job.json'))['job_id'])" 2>/dev/null)
   if [ "$curl_status" -ne 0 ] || [[ "$http_status" != 2?? ]] || [ -z "$job" ]; then
     printf 'Upload failed: curl exit=%s HTTP=%s; response body follows:\n' "$curl_status" "$http_status" >&2
-    cat /tmp/vfy_job.json >&2
+    cat /tmp/vfy_job.json >&2 2>/dev/null
     printf '\n' >&2
+    printf '{}' > /tmp/vfy_job.json
     return 1
   fi
   wait_for_job "/ingest/job/$job" 900 >/dev/null
@@ -1167,6 +1171,7 @@ check "the ingest job still completes" $? \
 import json
 try: j=json.load(open('/tmp/vfy_busy_job.json'))
 except Exception: print('job record unreadable'); raise SystemExit
+if not isinstance(j, dict): print('job record is not an object: %s' % ' '.join(open('/tmp/vfy_busy_job.json').read().split())[:300]); raise SystemExit
 print('files_failed=%s errors=%s' % (j.get('files_failed'), json.dumps(j.get('errors'))[:300]))")"
 code=$(curl -s -m 120 -o /dev/null -w '%{http_code}' -X DELETE "$API/collections/$DC?confirm=true")
 check_eq "DELETE after the job completes succeeds" "$code" "200"

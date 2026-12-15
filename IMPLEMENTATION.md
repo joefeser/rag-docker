@@ -2671,12 +2671,12 @@ class ExportJobStatusResponse(BaseModel):
     # it is still in ./exports (it is deleted by its own full download).
     key_filename: Optional[str] = None
     key_on_server: bool = False
-
     error_code: Optional[str] = None
     error_detail: Optional[dict] = None
     # When the package expires (UTC, #677): set for a completed export whose
     # package is still recorded, null once it is downloaded or swept.
     expires_at: Optional[str] = None
+
 
 class ImportRequest(BaseModel):
     filename: str
@@ -32496,7 +32496,7 @@ sent, and nothing run, created or saved; a collection Weaviate reports missing i
 `COLLECTION_NOT_FOUND` there, and one it reports present is still 409 `COLLECTION_EXISTS` at
 create (#366).
 Each of those 503s, the tune ones included, is also checked over HTTP through the app, so
-the JSON 503 reaches the client (#369), also the tune starts' re-chunk check one (#409).
+the JSON 503 reaches the client (#369), and so does the 503 from the tune starts' re-chunk coverage check (#409).
 Weaviate and sessions are mocked.
 `02_ingest.sh` runs it in the API container, then, through the proxy, ingests a file twice
 (one chunk set, `chunks_replaced`), a changed version (only its text remains, one digest
@@ -32645,6 +32645,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
+| `../tests/test_retrieval_import.py` (Transfer page check) | the Transfer page's `replace` option names the recovery collection (#385), in a container from the API image with the repository mounted read-only and no network, with `RAG_TEST_REQUIRE_UI=1` so a missing page fails; registered by suite 01 (#463), since suite 05 runs the file in the api container, which has no `ui/` tree |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
 | `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
@@ -32674,6 +32675,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
 | `04_goldstandard.sh` | §10.3 — generation, the 409 and 422 guards, review 404 codes and empty-edit refusal (#381), export schema, export name refusals (#370) |
+| `../tests/test_session_persistence.py` | host-side: the `IMPLEMENTATION.md` copies of the files it names (the session-persistence sources, `04_goldstandard.sh`, `12_persistence.sh`, this README and others) match them, registered by `12_persistence.sh` (#267) |
 | `../tests/test_goldstandard_review.py` | controlled PATCH/regenerate 404 codes for unknown sessions and pairs, and the empty-edit refusal (#381), registered by `04_goldstandard.sh` outside the slow gate |
 | `../tests/test_goldstandard_exports.py` | controlled gold-standard export folder, name rule, overwrite and refusal regressions (#370), exports-folder refusal and replace-not-follow write (#402), registered by `10_validity.sh` |
 | `../tests/test_session_validity.py` | controlled retained-session validity, historical export guard, durable pre-replacement stale markers, their rollback on abort and the real tuning abort branch (#93, #275), registered by `10_validity.sh` |
@@ -50879,6 +50881,11 @@ check "the collection registry is written atomically and kept when unreadable (#
 # The Authlib installed in the built API image is the one api/requirements.txt pins (#565).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_installed_authlib.py)
 check "the Authlib installed in the API image is the version api/requirements.txt pins (#565)" $?
+# The Transfer page's replace text (#385). Suite 05 runs test_retrieval_import.py in the api
+# container, which has no ui/ tree, so this check skips there; here the checkout is mounted,
+# and RAG_TEST_REQUIRE_UI=1 makes a missing page fail rather than skip (#463).
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api -e RAG_TEST_REQUIRE_UI=1 "$(docker compose images -q api)" python scripts/tests/test_retrieval_import.py RetrievalImportTests.test_transfer_page_replace_description_names_the_recovery_collection)
+check "the Transfer page's replace option names the recovery collection (#463)" $?
 
 RAG_INFRA_TMP=$(mktemp -d "${TMPDIR:-/tmp}/rag-infra.XXXXXX") || exit 2
 export RAG_INFRA_TMP
@@ -51672,6 +51679,9 @@ ingest() {
   local args=() f
   for f in "$@"; do args+=(-F "files=@$f"); done
   local http_status curl_status
+  # curl -o leaves an old file in place when the upload fails, and the failure
+  # path below leaves {}, so no later check reads a previous job's record (#268).
+  rm -f /tmp/vfy_job.json
   http_status=$(curl -s -m 600 -o /tmp/vfy_job.json -w '%{http_code}' -X POST "$API/ingest/upload" \
     -F "collection=$collection" -F "strategy=$strategy" -F "chunk_size=$size" \
     -F "chunk_overlap=60" -F "min_chunk_size=$minsize" "${args[@]}")
@@ -51679,8 +51689,9 @@ ingest() {
   local job; job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_job.json'))['job_id'])" 2>/dev/null)
   if [ "$curl_status" -ne 0 ] || [[ "$http_status" != 2?? ]] || [ -z "$job" ]; then
     printf 'Upload failed: curl exit=%s HTTP=%s; response body follows:\n' "$curl_status" "$http_status" >&2
-    cat /tmp/vfy_job.json >&2
+    cat /tmp/vfy_job.json >&2 2>/dev/null
     printf '\n' >&2
+    printf '{}' > /tmp/vfy_job.json
     return 1
   fi
   wait_for_job "/ingest/job/$job" 900 >/dev/null
@@ -52820,6 +52831,7 @@ check "the ingest job still completes" $? \
 import json
 try: j=json.load(open('/tmp/vfy_busy_job.json'))
 except Exception: print('job record unreadable'); raise SystemExit
+if not isinstance(j, dict): print('job record is not an object: %s' % ' '.join(open('/tmp/vfy_busy_job.json').read().split())[:300]); raise SystemExit
 print('files_failed=%s errors=%s' % (j.get('files_failed'), json.dumps(j.get('errors'))[:300]))")"
 code=$(curl -s -m 120 -o /dev/null -w '%{http_code}' -X DELETE "$API/collections/$DC?confirm=true")
 check_eq "DELETE after the job completes succeeds" "$code" "200"
@@ -53327,8 +53339,13 @@ curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixe
 job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_q.json'))['job_id'])")
 wait_for_job "/ingest/job/$job" 900 >/dev/null
 
-ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json
-  api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.json
+ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json, and its HTTP status to /tmp/vfy_ans.code
+  # curl -o leaves an old file in place when a request fails, so no old answer
+  # or status is read after one (#595).
+  _rag_require_lock_owner
+  rm -f /tmp/vfy_ans.json /tmp/vfy_ans.code
+  curl -s -m 600 -o /tmp/vfy_ans.json -w '%{http_code}' -X POST "$API/query" -H 'Content-Type: application/json' \
+    -d "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.code
 }
 
 if [ "$SKIP_SLOW" = "1" ]; then
@@ -53398,6 +53415,10 @@ try:
     raw = open("/tmp/vfy_ans.json", "rb").read()
 except OSError:
     raw = b""
+try:
+    code = open("/tmp/vfy_ans.code").read().strip() or "none"
+except OSError:
+    code = "none"
 body = " ".join(raw.decode("utf-8", "replace").split())[:150]
 try:
     answer = json.loads(raw).get("answer")
@@ -53405,8 +53426,10 @@ except (ValueError, AttributeError):
     answer = None
 if isinstance(answer, str) and answer.strip():
     print(len(answer))
+elif body:
+    print("error: HTTP %s: %s" % (code, body))
 else:
-    print("error: " + (body or "no response (curl exit %s)" % sys.argv[1]))
+    print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
 trials="${RAG_FORMAT_TRIALS:-3}"
@@ -53786,6 +53809,8 @@ bindings=$(cd ../.. && docker compose port proxy 80) || exit 2
 python3 ./compose_target.py "$API" "$bindings" || exit 2
 require_stack
 section "Durable evaluation session updates"
+python3 ../tests/test_session_persistence.py
+check "the embedded session-persistence sources match their IMPLEMENTATION.md copies (#267)" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_API_DIR=/app api python - < scripts/verify/session_persistence_cases.py)
 check "owned persistence failure, concurrency and interruption regressions" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/session_persistence.py)
@@ -54155,11 +54180,11 @@ code=$(curl -s -o /dev/null -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
 check_eq "a status-only change is accepted" "$code" "200"
-code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
+code=$(curl -s -o /tmp/vfy_gs422.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"edited","question":""}')
 check_eq "an empty question is refused with 422 INVALID_PARAMETER" \
-  "$code $(jfield "['error']['code']" < /tmp/vfy_gs404.json)" "422 INVALID_PARAMETER"
+  "$code $(jfield "['error']['code']" < /tmp/vfy_gs422.json)" "422 INVALID_PARAMETER"
 code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/p_unknown" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
@@ -54455,6 +54480,8 @@ import json; d=json.load(open('/tmp/vfy_expjob.json'))
 print(d['filename'], d['fidelity'], d['retrieve_script'])")"
 check_eq "a collection with retained sources exports with-sources" "$fidelity" "with-sources"
 check_eq "a tuned collection ships retrieve.py" "$script" "True"
+check_eq "a completed export reports no error_code or error_detail" \
+  "$(python3 -c "import json; d=json.load(open('/tmp/vfy_expjob.json')); print(d.get('error_code', 'missing'), d.get('error_detail', 'missing'))")" "None None"
 
 python3 ./validate_package.py "$EXPORTS/$PKG" > /tmp/vfy_val.txt 2>&1
 check "package satisfies every §4 clause" $? "$(tail -2 /tmp/vfy_val.txt | head -1)"
@@ -54630,7 +54657,11 @@ for e30c in "$E30_DRIFT" "$E30_NAMED" "$E30_NONE"; do
   e30err=$(api_get "/export/job/$e30job" | jfield "['error']")
   [ "$e30status" = "failed" ] && [[ "$e30err" == PackageError:*Re-embed* ]]
   check "E30: export of $e30c refuses with the re-embedding remedy" $? "status '$e30status', error '$e30err'"
-  check_eq "E30: refusal exposes EMBEDDING_MISMATCH" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  check_eq "E30: refusal exposes EMBEDDING_MISMATCH ($e30c)" "$(api_get "/export/job/$e30job" | jfield "['error_code']")" "EMBEDDING_MISMATCH"
+  e30want="None"; [ "$e30c" = "$E30_DRIFT" ] && e30want="${EMBED_MODEL}-e30-other"
+  check_eq "E30: refusal error_detail names the collection, stored and configured models ($e30c)" \
+    "$(api_get "/export/job/$e30job" | python3 -c "import json,sys; d=json.load(sys.stdin).get('error_detail') or {}; print(d.get('collection'), d.get('stored_model'), d.get('configured_model'))")" \
+    "$e30c $e30want $EMBED_MODEL"
   after=$(ls -A "$EXPORTS" | sort)
   [ "$before" = "$after" ]
   check "E30: ... and leaves nothing in the exports folder ($e30c)" $? "$(diff <(echo "$before") <(echo "$after") | tail -3)"
@@ -65185,6 +65216,25 @@ IMPORT_NOTE = ("the package's retrieval setting ef={} is outside 16-512 and was 
 
 
 class RetrievalImportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.pkg = self.root / 'package'
+        self.pkg.mkdir()
+        self.uploads = self.root / 'uploads'
+        self.uploads.mkdir()
+        self.exports = self.root / 'exports'
+        self.exports.mkdir()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
+                           ('sources_dir', self.root / 'sources')]:
+            self.stack.enter_context(patch.object(settings, key, str(value)))
+        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
+        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
+        self.stack.enter_context(patch.object(importer, '_log'))
+
     def test_export_job_preserves_package_refusal_through_response_schema(self):
         from services import exporter
         from models.schemas import ExportJobStatusResponse
@@ -65205,25 +65255,6 @@ class RetrievalImportTests(unittest.TestCase):
             self.assertIn('Re-embed', result['error'])
             traceback.assert_not_called()
             self.assertNotIn('Owned', exporter._active)
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.pkg = self.root / 'package'
-        self.pkg.mkdir()
-        self.uploads = self.root / 'uploads'
-        self.uploads.mkdir()
-        self.exports = self.root / 'exports'
-        self.exports.mkdir()
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        for key, value in [('upload_dir', self.uploads), ('exports_dir', self.exports),
-                           ('sources_dir', self.root / 'sources')]:
-            self.stack.enter_context(patch.object(settings, key, str(value)))
-        self.stack.enter_context(patch.object(retrieval_config, '_DIR', None))
-        self.stack.enter_context(patch.dict(importer._jobs, {}, clear=True))
-        self.stack.enter_context(patch.object(importer, '_log'))
 
     def archive(self, data):
         (self.pkg / 'retrieval_config.json').write_text(data)
@@ -65684,9 +65715,13 @@ class RetrievalImportTests(unittest.TestCase):
         self.assertIn('recovered_as', tuning)
 
     def test_transfer_page_replace_description_names_the_recovery_collection(self):
-        root = Path(os.environ.get('RAG_TEST_API_DIR') or '.').resolve().parent  # repo root on the host
+        api_dir = os.environ.get('RAG_TEST_API_DIR')
+        # The repo root: the API directory's parent when it is set, else this checkout (#463).
+        root = Path(api_dir).resolve().parent if api_dir else Path(__file__).resolve().parents[2]
         page = root / 'ui' / 'src' / 'pages' / 'TransferPage.tsx'
         if not page.is_file():  # the api container has no ui/ tree
+            if os.environ.get('RAG_TEST_REQUIRE_UI') == '1':  # suite 01 mounts it (#463)
+                self.fail(f'{page} is missing, but RAG_TEST_REQUIRE_UI=1 says the ui source is mounted')
             self.skipTest('ui source not mounted')
         line = next(l for l in page.read_text(encoding='utf-8').splitlines() if "id: 'replace'" in l)
         self.assertNotIn('leaves it intact', line)
@@ -70351,6 +70386,9 @@ def run(api, collection, exports, repo_root):
                                                             'include_models': False})['job_id'])
             error = job.get('error') or ''
             expect(f'invalid saved settings {value!r}: export fails', job['status'] == 'failed', job)
+            expect(f'invalid saved settings {value!r}: an untyped failure has no error_code',
+                   'error_code' in job and job['error_code'] is None
+                   and job.get('error_detail') is None, job)
             expect(f'invalid saved settings {value!r}: the error is actionable',
                    all(n in error for n in needles) and 'Retrieval page' in error
                    and f"'{collection}'" in error, error)
