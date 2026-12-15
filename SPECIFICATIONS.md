@@ -241,12 +241,14 @@ without `Host` has an empty host and gets 421 too (HTTP/1.1 without `Host` keeps
 | Path prefix | Routes to | Notes |
 |---|---|---|
 | `/api/goldstandard/regenerate` (exact) | `http://api:8000/goldstandard/regenerate` | The same headers as `/api/`. Read timeout 1860 s, longer than the API's 1800 s regeneration deadline (§3.1.5), so the API's own answer, its 504 `PAIR_GENERATION_TIMEOUT` included, reaches the client |
-| `/api/` | `http://api:8000/` | Strip `/api` prefix. Forwards the browser's `Host` with its port (`$http_host`), which the API compares with `Origin` (§3.1.8), and the client address as `X-Real-IP` |
+| `/api/auth/login` (exact) | `http://api:8000/auth/login` | The same headers as `/api/`. Rate-limited per client address, together with `/api/auth/login/mfa`: 10 a minute with a burst of 5 (zone `login`, defined in `nginx.conf` and `nginx.lan.conf`). Over it nginx itself answers `429 LOGIN_RATE_LIMITED` in the API's error envelope, and the API never sees the attempt. Request body at most 16k (a larger one is refused `413` by nginx), buffered as nginx does by default. Read timeout 300 s, connect timeout 10 s |
+| `/api/auth/login/mfa` (exact) | `http://api:8000/auth/login/mfa` | As `/api/auth/login`: the same headers, the same shared rate limit, the 16k body limit and the same timeouts |
+| `/api/` | `http://api:8000/` | Strip `/api` prefix. Forwards the browser's `Host` with its port (`$http_host`), which the API compares with `Origin` (§3.1.8), and the client address as `X-Real-IP`. Request body at most 512 MB, for the whole request (every file of a multi-file upload together), and streamed to the API rather than buffered to nginx's disk first (`proxy_request_buffering off`). Read timeout 300 s, connect timeout 10 s |
 | `/` | `http://ui:3000/` | SPA fallback to `index.html` |
 
 ### 2.3 Model Initialization
 
-The `ollama` service uses a custom entrypoint script (`ollama/entrypoint.sh`) that starts the Ollama server and then pulls required models. The script must be made executable on the host before first run: `chmod +x ollama/entrypoint.sh`.
+The `ollama` service uses a custom entrypoint script (`ollama/entrypoint.sh`) that starts the Ollama server and then pulls required models. Compose mounts it read-only at `/entrypoint.sh` and runs it as `["/bin/bash", "/entrypoint.sh"]`, so it needs no executable bit (§11.5).
 
 ```bash
 #!/bin/bash
@@ -1263,7 +1265,7 @@ Saves (upserts) a default chunking configuration for a collection. Creates the c
 }
 ```
 
-Config is persisted to `{UPLOAD_DIR}/ingest_configs/{collection}.json` so it survives restarts. The `{collection}` segment in all file paths is the collection name with spaces replaced by underscores and non-alphanumeric characters removed, to ensure safe filenames.
+Config is persisted to `{UPLOAD_DIR}/ingest_configs/{collection}.json` so it survives restarts. The `{collection}` segment in all file paths is the collection name with every character other than an ASCII letter, digit or underscore replaced by `_`, to ensure safe filenames.
 
 Ingest and retrieval settings saves serialize publication across the API process's
 worker threads. Each save writes its own exclusively created temporary file in
@@ -2113,8 +2115,8 @@ It is separate from OpenTelemetry, which is operational and never durable audit 
 after rotation `audit.jsonl.1` (newest) to `audit.jsonl.<AUDIT_LOG_KEEP>` (oldest). Folder mode 0700, files 0600.
 After an append leaves `audit.jsonl` at `AUDIT_LOG_MAX_BYTES` or more (default 10485760, at least 4096) the files
 shift by one and the one beyond `AUDIT_LOG_KEEP` (default 10, 1-1000) is deleted. No time-based retention; no
-route edits or deletes a record. Records survive restarts and `docker compose down` without `-v`. Backup (#38) isn't
-built yet; it is to include this folder.
+route edits or deletes a record. Records survive restarts and `docker compose down` without `-v`. The folder is on
+the `ingest_uploads` volume, which `scripts/backup.sh` backs up (#848).
 
 **Record.** One JSON object per line with exactly these keys, `null` where a value doesn't apply:
 
@@ -2293,7 +2295,7 @@ refuses to start): the most the area's files may hold, raw and prepared together
 as expanded; each prepared part), nothing is reserved, so writes running at the same time may briefly take
 it over the limit, and later checks refuse until it is back under. Over it: `409 PREPARATION_STORAGE_FULL`
 with the space used, the space left and the size asked for. A job is refused at start the same way when the
-area is already full. Collection export packages don't include the area; whole-instance backup (#38) is to.
+area is already full. Collection export packages don't include the area; `scripts/backup.sh` backs it up (the `rag_preparation` volume, #848).
 
 **Upload.** `POST /prepare/upload`, multipart `files`, 201 `{"documents": [...], "skipped": [...]}`.
 Accepted: `.pdf .docx .txt .md .csv .json .jsonl .jsonl.gz` and `.zip` (with `.json.gz` inside a ZIP), staged
@@ -3299,22 +3301,31 @@ as it is: the upload, ZIP, `.json` size, JSON Lines line and record count limits
 #### Context-Aware (`context_aware`)
 - Splitter: Unstructured element boundaries
 - Parameters: `chunk_size`, `min_chunk_size`
-- Behavior: uses document element types (Title, NarrativeText, Table, ListItem) as natural chunk boundaries. Adjacent elements of the same type are merged until `chunk_size` is exceeded. Tables are kept intact as single chunks regardless of size.
+- Behavior: uses document elements (Title, NarrativeText, Table, ListItem) as natural chunk boundaries, in order. Adjacent non-table elements, whatever their type, are joined with a space while the chunk stays within `chunk_size`. A Table element ends the current chunk and is a chunk of its own. The minimum-size merge and the 6,000-character ceiling of §5.3 then apply, so a table over 6,000 characters is cut into pieces.
 
 #### Semantic (`semantic`)
 - Splitter: sentence-level cosine similarity with `all-MiniLM-L6-v2`
 - Parameters: `similarity_threshold`, `min_chunk_size`
-- Behavior: sentences with cosine similarity above `similarity_threshold` are merged into the same chunk. A new chunk begins when similarity drops below the threshold. This is the slowest strategy.
+- Behavior: the text is split into sentences at `. `, and each sentence is compared only with the sentence before it (the cosine similarity of their embeddings). A sentence whose similarity to the one before it is at least `similarity_threshold` joins the current chunk; otherwise it starts a new chunk. The minimum chunk size used is `min_chunk_size` or 50 characters, whichever is larger. This is the slowest strategy.
 
 ### 5.3 Minimum Chunk Enforcement
 
-Overlap uses the final-window policy and size bound in §5.2. Other strategies
-use a shared merge pass: a chunk below `min_chunk_size` is appended to its
-predecessor with a space when a predecessor exists. A short initial chunk can
-remain short. That shared pass can extend a preceding chunk beyond `chunk_size`;
-context-aware tables and semantic chunks also have no hard size cap. Those
-algorithms are outside the overlap size guarantee. All size parameters throughout
-the pipeline are in characters.
+Overlap uses the final-window policy and size bound in §5.2; its final merge
+also stays within 6,000 characters. Other strategies use a shared merge pass: a
+chunk below `min_chunk_size` is appended to its predecessor with a space when a
+predecessor exists, unless that would take the predecessor over 6,000
+characters, in which case it stays short; whitespace-only chunks are dropped. A
+short initial chunk can remain short. The merge can extend a chunk beyond
+`chunk_size`, but not beyond 6,000 characters.
+
+After chunking, every strategy's chunks are held to a 6,000-character ceiling: a
+longer chunk (a large table, a long semantic group) is cut into pieces of at most
+6,000 characters, at whitespace in the second half of the piece where there is
+some, otherwise exactly at 6,000. Every strategy also has the per-file limits of
+§5.1.1: at most 10,000,000 characters of text and 10,000 chunks. For `fixed`,
+`language` and `context_aware` the chunk count is also checked before splitting,
+from the text length and the stride. All size parameters throughout the pipeline
+are in characters.
 
 ### 5.4 Embedding and Storage
 
@@ -3494,7 +3505,7 @@ whose header fits in 2,000 characters. Retry text:
 ## 7. Web UI Specification
 
 **Framework:** React 18 + Vite 8  
-**Component library:** shadcn/ui + Tailwind CSS 4  
+**Component library:** none: the project's own components, styled with Tailwind CSS 4  
 **Browsers:** Safari 16.4, Chrome 111, Firefox 128 or newer, the floor Tailwind CSS 4 sets. The UI uses Tailwind 4's default colour palette, font stack and form-field styles (RD-157)  
 **State management:** React Context + useReducer (no external state library)  
 **Routing:** React Router v6
@@ -3619,7 +3630,7 @@ The question and the citations toggle are kept.
 
 **Elements:**
 
-- Drag-and-drop file upload zone. Accepts: `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.zip`.
+- Drag-and-drop file upload zone. Accepts: `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, `.jsonl.gz`, `.zip`.
 - Below the upload zone, a link "Download corpus preparation rules (.md)" (#615): `href`
   `/corpus-preparation-rules.md`, `download` `corpus-preparation-rules.md`. The file is
   `ui/public/corpus-preparation-rules.md`, a static file of the UI build served through the
@@ -3644,7 +3655,7 @@ The question and the citations toggle are kept.
   chunk target, counted as the file says (`language` records of long lines, `semantic`
   sentences the ceiling cuts in two), and fails if one is refused or gives more chunks.
 - File list showing queued files with remove buttons.
-- Collection selector (populated from `GET /collections`). Includes a "Create new collection" option that opens a modal with a name field and index type selector (defaults: HNSW, cosine). On confirm, calls `POST /collections` before submitting ingest. A refused create keeps the modal open and shows the API's message inside it, as an alert; the message clears on Cancel, when the modal is opened again, or when a create succeeds (#379). If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). A create that succeeds closes the modal even if the list reload after it fails; that failure is shown as a failed list. After a create, the selector selects the new collection under the name the API answered with, which is the name the list shows (`myDocs` selects `MyDocs`, #372). If the list reload after a create fails, the new collection is added to the options already shown, so the selector still selects and shows it; the next successful load replaces the options (#430).
+- Collection selector (populated from `GET /collections`), with a "+ New" button beside it that opens the "New Collection" modal with a name field and index type selector (defaults: HNSW, cosine). On confirm, calls `POST /collections` before submitting ingest. A refused create keeps the modal open and shows the API's message inside it, as an alert; the message clears on Cancel, when the modal is opened again, or when a create succeeds (#379). If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). A create that succeeds closes the modal even if the list reload after it fails; that failure is shown as a failed list. After a create, the selector selects the new collection under the name the API answered with, which is the name the list shows (`myDocs` selects `MyDocs`, #372). If the list reload after a create fails, the new collection is added to the options already shown, so the selector still selects and shows it; the next successful load replaces the options (#430).
 - Chunking strategy selector (dropdown). On selection, displays the plain-language explanation for the chosen strategy.
 - Strategy parameters form (shown below strategy selector):
   - Engineer and Developer both see: chunk size slider, overlap slider (hidden for `semantic` and `context_aware`), minimum chunk size.
@@ -3661,7 +3672,7 @@ The question and the citations toggle are kept.
 | Fixed Size with Overlap | Like Fixed Size, but each piece shares some text with the next one. This helps the system find answers that fall near a boundary. A good general-purpose choice. |
 | Language-Based | Splits at natural sentence and paragraph breaks before falling back to character count. Keeps sentences intact. Recommended for most narrative documents. |
 | Context-Aware | Uses the document's own structure — headings, paragraphs, tables — to define boundaries. Best for structured reports, policies, or manuals with clear section headings. |
-| Semantic | Groups sentences that are about the same topic together, regardless of their position. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents. |
+| Semantic | Groups consecutive sentences that are about the same topic, starting a new piece where the topic changes. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents. |
 
 ### 7.5 Chunking Config Page
 
@@ -3701,7 +3712,7 @@ is shared by every browser, and travels with a RAG export. It is not held in
 
 | Mode | Explanation text |
 |---|---|
-| Vector — existing index | Finds similar chunks using the collection's existing physical index. Selecting this query method does not switch HNSW/Flat. |
+| Vector — existing index | Finds similar chunks using the physical index already configured for this collection. Choosing this method does not switch between HNSW and Flat. |
 | Hybrid | Combines keyword search with meaning-based search. Best when your questions include specific terms, names, or codes. Adjust the slider to balance between the two modes. |
 | Semantic | Pure meaning-based search. Best for conceptual questions where the exact words are less important than the idea. |
 
@@ -3741,11 +3752,11 @@ A retained session can be loaded/refreshed by its session ID, including when its
 - Sample size input (1–100, default 20). While the value is empty, not a whole number, below 1 or above 100, "Generate Pairs" is disabled and the page says "Sample size must be a whole number from 1 to 100."; no request is sent (#393).
 - "Generate Pairs" button → calls `POST /goldstandard/generate`, receives `session_id`. Shows progress bar during generation.
 - "Generate Pairs" is disabled while its start request is in flight, while a generation runs and between the start being accepted and the first poll answer (so a second click cannot start another session or skip the confirmation below); a retained session that is still `generating` disables it too (#380).
-- Generation progress: polls `GET /goldstandard/session/{session_id}` every 2 seconds. Shows `pairs_completed / pairs_total`. Pairs appear in the review list as they complete (partial display during generation).
+- Generation progress: polls `GET /goldstandard/session/{session_id}` every 2 seconds. Shows "Generating… A/T pairs" with a progress bar, where A is `pairs_attempted` (the pairs tried so far, failed ones included; `pairs_completed` for a session that has no `pairs_attempted`) and T is `pairs_total`. Pairs appear in the review list as they complete (partial display during generation).
 - If a poll fails, polling stops and the page says so as an alert: "Could not read the generation's progress: " followed by the reason, then "Polling stopped; use Load / refresh session to check again." The progress is no longer shown and Generate is enabled again. "Load / refresh session" clears the message and polls again while the session is `generating` (#380).
 - When the session is no longer `generating`, the page shows its outcome under the controls (#380), for a session generated here and for a retained session loaded by ID. `completed`: "Generation completed: C of T pairs generated." and, when `pairs_failed` is above 0, "F pairs failed and are missing from the review list." (a warning). `completed` with `pairs_total` 0: "No pairs were generated: the collection has no chunks." `failed`: "Generation failed." and "F of T pairs failed." when `pairs_failed` is above 0 (an error). `cancelled`: "Generation was cancelled." Any other status: "Generation ended with status S." Under the headline the `errors` reasons are listed once each, with "(xN)" when a reason repeats, at most five, then "and K more reasons". Warnings and errors are alerts.
 - Running and recent jobs (§7.15, #617): the caller's generations that are running or finished in the last 24 hours; the newest generating session (else the newest) loads by itself, and clicking a row loads that session.
-- If a session already exists in the UI (from a previous generation), clicking "Generate Pairs" displays a confirmation dialog: "This will start a new session and replace the current one. Any unsaved pairs will be lost. Continue?" Previous sessions remain on the server (accessible via direct session ID) but are no longer referenced by the UI after confirmation.
+- If a session already exists in the UI (from a previous generation), clicking "Generate Pairs" displays a confirmation dialog: "Start a new session? You can inspect this retained session again using its session ID." Previous sessions remain on the server (accessible via direct session ID) but are no longer referenced by the UI after confirmation.
 
 **Phase 2 — Review:**
 - List of generated pairs, one expandable row per pair (#393). The collapsed row shows the question, the source file, the status and the actions below.
@@ -3762,7 +3773,7 @@ A retained session can be loaded/refreshed by its session ID, including when its
 - Historical sessions use "Export Historical Approved" and additionally require an explicit checkbox acknowledging that the file omits validity warnings and is not a current baseline. The backend independently enforces the choice.
 - Filename field: pre-filled with the API's default name, `{collection}_{YYYYMMDD_HHMMSS}.json` (UTC, with the collection part made safe and shortened as the `POST /goldstandard/save` default does), when a generation starts and when a retained session is loaded; editable (#393).
 - Calls `POST /goldstandard/save` → on success, opens `GET /goldstandard/download/{filename}` in a new tab, with the returned filename percent-encoded as one path segment, to download the resulting JSON file (#393). Browsers allow that tab only shortly after the click: with Chromium's popup blocker on, it opens when the save answers within about 5 seconds and is blocked after that.
-- Export summary shown: `17 pairs exported, 3 excluded (rejected/pending)`.
+- Export summary shown: `17 pairs exported, 3 excluded.`, followed by ` Historical data; not a current collection baseline.` for a historical export.
 
 ### 7.8 Collections Page
 
@@ -3794,6 +3805,8 @@ A retained session can be loaded/refreshed by its session ID, including when its
 
 **Route:** `/transfer`  
 **Roles:** AI Engineer, Developer
+
+Beside the page title "Transfer", a link "How export and import work →" opens the help page (§7.11).
 
 **Export elements:**
 
@@ -3871,6 +3884,8 @@ reload (#382).
 
 **Route:** `/help/transfer`  
 **Roles:** AI Engineer, Developer
+
+The page's title is "Export and Import", with a link "Go to Transfer →" to `/transfer` beside it.
 
 Fetches `GET /help/transfer` and renders the returned markdown. The page holds no
 copy of the content: it is generated from the same templates as the `README.md`
@@ -4058,6 +4073,17 @@ The `chunk_size` and `min_chunk_size` bounds apply whenever chunk settings are s
 | `max_preparation_bytes` | 21474836480 | 1048576 | — | API setting (env `MAX_PREPARATION_BYTES`), not a request parameter: the most the preparation area may hold, raw and prepared together; a best-effort cap checked before each write (§3.1.11, #638) |
 | `preparation_dir` | `/app/preparation` | — | — | API setting (env `PREPARATION_DIR`): the preparation area, the `rag_preparation` volume (§3.1.11) |
 
+The API container's connections and storage paths are settings too, set by `docker-compose.yml` for the api
+service:
+
+| Setting | Default | What it is |
+|---|---|---|
+| `WEAVIATE_PORT` | `8080` | Weaviate's port on the internal network |
+| `OLLAMA_PORT` | `11434` | Ollama's port on the internal network |
+| `SOURCES_DIR` | `/app/sources` | The retained source documents, the `rag_sources` volume |
+| `EXPORTS_DIR` | `/app/exports` | Export packages, the `./exports` bind mount |
+| `OLLAMA_MODELS_DIR` | `/ollama` | Ollama's model store, the `ollama_models` volume; used only when a package bundles models |
+
 Optional telemetry (#282) is configured by API container environment settings, not request parameters. They are read only when `RAG_OTEL_ENABLED` is `true`; an invalid value fails API startup with an error naming the field only. See "Optional telemetry foundation (#282)" below and README "Optional backend telemetry".
 
 | Setting | Default | Accepted values |
@@ -4119,10 +4145,33 @@ settings fail as described above.
 
 ```
 rag-docker/
+├── .claude/skills/             # The project's Claude Code skills (rag-fix, rag-jira, rag-pr-review and its reviewers, rag-release-plan)
+├── .github/                    # CI (workflows/verify.yml), issue and PR templates, CODEOWNERS, Dependabot
+├── .gitignore
+├── AGENTS.md                   # How Joe's agents work in this repository
+├── CLAUDE.md                   # Always-on rules for Claude Code
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── FEATURES.md                 # Production features and limitations
+├── LICENSE
+├── OVERVIEW.md
+├── README.md
+├── ROADMAP.md
+├── SECURITY.md
+├── docs/
+│   └── WORKFLOW.md
 ├── docker-compose.yml
+├── docker-compose.lan.yml      # LAN mode, opt-in (#26)
+├── docker-compose.query-only.yml # Query-only mode, opt-in (#670, §2.6)
+├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673, §2.7)
+├── docker-compose.telemetry.yml # Optional local OpenTelemetry Collector, opt-in (#285)
+├── docker-compose.verify.yml   # The disposable verify project's overlay (scripts/verify/stack.sh)
+├── docker-compose.lan.verify.yml # Its LAN mode overlay
+├── docker-compose.external-ollama.verify.yml # Its external-Ollama overlay
+├── docker-compose.telemetry.verify.yml # Its telemetry overlay
 ├── exports/                    # Bind mount for export packages; contents never packaged
 │   └── .gitkeep
-├── ingest-inbox/               # Read-only mount for the MCP server's file ingest
+├── ingest-inbox/               # Kept for the parked MCP server, whose compose service (MCP_IMPLEMENTATION.md §7) mounts it read-only; no compose file here mounts it
 │   └── .gitkeep
 ├── mcp/                        # MCP server — PARKED, not wired in (see MCP_*.md)
 │   ├── Dockerfile
@@ -4137,33 +4186,42 @@ rag-docker/
 │   ├── paths.py                # Inbox path validation
 │   └── tools/                  # 15 tools across 5 modules
 ├── package.sh                  # Source-only zip (~1.3 MB; target needs internet)
-├── package-offline.sh          # Self-contained bundle (~4.6 GB; no network needed)
+├── package-offline.sh          # Self-contained bundle (~7.7 GB; no network needed)
 ├── install-offline.sh          # Installs from that bundle on an air-gapped Mac
 ├── scripts/
 │   ├── backup.sh               # Encrypted volume backup, a new age key per volume (#848)
 │   ├── restore.sh              # Restores it; checks every archive with its key first (#848)
 │   ├── backup-common.sh        # Shared by the two: volumes, prefix, the age image
 │   ├── check-external-ollama.sh # Checks an external Ollama's setup (#673, §2.7)
-│   └── age/Dockerfile          # The age image: pinned alpine plus a pinned age package
-├── docker-compose.lan.yml      # LAN mode, opt-in (#26)
-├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673, §2.7)
+│   ├── collector_offline.py    # Checks and loads the offline bundle's Collector image (#285)
+│   ├── age/Dockerfile          # The age image: pinned alpine plus a pinned age package
+│   ├── tests/                  # Controlled regression tests, registered by the verify suites
+│   └── verify/                 # The verify suites and stack.sh (scripts/verify/README.md)
+├── telemetry/                  # Collector configuration and pinned image for the telemetry overlay (#285)
 ├── proxy/
 │   ├── nginx.conf              # Default server: HTTP, container port 80
 │   ├── nginx.lan.conf          # LAN mode: TLS, container port 443
 │   ├── locations.conf          # The routes, included by both
+│   ├── ollama-relay.conf.template # External-Ollama mode's relay to the host's Ollama (#673)
 │   └── certs/                  # Bring-your-own LAN certificate (ignored by git but .gitkeep)
 ├── ollama/
-│   └── entrypoint.sh            # Starts server, pulls models, waits
+│   ├── entrypoint.sh            # Starts server, pulls models, waits
+│   ├── models.sh                # The models to pull and the healthcheck's `present` (#671)
+│   └── compose-models.sh        # The same model names on the host, for package-offline.sh and CI (#671)
 ├── api/
 │   ├── Dockerfile
 │   ├── .dockerignore
 │   ├── requirements.in         # Direct dependencies — edit this one
 │   ├── requirements.txt        # Generated lock (pinned); installed by the build
 │   ├── main.py                  # FastAPI app entry point
+│   ├── loader.py                # python -m loader: loads a package into a query-only instance (#670)
 │   ├── ollama_check.py          # python -m ollama_check: the Ollama it uses, from inside the api (#673)
 │   ├── utils.py                 # Shared helpers (api_error response factory)
 │   ├── auth/                    # Accounts, sessions, service keys, the role matrix (#25)
+│   │   ├── __init__.py
 │   │   ├── __main__.py          # The operator command, python -m auth
+│   │   ├── access.py            # Per-collection access (#606) and groups (#784)
+│   │   ├── mfa.py               # Two-step verification: TOTP, recovery codes, secrets at rest (#607)
 │   │   ├── passwords.py         # Username/password rules, scrypt hashing
 │   │   ├── keys.py              # Service API key format (rag_<id>_<secret>)
 │   │   ├── store.py             # SQLite accounts, principals, keys, sessions, login throttle
@@ -4171,6 +4229,7 @@ rag-docker/
 │   │   ├── middleware.py        # Enforces it before a route runs
 │   │   └── testing.py           # Real sessions for in-process tests
 │   ├── routers/
+│   │   ├── __init__.py
 │   │   ├── auth.py              # /auth/status, login, logout, me, password, users, service principals
 │   │   ├── audit.py             # /audit and /audit.csv, for Engineers (#29)
 │   │   ├── health.py
@@ -4183,32 +4242,46 @@ rag-docker/
 │   │   ├── tuning.py            # /tune/rechunk, /reembed, /reindex
 │   │   ├── help.py              # /help/transfer, rendered from the templates
 │   │   ├── goldstandard.py
-│   │   └── metrics.py           # Latency ring buffer + JSONL persistence
+│   │   └── metrics.py           # GET /metrics/latency
 │   ├── services/
+│   │   ├── __init__.py
 │   │   ├── weaviate_client.py   # Weaviate connection, schema, and query operations
+│   │   ├── batch_write.py       # Completed-batch checks with bounded, disk-backed record expectations
+│   │   ├── collection_recovery.py # Durable ownership of scratch collections and recovery copies
+│   │   ├── collection_writes.py # Serializes collection changes within one API process
 │   │   ├── ollama_client.py     # Ollama LLM and embed calls
 │   │   ├── ollama_startup.py    # The start-up model check's log lines (#673)
 │   │   ├── ingest_pipeline.py   # Parse → chunk → embed → store
+│   │   ├── ingest_config.py     # Per-collection chunking settings (atomic JSON)
+│   │   ├── ingest_estimate.py   # How long ingesting a file will take here (#614)
+│   │   ├── parts.py             # Names of a split file's parts (#621)
+│   │   ├── splitter.py          # Splits a file over the per-file limits into parts (#621)
 │   │   ├── preparation_store.py # The preparation area on disk (#638)
 │   │   ├── preparation.py       # Preparing one document: extract, split, clean, title, check
 │   │   ├── preparation_jobs.py  # Uploads, preparation jobs and imports of the area
 │   │   ├── chunker.py           # All five chunking strategies
+│   │   ├── chunk_sampling.py    # Order-independent selection of stable chunk UUIDs
 │   │   ├── rag_pipeline.py      # Reformulate → retrieve → synthesize
 │   │   ├── sources.py           # Retained original documents (content-addressed)
 │   │   ├── retrieval_config.py  # Per-collection retrieval settings (atomic JSON)
 │   │   ├── settings_store.py    # Shared serialized settings publication
 │   │   ├── folder_sync.py       # The folder fsync the atomic saves share (#488)
 │   │   ├── packager.py          # Package format: naming, digests, manifest, reader
+│   │   ├── package_retention.py # Removes exported packages after download or retention (#677)
 │   │   ├── age_stream.py        # Streaming age encryption of packages: a new X25519 key (#676) or a passphrase (#27)
 │   │   ├── exporter.py          # Export job lifecycle and the per-collection guard
 │   │   ├── jobstore.py          # Job records that survive an API restart
+│   │   ├── job_lists.py         # The running and recent jobs a caller may list (#617)
 │   │   ├── audit.py             # The audit log: records, rotation, reading, the request middleware (#29)
 │   │   ├── importer.py          # Import job: validation order, conflicts, atomicity
 │   │   ├── model_bundle.py      # Ollama manifest + blob copy, both directions
 │   │   ├── tuning.py            # Re-chunk / re-embed / re-index, staged rebuilds
+│   │   ├── metrics.py           # Latency ring buffer + JSONL persistence
+│   │   ├── telemetry.py         # Optional OpenTelemetry export (#282)
 │   │   ├── system_info.py       # VM memory reporting for /health/details
 │   │   └── goldstandard.py      # Generation, session management
 │   ├── models/
+│   │   ├── __init__.py
 │   │   └── schemas.py           # Pydantic request/response models
 │   ├── templates/               # Rendered into packages and the help page
 │   │   ├── package_readme.md.tmpl
@@ -4227,8 +4300,11 @@ rag-docker/
 ├── ui/
 │   ├── Dockerfile
 │   ├── .dockerignore
+│   ├── index.html
 │   ├── package.json
 │   ├── package-lock.json       # Required — `npm ci` fails without it
+│   ├── postcss.config.js       # Tailwind CSS 4 through @tailwindcss/postcss
+│   ├── tsconfig.json
 │   ├── vite.config.ts
 │   ├── public/
 │   │   └── corpus-preparation-rules.md  # Downloaded from the Import page (#615)
@@ -4236,6 +4312,8 @@ rag-docker/
 │   │   ├── main.tsx
 │   │   ├── App.tsx
 │   │   ├── router.tsx
+│   │   ├── index.css            # Tailwind entry and the files it scans
+│   │   ├── vite-env.d.ts
 │   │   ├── context/
 │   │   │   ├── AuthContext.tsx      # The user and role, from GET /api/auth/me
 │   │   │   └── QueryConfigContext.tsx
@@ -4243,8 +4321,10 @@ rag-docker/
 │   │   │   ├── LoginPage.tsx
 │   │   │   ├── SetupRequiredPage.tsx
 │   │   │   ├── ChangePasswordPage.tsx
+│   │   │   ├── AccountPage.tsx        # The user's account and two-step verification (#607)
 │   │   │   ├── QAPage.tsx
 │   │   │   ├── ImportPage.tsx
+│   │   │   ├── PreparePage.tsx        # The preparation area (#638)
 │   │   │   ├── ChunkingPage.tsx
 │   │   │   ├── RetrievalPage.tsx
 │   │   │   ├── GoldStandardPage.tsx
@@ -4259,6 +4339,7 @@ rag-docker/
 │   │   ├── components/
 │   │   │   ├── NavBar.tsx
 │   │   │   ├── CitationsPanel.tsx
+│   │   │   ├── JobList.tsx            # Running and recent jobs (#617)
 │   │   │   ├── ProgressPanel.tsx
 │   │   │   ├── StrategyExplainer.tsx
 │   │   │   └── LatencyCharts.tsx
@@ -4270,7 +4351,7 @@ rag-docker/
 ├── RAG_EXPORT_ANALYSIS.md       # Export / import: background
 ├── RAG_EXPORT_SPECIFICATIONS.md # Export / import: package format and rules
 ├── RAG_EXPORT_IMPLEMENTATION.md # Export / import: phased build plan
-└── MCP_*.md                     # MCP server — PARKED
+└── MCP_*.md                     # MCP server — PARKED (MCP_ANALYSIS.md, MCP_SPECIFICATIONS.md, MCP_IMPLEMENTATION.md)
 ```
 
 ---
@@ -4956,6 +5037,21 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       and checks each of these. The browser floor itself is §7's statement: no suite runs an older
       browser (the browser suites drive one Chromium).*
 
+- [x] The Transfer help page (`/help/transfer`, §7.11) renders the help markdown: more than 3,000
+      characters, at least 3 tables, headings larger than the body text, and the topics "Where packages
+      live", "Naming", "What a package contains", "Fidelity", the embedding model rule, the name collision
+      and "Tuning after import", with no console errors.
+      *Evidence: `scripts/verify/browser/ui_criteria.js`, section "transfer help page" (suite 06), as an
+      Engineer against the running stack.*
+
+- [x] An import with "rename" chosen on the Transfer page sends the chosen package with
+      `on_conflict: "rename"`, and the finished import shows the original and the new local gold-standard
+      session ID of each restored session, with the collection it was imported as, so each can be looked
+      up by ID (§7.7).
+      *Evidence: `scripts/verify/browser/ui_criteria.js`, section "imported session lookup IDs" (suite 06),
+      with `GET /packages`, `POST /import` and the import job answered by request interception; it also
+      checks that the import's notes cause no React page errors.*
+
 ### 10.5 Infrastructure
 
 - [x] A restart restores a Raft snapshot and its later operations, preserving objects and deleted collections; the check reports elapsed restart seconds.
@@ -5043,6 +5139,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: `scripts/tests/test_backup_scripts.py` (suite 01): a backup then a restore of five volumes gives back every file, folder, link, mode, owner and digest; a wrong key, a missing key file, a damaged and a cut archive each leave the volume unchanged and the project's container running, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed to it by a docker wrapper) leaves the volume unchanged, the volume root's mode and owner included.*
 - [x] Every pull request to `develop` or `main`, and every push to `develop` (#1036), runs the verification suite in CI (#24): `.github/workflows/verify.yml` on `ubuntu-latest`, with `RAG_SKIP_SLOW=1`, on the disposable verify project (`stack.sh up`, `all.sh`, `stack.sh down`, never `RAG_VERIFY_LIVE`). It always uploads the compose logs as an artifact and caches the Ollama models under a key built from the model names `ollama/entrypoint.sh` pulls. It runs with `contents: read` only and no secrets, and pins every action, all GitHub's own, to a full commit SHA. The README shows its status badge.
   *Evidence: `scripts/tests/test_ci_workflow.py`, run on the host by suite 01 as the check `the CI workflow runs the verify suite on every pull request (#24)`, checks the trigger, permissions, pins, step order, the always-run logs, upload and teardown, the cache key and save conditions, the badge and the embedded copies; it fails on the code before #24. The workflow's own run on the #24 pull request is its first execution.*
+- [x] `scripts/verify/stack.sh run` checks, once, after the verify lock and before anything is built, for other rag-docker Compose projects that are running (#608): a running container counts when its `com.docker.compose.project.config_files` label lists a `docker-compose.yml` in a folder that holds `scripts/verify/stack.sh`; `rag-verify` never counts, and each project is named once, sorted. By default it names them in a warning on stderr (shared Docker memory can fail an LLM check, the `docker compose -p <name> stop` command, and the opt-in) and the run goes on with its exit status unchanged; with `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it exits 2 before any `docker compose` call and releases the verify lock; any other value exits 2 before any Docker command. A failed `docker ps` finds nothing. `up` doesn't check.
+  *Evidence: `scripts/tests/test_verify_stack.py` `OtherProjectsTests`, with Docker stubbed.*
 
 - [ ] Request and dependency tracing classify Weaviate 4.23.1 timeouts as `timeout` and its connection, startup, gRPC-unavailable and closed-client failures as `connection`, including a connection error in `__cause__`; API 4xx responses retain `rag.outcome=error` with unset server-span status and 5xx responses set server-span status `ERROR` (#283, #507). Rollback deletion and listed-name iteration have dependency spans.
   *Evidence pending: `scripts/tests/test_tracing.py` and `scripts/tests/test_tracing_review.py` in the built API image with `--network none` (suite 01), after Mike's clean security review and explicit go-ahead; these tests have not been run.*
@@ -5433,7 +5531,7 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 | Hardware | Apple Silicon (arm64) | All images resolve arm64 natively; torch is installed from the CPU index, which publishes linux/aarch64 wheels |
 | Docker Desktop | installed and running, Engine 28.0.0+ | The only host dependency. No Python, Node or compiler is required |
 | **Docker memory** | **12 GB, plus 2 GB swap** | llama3.1:8b is ~6 GB resident. At 10 GB, full verification runs still hit Ollama timeouts under memory pressure; below that the model is evicted and reloaded between calls and generation times out with `httpx.ReadTimeout`. Swap absorbs short spikes. Leave macOS at least 4 GB: on a 16 GB Mac, 12 GB is the practical ceiling |
-| Docker disk | 20 GB minimum, 32 GB recommended | ~6.5 GB images + ~5.2 GB model weights + build cache |
+| Docker disk | 20 GB minimum, 32 GB recommended, plus the size of your document corpus | ~6.5 GB images + ~5.2 GB model weights + build cache |
 | Free host port | 8080 | `proxy` publishes `127.0.0.1:8080:80` |
 
 Memory and swap are set in **Docker Desktop → Settings → Resources**, not in
@@ -5453,7 +5551,7 @@ stale backend leaves the VM unreachable and the daemon never comes up.
 | Archive | ~1.3 MB zip | ~7.7 GB tar |
 | Contains | source only | source + all 5 images + the backup scripts' age image + model weights |
 | Target needs internet | **yes** (~11–13 GB downloaded) | **no** |
-| Docker disk on target | 20 GB | ~15 GB (no build cache needed) |
+| Docker disk on target | 20 GB, plus the size of your document corpus | ~15 GB (no build cache needed), plus the size of your document corpus |
 
 Both archives MUST hold exactly the files git tracks in the current commit
 (`HEAD`), built with `git archive`, so nothing untracked or ignored goes in:

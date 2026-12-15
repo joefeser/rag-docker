@@ -17,6 +17,18 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+Before the suites, when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, `all.sh`
+asks the answer LLM one question with a known answer (`llm_sanity.py`) and stops with restart
+advice if the Ollama runner is degraded (#119). The run ends with a summary: the total time, then
+one line per suite with that suite's own time (#1087), for example:
+
+```
+  Summary  (63m12s)
+  ok    01_infrastructure  (2m31s)
+  ok    02_ingest  (16m40s)
+  FAIL  03_query  (4m05s)
+```
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
@@ -327,6 +339,21 @@ the client address nginx recorded.
 VM. With 12 GB allocated, both fit while one LLM is loaded; when both stacks
 answer LLM questions at once, each loads its own model (about 3 GB), so
 expect slower answers or a reload rather than a failure.
+
+**Other rag-docker projects (#608).** `stack.sh run` checks once, after the
+verify lock and before anything is built, for other Compose projects of
+rag-docker that are running: a running container counts when its
+`com.docker.compose.project.config_files` label lists a `docker-compose.yml`
+whose folder holds `scripts/verify/stack.sh` (a checkout or an offline
+package). The verify project `rag-verify` never counts. They share Docker's
+memory with the verify project, so an LLM check can fail or time out for that
+reason. By default `run` names them in a warning, with the command to stop one
+(`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
+live `rag-docker` stack runs beside the verify project. With
+`RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
+anything is built or removed; with any value other than `0` or `1`, `run`
+exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
+failed `docker ps`, means nothing is seen. `up` doesn't check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
@@ -1170,6 +1197,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -1178,6 +1206,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
+| `../tests/test_offline_package_and_llm_sanity.py` | host-side: every embedded copy of `package-offline.sh` and `llm_sanity.py` in `IMPLEMENTATION.md` matches the file (#270); registered by suite 01 |
+| `../tests/test_llm_sanity.py` | `llm_sanity.py`'s judgement and exit codes with `httpx` mocked (#119), in a container from the API image with the repository mounted read-only and no network; registered by suite 01 |
+| `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
@@ -1300,6 +1331,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | Variable | Default | Effect |
 |---|---|---|
 | `RAG_VERIFY_PORT` | `8081` | `stack.sh`: the verify project's host port; 8080 is refused |
+| `RAG_VERIFY_REFUSE_OTHER_PROJECTS` | `0` | `stack.sh run`: `1` refuses to start while another rag-docker Compose project is running; `0` warns and runs (#608) |
 | `RAG_EXPECTED_PROXY_PORT` | `8080` | expected resolved/live proxy host port; `stack.sh` sets it to the verify port |
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |

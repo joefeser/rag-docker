@@ -31444,6 +31444,18 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+Before the suites, when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, `all.sh`
+asks the answer LLM one question with a known answer (`llm_sanity.py`) and stops with restart
+advice if the Ollama runner is degraded (#119). The run ends with a summary: the total time, then
+one line per suite with that suite's own time (#1087), for example:
+
+```
+  Summary  (63m12s)
+  ok    01_infrastructure  (2m31s)
+  ok    02_ingest  (16m40s)
+  FAIL  03_query  (4m05s)
+```
+
 ## Test accounts (#25)
 
 Every API route but `/health` and the login needs a session, so the suites log in.
@@ -31754,6 +31766,21 @@ the client address nginx recorded.
 VM. With 12 GB allocated, both fit while one LLM is loaded; when both stacks
 answer LLM questions at once, each loads its own model (about 3 GB), so
 expect slower answers or a reload rather than a failure.
+
+**Other rag-docker projects (#608).** `stack.sh run` checks once, after the
+verify lock and before anything is built, for other Compose projects of
+rag-docker that are running: a running container counts when its
+`com.docker.compose.project.config_files` label lists a `docker-compose.yml`
+whose folder holds `scripts/verify/stack.sh` (a checkout or an offline
+package). The verify project `rag-verify` never counts. They share Docker's
+memory with the verify project, so an LLM check can fail or time out for that
+reason. By default `run` names them in a warning, with the command to stop one
+(`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
+live `rag-docker` stack runs beside the verify project. With
+`RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
+anything is built or removed; with any value other than `0` or `1`, `run`
+exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
+failed `docker ps`, means nothing is seen. `up` doesn't check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
@@ -32597,6 +32624,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -32605,6 +32633,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
+| `../tests/test_offline_package_and_llm_sanity.py` | host-side: every embedded copy of `package-offline.sh` and `llm_sanity.py` in `IMPLEMENTATION.md` matches the file (#270); registered by suite 01 |
+| `../tests/test_llm_sanity.py` | `llm_sanity.py`'s judgement and exit codes with `httpx` mocked (#119), in a container from the API image with the repository mounted read-only and no network; registered by suite 01 |
+| `../tests/test_verify_all.py` | host-side, `docker` and `curl` stubbed: `all.sh` runs the LLM pre-check only when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, stops before the fixtures when it fails (#119), and gives each suite's time in the summary (#1087); registered by suite 01 |
 | `../tests/test_health.py` | controlled `/health/details` 503 body for a missing model and an unreachable Ollama or Weaviate, alone or together (#375, #415), and advisory memory (#415); the public `/health`'s status-only body and who may read the details (#750), registered by suite 01 |
 | `../tests/test_installed_authlib.py` | the Authlib installed in the built API image is the version `api/requirements.txt` pins (#565), run in the image with no network; registered by suite 01 |
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
@@ -32727,6 +32758,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | Variable | Default | Effect |
 |---|---|---|
 | `RAG_VERIFY_PORT` | `8081` | `stack.sh`: the verify project's host port; 8080 is refused |
+| `RAG_VERIFY_REFUSE_OTHER_PROJECTS` | `0` | `stack.sh run`: `1` refuses to start while another rag-docker Compose project is running; `0` warns and runs (#608) |
 | `RAG_EXPECTED_PROXY_PORT` | `8080` | expected resolved/live proxy host port; `stack.sh` sets it to the verify port |
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
@@ -33368,6 +33400,9 @@ Without the option, the harness's own pin applies, as before.
 #   RAG_ALLOW_RESTART=1 bash scripts/verify/all.sh  # also restart the stack
 #   bash scripts/verify/all.sh 02 04        # only the named suites
 #
+# Before the suites it checks that the answer LLM isn't degraded (llm_sanity.py,
+# #119), only when a selected suite calls the LLM and RAG_SKIP_SLOW isn't 1.
+#
 # Normally started by scripts/verify/stack.sh run, on the disposable verify
 # project. It refuses the live rag-docker stack (#152).
 #
@@ -33395,29 +33430,11 @@ if [ "$code" != "200" ]; then
   exit 2
 fi
 
-# A degraded Ollama runner keeps /health ok while every answer is garbage, and
-# then every LLM check fails for reasons unrelated to the code (#119). Ask one
-# question with a known answer first, unless LLM work is being skipped.
-if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
-  if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
-    printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
-    if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
-      # External-Ollama mode (#673): the Ollama is the host's own.
-      printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
-    else
-      printf 'Restart it and run again:  docker compose restart ollama\n'
-    fi
-    printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
-    exit 2
-  fi
-  printf '\n%s\n' "$sanity"
-fi
-
-printf '\nBuilding fixtures in %s\n' "$FIX"
-rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
-export RAG_FIXTURES="$FIX"
-
 ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
+# The suites that make real model calls (#119): the LLM pre-check below runs
+# only when one of them is selected. 15_telemetry calls the model only with
+# RAG_VERIFY_TELEMETRY=1.
+LLM_SUITES=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 15_telemetry 21_prepare 22_ui_ingest 23_llm_split 24_query_only 26_external_ollama)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do
@@ -33430,6 +33447,39 @@ else
 fi
 [ "${#SUITES[@]}" -gt 0 ] || { printf 'No suite matched: %s\n' "$*"; exit 2; }
 
+# A degraded Ollama runner keeps /health ok while every answer is garbage, and
+# then every LLM check fails for reasons unrelated to the code (#119). Ask one
+# question with a known answer first, when a selected suite calls the LLM and
+# LLM work isn't being skipped.
+needs_llm=0
+for suite in "${SUITES[@]}"; do
+  for s in "${LLM_SUITES[@]}"; do
+    [ "$suite" = "$s" ] && needs_llm=1
+  done
+done
+if [ "${RAG_SKIP_SLOW:-0}" != "1" ]; then
+  if [ "$needs_llm" = 1 ]; then
+    if ! sanity=$(cd "$REPO_ROOT" && docker compose exec -T api python - < scripts/verify/llm_sanity.py 2>&1); then
+      printf '\nThe answer LLM is not giving usable answers:\n  %s\n' "$sanity"
+      if [ "${RAG_VERIFY_EXTERNAL_OLLAMA:-0}" = 1 ]; then
+        # External-Ollama mode (#673): the Ollama is the host's own.
+        printf 'Restart the Ollama on this host (README "External Ollama (native)") and run again.\n'
+      else
+        printf 'Restart it and run again:  docker compose restart ollama\n'
+      fi
+      printf '(with the verify environment that scripts/verify/stack.sh up prints)\n\n'
+      exit 2
+    fi
+    printf '\n%s\n' "$sanity"
+  else
+    printf '\nLLM pre-check skipped: no selected suite calls the LLM.\n'
+  fi
+fi
+
+printf '\nBuilding fixtures in %s\n' "$FIX"
+rm -rf "$FIX"; python3 ./fixtures.py "$FIX" >/dev/null
+export RAG_FIXTURES="$FIX"
+
 started=$(python3 -c "import time;print(time.time())")
 declare -a RESULTS
 overall=0
@@ -33437,12 +33487,16 @@ for suite in "${SUITES[@]}"; do
   printf '\n──────────────────────────────────────────────────────────────\n'
   printf '  %s\n' "$suite"
   printf '──────────────────────────────────────────────────────────────\n'
+  suite_started=$SECONDS
   if bash "./$suite.sh"; then
-    RESULTS+=("  ok    $suite")
+    status='ok  '
   else
-    RESULTS+=("  FAIL  $suite")
+    status=FAIL
     overall=1
   fi
+  # Each suite's own time (#1087), as the total: minutes, then two-digit seconds.
+  took=$((SECONDS - suite_started))
+  RESULTS+=("$(printf '  %s  %s  (%dm%02ds)' "$status" "$suite" "$((took / 60))" "$((took % 60))")")
 done
 elapsed=$(python3 -c "import time;print(int(time.time()-$started))")
 
@@ -33674,6 +33728,15 @@ for arg in ${ARGS[@]+"${ARGS[@]}"}; do
       || fail "'all' runs every suite, and only as the one suite name of run --external-ollama."
   fi
 done
+
+# Other rag-docker projects (#608): run warns about them, or with 1 refuses.
+REFUSE_OTHERS="${RAG_VERIFY_REFUSE_OTHER_PROJECTS:-0}"
+if [ "$CMD" = run ]; then
+  case "$REFUSE_OTHERS" in
+    0|1) ;;
+    *) fail "RAG_VERIFY_REFUSE_OTHER_PROJECTS must be 1 (refuse) or 0 (warn), not '$REFUSE_OTHERS'." ;;
+  esac
+fi
 
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
@@ -34296,6 +34359,40 @@ query_only_switch() {
   printf 'the verify project is up in query-only mode with %s\n' "$QO_PACKAGE"
 }
 
+# ── other rag-docker projects (#608) ─────────────────────────────────────────
+# Prints, sorted and once each, the Compose projects other than the verify
+# project with a running container built from a rag-docker checkout: one of
+# the files in its config-files label (comma-separated, as Compose writes it)
+# is named docker-compose.yml and sits in a folder that holds
+# scripts/verify/stack.sh, as a checkout and an offline package do. A failed
+# `docker ps` prints nothing.
+other_projects() {
+  local project files file rest
+  docker ps --filter label=com.docker.compose.project.config_files \
+    --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null \
+    | while IFS=$'\t' read -r project files || [ -n "$project" ]; do
+        [ -n "$project" ] && [ "$project" != "$PROJECT" ] || continue
+        rest="$files,"
+        while [ -n "$rest" ]; do
+          file="${rest%%,*}"
+          rest="${rest#*,}"
+          if [ "${file##*/}" = docker-compose.yml ] && [ -f "${file%/*}/scripts/verify/stack.sh" ]; then
+            printf '%s\n' "$project"
+            break
+          fi
+        done
+      done | sort -u
+}
+# Other projects share Docker's memory with the verify project. Warns about
+# them, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses the run.
+check_other_projects() {
+  local names
+  names=$(other_projects | paste -sd , - | sed 's/,/, /g')
+  [ -n "$names" ] || return 0
+  [ "$REFUSE_OTHERS" != 1 ] || fail "other rag-docker projects are running: $names. They share Docker's memory with the verify project, so an LLM check could fail or time out for that reason, not the code's. Stop each with \`docker compose -p <name> stop\`, or leave RAG_VERIFY_REFUSE_OTHER_PROJECTS unset to run with a warning instead."
+  printf '\nstack.sh: warning: other rag-docker projects are running: %s. They share Docker'"'"'s memory with the verify project, so an LLM check can fail or time out for that reason, not the code'"'"'s. Stop one with `docker compose -p <name> stop`; RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses instead.\n\n' "$names" >&2
+}
+
 # ── up ───────────────────────────────────────────────────────────────────────
 do_up() {
   local i code=000 service state health
@@ -34367,6 +34464,8 @@ case "$CMD" in
   up)
     do_up ;;
   run)
+    # Before anything is built (#608); a refusal leaves nothing to tear down.
+    check_other_projects
     TEARDOWN=1
     do_up
     rc=0
@@ -34387,6 +34486,11 @@ case "$CMD" in
     # Its stdin is /dev/null: a background job keeps the terminal otherwise,
     # and run from one, its first read (docker compose exec -T) would be
     # stopped by SIGTTIN and the run would hang.
+    # The suite ignores TTOU (#213): with `stty tostop` set on the caller's
+    # terminal, its first output there would stop it with SIGTTOU and the run
+    # would hang. The trade-off: the suite can change the caller's terminal
+    # settings without being stopped, which adds little, since it already has
+    # full Docker access on the host.
     # Record signals until the new process group has a registered owner.
     SPAWN_SIGNAL=0
     trap 'SPAWN_SIGNAL=130' INT
@@ -49787,7 +49891,9 @@ _rag_lock_owner_ok() {
   [ ! -L "$lock" ] || return 1
   owner=$(cat "$lock/pid" 2>/dev/null) || return 1
   case "$owner" in ''|*[!0-9]*) return 1 ;; esac
-  # PID 1 is every orphan’s ancestor; it cannot authorize this run.
+  # PID 1 is every orphan’s ancestor and 0 is no process: neither can
+  # authorize this run. An owner longer than 10 digits is refused first, so
+  # `[ -gt ]` never fails with an integer error on a huge value.
   [ "${#owner}" -le 10 ] && [ "$owner" -gt 1 ] || return 1
   pid=$$
   while [ "$steps" -lt 64 ]; do
@@ -50687,6 +50793,15 @@ check "OTel embedded implementation stays synchronized" $?
 # Both distribution scripts in a scratch git repository, docker stubbed (#384).
 python3 "$REPO_ROOT/scripts/tests/test_package_archives.py"
 check "Distribution archives hold only the tracked files of HEAD (#384)" $?
+# Every embedded copy of package-offline.sh and llm_sanity.py (#270).
+python3 "$REPO_ROOT/scripts/tests/test_offline_package_and_llm_sanity.py"
+check "IMPLEMENTATION.md's copies of package-offline.sh and llm_sanity.py match the files (#270)" $?
+# llm_sanity.py's judgement with httpx mocked (#119), in the isolated API image.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_llm_sanity.py)
+check "llm_sanity.py judges replies and reports an unreachable model (#119)" $?
+# all.sh's LLM pre-check gate (#119) and summary times (#1087), docker stubbed.
+python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
+check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
@@ -70370,8 +70485,11 @@ instructions, thousands of characters, or a timeout (#119). Every LLM check
 then fails for reasons that have nothing to do with the code under test.
 
 This asks one question with a known answer and judges only the shape of the
-reply. Exit 0: sensible. Exit 1: degraded. Exit 2: Ollama didn't answer.
+reply: not empty, short, mostly ASCII, no prompt-template fragments, at most a
+few lines, and the word "manager" in it. Exit 0: sensible. Exit 1: degraded.
+Exit 2: Ollama didn't answer.
 """
+import re
 import sys
 
 import httpx
@@ -70382,6 +70500,11 @@ QUESTION = ("Policy: department managers approve overtime. "
             "Question: who approves overtime? Answer in one sentence.")
 TIMEOUT_S = 120
 MAX_CHARS = 600
+MAX_LINES = 3
+# Pieces of a prompt template that a degraded runner echoes (#119: "### Instruction",
+# "# Solution"), or a special token such as <|end|>.
+TEMPLATE = re.compile(r"^\s*#|<\|[^|\n]*\|>", re.M)
+KEYWORD = re.compile(r"\bmanagers?\b", re.I)
 
 try:
     resp = httpx.post(
@@ -70404,7 +70527,12 @@ if len(answer) > MAX_CHARS:
     problems.append(f"{len(answer)} characters for a one-sentence question")
 if answer and printable / len(answer) < 0.9:
     problems.append("mostly non-ASCII text")
-if "manager" not in answer.lower():
+if TEMPLATE.search(answer):
+    problems.append("prompt template fragments")
+lines = [line for line in answer.splitlines() if line.strip()]
+if len(lines) > MAX_LINES:
+    problems.append(f"{len(lines)} lines for a one-sentence question")
+if not KEYWORD.search(answer):
     problems.append("doesn't mention managers")
 
 if problems:
