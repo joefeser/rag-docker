@@ -58404,11 +58404,13 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
     const failure = failed503(FAIL), failureAgain = failed503(FAIL_AGAIN);
     const listed = { status: 200, contentType: 'application/json', body: JSON.stringify({ collections: [info(FIRST), info(SECOND)] }) };
     // Answers GET /api/collections as mode.list says, and the retrieval settings.
+    // While mode.hold is set, the list request is kept in mode.held, unanswered.
     async function stub(s) {
-      const mode = { list: 'pass' };
+      const mode = { list: 'pass', hold: false, held: [] };
       await s.page.setRequestInterception(true);
       s.page.on('request', request => {
         const path = new URL(request.url()).pathname;
+        if (request.method() === 'GET' && path === '/api/collections' && mode.hold) { mode.held.push(request); return; }
         if (request.method() === 'GET' && path === '/api/collections') return request.respond(mode.list === 'fail' ? failure : mode.list === 'fail-again' ? failureAgain : listed);
         if (request.method() === 'GET' && path.startsWith('/api/retrieval/config/')) {
           const name = decodeURIComponent(path.split('/').pop());
@@ -58443,6 +58445,9 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 
     // A fresh page with nothing chosen: a Retry that fails again keeps the alert
     // and its Retry button (#593), and a later Retry selects the first collection.
+    // The "Retry that fails again" check also passes on the UI before #594: it
+    // covers existing behaviour and is no regression test for #593. It fails if
+    // the catch keeps the first reason.
     // No case checks that Gold Standard keeps a collection already chosen before
     // a Retry (#593): its collection is page-local, starts empty and is set only
     // by this list load and by the selector, which has no options while the list
@@ -58492,6 +58497,31 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         r.check('Q&A after Retrieval: a successful Retry keeps the collection chosen on the Retrieval page',
                 !!sel && sel.value === SECOND, JSON.stringify(sel));
         noPageErrors(s, 'Q&A after Retrieval');
+      } finally { await s.ctx.close(); }
+    }
+
+    // A Retry still in flight when the user leaves Q&A and picks a collection on
+    // the Retrieval page must not select the first collection over that choice
+    // (#593): the list load reads the selection when the list arrives.
+    {
+      const s = await session(browser, BASE, 'engineer');
+      try {
+        const mode = await stub(s);
+        mode.list = 'fail';
+        await s.page.goto(BASE + '/qa', { waitUntil: 'networkidle2' }); await sleep(1500);
+        mode.list = 'pass'; mode.hold = true;
+        await clickByText(s.page, 'Retry'); await sleep(500);
+        r.check('Q&A in-flight Retry: the Retry request is held', mode.held.length === 1, `${mode.held.length} held`);
+        mode.hold = false;
+        await chooseFromMenu(s.page, 'tune', 'Retrieval'); await sleep(1500);
+        await setValue(s.page, "() => document.querySelector('select')", SECOND); await sleep(500);
+        for (const h of mode.held) h.respond(listed);
+        await sleep(1000);
+        await clickByText(s.page, 'Q&A'); await sleep(1500);
+        const sel = await selection(s.page, false);
+        r.check('Q&A in-flight Retry: a collection picked on Retrieval meanwhile is not replaced by the first one (#593)',
+                !!sel && sel.value === SECOND, JSON.stringify(sel));
+        noPageErrors(s, 'Q&A in-flight Retry');
       } finally { await s.ctx.close(); }
     }
   }
@@ -58843,7 +58873,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
           await input.uploadFile(small);
           await sleep(300);
           const first = await clickByText(s.page, 'Start Ingest');
-          await sleep(4500);                     // A's first poll has answered completed
+          // A's first poll answers completed; on a timeout the check below reports the page.
+          await s.page.waitForFunction(() => {
+            const text = (document.querySelector('#root')?.innerText || '').replace(/\s+/g, ' ');   // as bodyText reads it
+            return text.includes('Files: 1/1') && text.includes('completed');
+          }, { timeout: 15000 }).catch(() => {});
           const ended = await bodyText(s.page);
           r.check('the job ID stays shown after the job ends',
                   first && uploads(s) === 1 && pollsA(s) >= 1 && ended.includes('Files: 1/1') && ended.includes('completed') &&
@@ -67656,7 +67690,7 @@ if (require.main === module) {
 // Shared fixture for the UI control checks (#400): the real built UI in a fresh
 // browser context, with every /api/ request answered by the check itself. Nothing
 // reaches the backend: an /api/ request with no stub is answered 599 and recorded,
-// and the case fails on it.
+// and the case fails on it. So does a route that throws or gives no answer (#462).
 const { makeReporter, readNav, openMenu, chooseFromMenu } = require('./lib');
 
 const json = (status, body) => ({ status, type: 'application/json', body: JSON.stringify(body) });
@@ -67677,7 +67711,7 @@ function hold() {
 async function openPage(browser, base, { role = 'engineer', routes = {}, path = '/', fastPolls = false, onDialog } = {}) {
   const ctx = await browser.createBrowserContext();
   const page = await ctx.newPage();
-  const errors = [], unstubbed = [], calls = [];
+  const errors = [], unstubbed = [], failedStubs = [], calls = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('dialog', async d => { if (onDialog) await onDialog(d); else await d.dismiss(); });
   // Who is logged in, as the API would say (#25): `role`, or nobody for null. A
@@ -67724,17 +67758,33 @@ async function openPage(browser, base, { role = 'engineer', routes = {}, path = 
       route = key === undefined ? undefined : routes[key];
     }
     if (route === undefined) { unstubbed.push(method + ' ' + url.pathname); return request.respond({ status: 599, contentType: 'text/plain', body: 'unstubbed' }); }
-    const answer = typeof route === 'function' ? await route(call) : route;
-    const a = answer && answer.promise ? await answer.promise : answer;
+    let a;
+    try {
+      const answer = typeof route === 'function' ? await route(call) : route;
+      a = answer && answer.promise ? await answer.promise : answer;
+      if (!a?.status) throw new Error('the route gave no answer');
+    } catch (e) {
+      failedStubs.push(`${method} ${url.pathname}: ${e?.message || e}`);
+      a = { status: 599, type: 'text/plain', body: 'failed stub' };
+    }
     try { await request.respond({ status: a.status, contentType: a.type || 'application/json', body: a.body }); }
     catch { /* the page navigated away while the answer was held */ }
   });
   if (path) await page.goto(base + path, { waitUntil: 'domcontentloaded' });
-  return { ctx, page, errors, unstubbed, calls };
+  return { ctx, page, errors, unstubbed, failedStubs, calls };
 }
 
 const callsTo = (s, method, path) => s.calls.filter(c => c.method === method && c.path === path);
 const text = page => page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').trim());
+
+// Waits until the page has sent at least n requests to a path.
+async function waitCalls(s, method, path, n = 1) {
+  const end = Date.now() + 8000;
+  while (callsTo(s, method, path).length < n) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${n} ${method} ${path}, got ${callsTo(s, method, path).length}; page: ${(await text(s.page)).slice(0, 500)}`);
+    await new Promise(r => setTimeout(r, 20));
+  }
+}
 
 async function waitFor(page, fn, why, ...args) {
   try { await page.waitForFunction(fn, { timeout: 8000 }, ...args); }
@@ -67784,7 +67834,8 @@ async function waitPath(page, want) {
 }
 
 // Runs each { name, opts, run(session) } in its own page. A case fails on a thrown
-// error, a React page error or an /api/ request it did not stub.
+// error, a React page error, an /api/ request it did not stub or a stub that
+// failed; a failed stub's reason comes first, since it is the cause.
 async function runCases(browser, base, reporter, section, cases) {
   reporter.section(section);
   for (const c of cases) {
@@ -67794,16 +67845,18 @@ async function runCases(browser, base, reporter, section, cases) {
       await c.run(s);
       if (s.errors.length) throw new Error('page errors: ' + s.errors.join(' | '));
       if (s.unstubbed.length) throw new Error('unstubbed API calls: ' + s.unstubbed.join(', '));
+      if (s.failedStubs.length) throw new Error('the case passed otherwise');
       reporter.check(c.name, true);
     } catch (e) {
-      reporter.check(c.name, false, String(e.message || e).slice(0, 700));
+      const stubs = s?.failedStubs.length ? `failed stubs: ${s.failedStubs.join(', ')}; ` : '';
+      reporter.check(c.name, false, (stubs + String(e.message || e)).slice(0, 700));
     } finally {
       if (s) await s.ctx.close().catch(() => {});
     }
   }
 }
 
-module.exports = { json, apiError, html, hold, openPage, callsTo, text, waitFor, waitText, click, press, fill, fillNth, forms, buttonState, nav, readNav, openMenu, chooseFromMenu, path, waitPath, runCases, makeReporter };
+module.exports = { json, apiError, html, hold, openPage, callsTo, waitCalls, text, waitFor, waitText, click, press, fill, fillNth, forms, buttonState, nav, readNav, openMenu, chooseFromMenu, path, waitPath, runCases, makeReporter };
 ```
 
 ### scripts/verify/browser/ui_controls.js
@@ -67855,8 +67908,13 @@ const selected = (page, i) => page.evaluate(n => document.querySelectorAll('sele
 const modalOpen = page => page.evaluate(() => !!document.querySelector('.fixed.inset-0'));
 const waitSelected = (page, i, why) => waitFor(page, n => !!document.querySelectorAll('select')[n]?.value, why || 'the collection select to be filled', i);
 
+// The folders tempFiles made. They go after each section, not after uploadFile:
+// the browser reads a file only when its form is sent.
+const tempDirs = [];
+const removeTempDirs = () => tempDirs.splice(0).forEach(d => fs.rmSync(d, { recursive: true, force: true }));
 function tempFiles(names) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfyui-'));
+  tempDirs.push(dir);
   return names.map(n => { const f = path.join(dir, n); fs.writeFileSync(f, 'inert test file\n'); return f; });
 }
 async function queueFiles(page, names) {
@@ -69588,7 +69646,9 @@ function groupsCases() {
 
 async function runUiControlTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
-  const run = (section, cases) => S.runCases(browser, baseUrl, reporter, section, cases);
+  const run = async (section, cases) => {
+    try { await S.runCases(browser, baseUrl, reporter, section, cases); } finally { removeTempDirs(); }
+  };
   await run('Collections table and create modal (#400)', collectionsCases());
   await run('Import queue, sliders and "+ New" modal (#400)', importCases());
   await run('Navigation, roles and redirects (#400); the API enforces the roles (#25)', navigationCases());
@@ -69626,7 +69686,7 @@ if (require.main === module) (async () => {
 // failure labels are checked by transfer_page.js (#382) and not repeated here.
 const assert = require('node:assert/strict');
 const S = require('./stub');
-const { json, apiError, html, hold, callsTo, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
+const { json, apiError, html, hold, callsTo, waitCalls, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
 
 const A = 'VfyUiA', B = 'VfyUiB';
 const DOT = '\u00b7', DASH = '\u2014', ELLIPSIS = '\u2026', ARROW = '\u2192';
@@ -69740,15 +69800,16 @@ function goldCases() {
       let dialogs = 0;
       s.page.on('dialog', d => { dialogs++; assert.match(d.message(), /Start a new session\?/); });
       confirmAnswer = false;
+      // press returns once the dialog is answered and the click handler is done.
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
       assert.equal(dialogs, 1);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 0);
       confirmAnswer = true;
+      const lists = callsTo(s, 'GET', '/api/goldstandard/sessions').length;
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/goldstandard/generate');
+      // The page reads the session list again once the POST is answered.
+      await waitCalls(s, 'GET', '/api/goldstandard/sessions', lists + 1);
       assert.equal(dialogs, 2);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 1);
     } },
@@ -69811,6 +69872,10 @@ function goldCases() {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, true);
     } },
+    { name: 'Export Approved is enabled when the only reviewed pair is edited', open: review({}, [pair('p1', 'pending'), pair('p3', 'edited')]), async run(s) {
+      await loadSession(s.page);
+      assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
+    } },
     { name: 'Export Approved is enabled when a pair is approved', open: review(), async run(s) {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
@@ -69832,15 +69897,16 @@ function transferCases() {
   const xfer = (routes = {}) => ({ role: 'developer', path: '/transfer', fastPolls: true, routes: common(routes) });
   const pkgs = { 'GET /api/packages': json(200, { packages: PACKAGES }) };
   return [
-    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer(), async run(s) {
+    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer({
+        // A different fidelity for each, so the text shows whose answer arrived.
+        'GET /api/tune/*': call => { const name = call.path.split('/').pop(); return json(200, tune(name, name === B ? 'metadata-only' : 'with-sources')); } }), async run(s) {
       await waitSelected(s.page, 0);
       assert.deepEqual(await optionTexts(s.page, 0), [`${A} (12 chunks)`, `${B} (0 chunks)`]);
       assert.equal(await s.page.evaluate(() => document.querySelector('select').value), A);
-      await waitFor(s.page, () => true, 'a tick');
+      await waitText(s.page, 'Fidelity: with-sources');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + A).length, 1);
       await fillNth(s.page, 'select', 0, B);
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 200));
+      await waitText(s.page, 'Fidelity: metadata-only');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + B).length, 1);
     } },
     (() => {
@@ -69864,9 +69930,7 @@ function transferCases() {
       await waitText(s.page, 'Done.');
       await s.page.click('input[type=checkbox]');
       await press(s.page, 'Export');
-      await waitFor(s.page, () => true, 'a tick');
-      await waitFor(s.page, () => window.__forms !== undefined, 'page');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/export', 2);
       const posts = callsTo(s, 'POST', '/api/export');
       assert.deepEqual(posts.map(c => c.body), [{ collection: A, include_models: false, encryption: 'key' }, { collection: A, include_models: true, encryption: 'key' }]);
     } },
@@ -69994,6 +70058,24 @@ function healthCases() {
   ];
 }
 
+// -- The shared stub ---------------------------------------------------------
+// runCases must fail a case whose route throws or gives no answer, and say why.
+function stubFailureCase(browser, base) {
+  const help = route => ({ role: 'developer', path: '/help/transfer', routes: common(route ? { 'GET /api/help/transfer': route } : {}) });
+  const shown = s => waitText(s.page, 'Could not load the help content');
+  return { name: 'A route that throws or gives no answer fails its case and names the reason', open: help(), async run() {
+    const seen = [];
+    await S.runCases(browser, base, { section() {}, check: (name, ok, detail = '') => seen.push({ name, ok, detail }) }, '', [
+      { name: 'throws', open: help(() => { throw new Error('Synthetic stub error.'); }), run: shown },
+      { name: 'no answer', open: help(() => undefined), async run(s) { await shown(s); throw new Error('Synthetic case error.'); } },
+    ]);
+    assert.deepEqual(seen, [
+      { name: 'throws', ok: false, detail: 'failed stubs: GET /api/help/transfer: Synthetic stub error.; the case passed otherwise' },
+      { name: 'no answer', ok: false, detail: 'failed stubs: GET /api/help/transfer: the route gave no answer; Synthetic case error.' },
+    ]);
+  } };
+}
+
 async function runUiPageTests(browser, base, reporter) {
   const run = (section, cases) => S.runCases(browser, base, reporter, section, cases);
   await run('Gold Standard generate and review actions (#400)', goldCases());
@@ -70001,6 +70083,7 @@ async function runUiPageTests(browser, base, reporter) {
   await run('Transfer package list and import (#400)', packageCases());
   await run('Help page error state and cross-links (#400)', helpCases());
   await run('Health latency stat row, chart and empty state (#400)', healthCases());
+  await run('The shared stub reports a route that fails (#462)', [stubFailureCase(browser, base)]);
 }
 
 module.exports = { runUiPageTests };
