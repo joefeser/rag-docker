@@ -313,12 +313,12 @@ class ExportJobStatusResponse(BaseModel):
     # it is still in ./exports (it is deleted by its own full download).
     key_filename: Optional[str] = None
     key_on_server: bool = False
-
     error_code: Optional[str] = None
     error_detail: Optional[dict] = None
     # When the package expires (UTC, #677): set for a completed export whose
     # package is still recorded, null once it is downloaded or swept.
     expires_at: Optional[str] = None
+
 
 class ImportRequest(BaseModel):
     filename: str
