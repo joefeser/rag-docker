@@ -24,13 +24,13 @@ open http://localhost:8080
 ```
 
 On first run Docker pulls ~3.8 GB of base images, builds the api and ui images,
-then Ollama downloads `phi3.5` (2.2 GB) and `nomic-embed-text` (274 MB) — roughly
+then Ollama downloads `llama3.1:8b` (4.9 GB) and `nomic-embed-text` (274 MB) — roughly
 10–20 minutes in total, almost entirely network-bound. Subsequent starts are
 immediate because the images are built and the models are cached in the
 `ollama_models` Docker volume.
 
 **Docker must be allocated 12 GB of memory and 2 GB of swap** (Settings →
-Resources); on a 16 GB Mac that is the practical ceiling, leaving macOS about 4 GB. phi3.5 is ~6 GB resident; below that it is evicted and reloaded between
+Resources); on a 16 GB Mac that is the practical ceiling, leaving macOS about 4 GB. llama3.1:8b is ~6 GB resident; below that it is evicted and reloaded between
 calls and queries time out. `curl -b ~/.rag-session http://localhost:8080/api/health/details`
 (a Developer or AI Engineer login) reports the allocated figure against the recommendation.
 
@@ -60760,7 +60760,7 @@ echo "No internet on the target? Use: bash package-offline.sh"
 
 ### package-offline.sh
 
-Self-contained bundle (~4.6 GB) for an air-gapped target: source plus
+Self-contained bundle (~7.7 GB) for an air-gapped target: source plus
 `docker save` of all five images and the backup scripts' age image (#852) plus
 the Ollama model weights.
 
