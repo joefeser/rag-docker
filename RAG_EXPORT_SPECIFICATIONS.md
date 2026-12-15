@@ -627,7 +627,7 @@ Checks run in this order and stop at the first failure:
 
 | # | Check | On failure |
 |---|---|---|
-| 1 | File exists and is a readable `.tar.gz`; for a `.tar.gz.age` package, it has a valid age passphrase header and decrypts with the passphrase (§4.6) | `PACKAGE_UNREADABLE`; `DECRYPT_FAILED` for a wrong passphrase, damaged or truncated encrypted data, or a work factor above 20; `PACKAGE_TOO_MANY_MEMBERS` or `PACKAGE_TOO_LARGE` over the extraction caps below (#317) |
+| 1 | File exists and is a readable `.tar.gz`; for a `.tar.gz.age` package, it has a valid age header and decrypts with its secret: the key file for a key package (one `X25519` stanza, the default) or the passphrase for a passphrase package (one `scrypt` stanza) (§4.6) | `PACKAGE_UNREADABLE`; `DECRYPT_FAILED` for a wrong key or passphrase, damaged or truncated encrypted data, or a work factor above 20; `PACKAGE_TOO_MANY_MEMBERS` or `PACKAGE_TOO_LARGE` over the extraction caps below (#317) |
 | 2 | `manifest.json` present, `package_format` understood | `PACKAGE_FORMAT_UNSUPPORTED` |
 | 3 | Every `files` key is a normalised relative path inside the package, and every `files` digest matches | `PACKAGE_CORRUPT`, naming the file (`manifest.json` for a key outside the package) |
 | 3a | Retained-source index names only valid digest identities and matching regular blobs; every chunk's `source_sha256` is `null` or a digest of that index (#509) | `PACKAGE_CORRUPT`, naming `sources/index.json`, or `chunks.jsonl` and the line for a chunk's digest |

@@ -24,13 +24,13 @@ open http://localhost:8080
 ```
 
 On first run Docker pulls ~3.8 GB of base images, builds the api and ui images,
-then Ollama downloads `phi3.5` (2.2 GB) and `nomic-embed-text` (274 MB) — roughly
+then Ollama downloads `llama3.1:8b` (4.9 GB) and `nomic-embed-text` (274 MB) — roughly
 10–20 minutes in total, almost entirely network-bound. Subsequent starts are
 immediate because the images are built and the models are cached in the
 `ollama_models` Docker volume.
 
 **Docker must be allocated 12 GB of memory and 2 GB of swap** (Settings →
-Resources); on a 16 GB Mac that is the practical ceiling, leaving macOS about 4 GB. phi3.5 is ~6 GB resident; below that it is evicted and reloaded between
+Resources); on a 16 GB Mac that is the practical ceiling, leaving macOS about 4 GB. llama3.1:8b is ~6 GB resident; below that it is evicted and reloaded between
 calls and queries time out. `curl -b ~/.rag-session http://localhost:8080/api/health/details`
 (a Developer or AI Engineer login) reports the allocated figure against the recommendation.
 
@@ -31767,6 +31767,21 @@ VM. With 12 GB allocated, both fit while one LLM is loaded; when both stacks
 answer LLM questions at once, each loads its own model (about 3 GB), so
 expect slower answers or a reload rather than a failure.
 
+**Other rag-docker projects (#608).** `stack.sh run` checks once, after the
+verify lock and before anything is built, for other Compose projects of
+rag-docker that are running: a running container counts when its
+`com.docker.compose.project.config_files` label lists a `docker-compose.yml`
+whose folder holds `scripts/verify/stack.sh` (a checkout or an offline
+package). The verify project `rag-verify` never counts. They share Docker's
+memory with the verify project, so an LLM check can fail or time out for that
+reason. By default `run` names them in a warning, with the command to stop one
+(`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
+live `rag-docker` stack runs beside the verify project. With
+`RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
+anything is built or removed; with any value other than `0` or `1`, `run`
+exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
+failed `docker ps`, means nothing is seen. `up` doesn't check.
+
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
@@ -32474,7 +32489,7 @@ sent, and nothing run, created or saved; a collection Weaviate reports missing i
 `COLLECTION_NOT_FOUND` there, and one it reports present is still 409 `COLLECTION_EXISTS` at
 create (#366).
 Each of those 503s, the tune ones included, is also checked over HTTP through the app, so
-the JSON 503 reaches the client (#369), also the tune starts' re-chunk check one (#409).
+the JSON 503 reaches the client (#369), and so does the 503 from the tune starts' re-chunk coverage check (#409).
 Weaviate and sessions are mocked.
 `02_ingest.sh` runs it in the API container, then, through the proxy, ingests a file twice
 (one chunk set, `chunks_replaced`), a changed version (only its text remains, one digest
@@ -32653,6 +32668,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `overlap_chunks.py` | helper for suite08; asserts nonempty text/windows, exact coverage/overlap, tail bounds, and a file over the output limits stored as parts inside them (#621) |
 | `../tests/test_overlap_chunks.py` | controlled overlap-window, per-file limit, ingest-worker and tuning-budget (parts, #621) regressions and the `IMPLEMENTATION.md` mirror check, registered by suite08 (#340) |
 | `04_goldstandard.sh` | §10.3 — generation, the 409 and 422 guards, review 404 codes and empty-edit refusal (#381), export schema, export name refusals (#370) |
+| `../tests/test_session_persistence.py` | host-side: the `IMPLEMENTATION.md` copies of the files it names (the session-persistence sources, `04_goldstandard.sh`, `12_persistence.sh`, this README and others) match them, registered by `12_persistence.sh` (#267) |
 | `../tests/test_goldstandard_review.py` | controlled PATCH/regenerate 404 codes for unknown sessions and pairs, and the empty-edit refusal (#381), registered by `04_goldstandard.sh` outside the slow gate |
 | `../tests/test_goldstandard_exports.py` | controlled gold-standard export folder, name rule, overwrite and refusal regressions (#370), exports-folder refusal and replace-not-follow write (#402), registered by `10_validity.sh` |
 | `../tests/test_session_validity.py` | controlled retained-session validity, historical export guard, durable pre-replacement stale markers, their rollback on abort and the real tuning abort branch (#93, #275), registered by `10_validity.sh` |
@@ -32743,6 +32759,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | Variable | Default | Effect |
 |---|---|---|
 | `RAG_VERIFY_PORT` | `8081` | `stack.sh`: the verify project's host port; 8080 is refused |
+| `RAG_VERIFY_REFUSE_OTHER_PROJECTS` | `0` | `stack.sh run`: `1` refuses to start while another rag-docker Compose project is running; `0` warns and runs (#608) |
 | `RAG_EXPECTED_PROXY_PORT` | `8080` | expected resolved/live proxy host port; `stack.sh` sets it to the verify port |
 | `RAG_API` | `http://localhost:8080/api` | where the API is; `stack.sh` sets it to the verify project. Port 8080, the default, is refused as the live stack unless `RAG_VERIFY_LIVE=1` |
 | `RAG_EXPORTS_DIR` | `<checkout>/exports` | the host folder behind the API's `/app/exports`; `stack.sh` sets it to the verify project's own folder |
@@ -33713,6 +33730,15 @@ for arg in ${ARGS[@]+"${ARGS[@]}"}; do
   fi
 done
 
+# Other rag-docker projects (#608): run warns about them, or with 1 refuses.
+REFUSE_OTHERS="${RAG_VERIFY_REFUSE_OTHER_PROJECTS:-0}"
+if [ "$CMD" = run ]; then
+  case "$REFUSE_OTHERS" in
+    0|1) ;;
+    *) fail "RAG_VERIFY_REFUSE_OTHER_PROJECTS must be 1 (refuse) or 0 (warn), not '$REFUSE_OTHERS'." ;;
+  esac
+fi
+
 PORT="${RAG_VERIFY_PORT:-8081}"
 case "$PORT" in
   ''|*[!0-9]*) fail "RAG_VERIFY_PORT must be a port number, not '$PORT'." ;;
@@ -34334,6 +34360,40 @@ query_only_switch() {
   printf 'the verify project is up in query-only mode with %s\n' "$QO_PACKAGE"
 }
 
+# ── other rag-docker projects (#608) ─────────────────────────────────────────
+# Prints, sorted and once each, the Compose projects other than the verify
+# project with a running container built from a rag-docker checkout: one of
+# the files in its config-files label (comma-separated, as Compose writes it)
+# is named docker-compose.yml and sits in a folder that holds
+# scripts/verify/stack.sh, as a checkout and an offline package do. A failed
+# `docker ps` prints nothing.
+other_projects() {
+  local project files file rest
+  docker ps --filter label=com.docker.compose.project.config_files \
+    --format '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null \
+    | while IFS=$'\t' read -r project files || [ -n "$project" ]; do
+        [ -n "$project" ] && [ "$project" != "$PROJECT" ] || continue
+        rest="$files,"
+        while [ -n "$rest" ]; do
+          file="${rest%%,*}"
+          rest="${rest#*,}"
+          if [ "${file##*/}" = docker-compose.yml ] && [ -f "${file%/*}/scripts/verify/stack.sh" ]; then
+            printf '%s\n' "$project"
+            break
+          fi
+        done
+      done | sort -u
+}
+# Other projects share Docker's memory with the verify project. Warns about
+# them, or with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses the run.
+check_other_projects() {
+  local names
+  names=$(other_projects | paste -sd , - | sed 's/,/, /g')
+  [ -n "$names" ] || return 0
+  [ "$REFUSE_OTHERS" != 1 ] || fail "other rag-docker projects are running: $names. They share Docker's memory with the verify project, so an LLM check could fail or time out for that reason, not the code's. Stop each with \`docker compose -p <name> stop\`, or leave RAG_VERIFY_REFUSE_OTHER_PROJECTS unset to run with a warning instead."
+  printf '\nstack.sh: warning: other rag-docker projects are running: %s. They share Docker'"'"'s memory with the verify project, so an LLM check can fail or time out for that reason, not the code'"'"'s. Stop one with `docker compose -p <name> stop`; RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 refuses instead.\n\n' "$names" >&2
+}
+
 # ── up ───────────────────────────────────────────────────────────────────────
 do_up() {
   local i code=000 service state health
@@ -34405,6 +34465,8 @@ case "$CMD" in
   up)
     do_up ;;
   run)
+    # Before anything is built (#608); a refusal leaves nothing to tear down.
+    check_other_projects
     TEARDOWN=1
     do_up
     rc=0
@@ -34425,6 +34487,11 @@ case "$CMD" in
     # Its stdin is /dev/null: a background job keeps the terminal otherwise,
     # and run from one, its first read (docker compose exec -T) would be
     # stopped by SIGTTIN and the run would hang.
+    # The suite ignores TTOU (#213): with `stty tostop` set on the caller's
+    # terminal, its first output there would stop it with SIGTTOU and the run
+    # would hang. The trade-off: the suite can change the caller's terminal
+    # settings without being stopped, which adds little, since it already has
+    # full Docker access on the host.
     # Record signals until the new process group has a registered owner.
     SPAWN_SIGNAL=0
     trap 'SPAWN_SIGNAL=130' INT
@@ -49825,7 +49892,9 @@ _rag_lock_owner_ok() {
   [ ! -L "$lock" ] || return 1
   owner=$(cat "$lock/pid" 2>/dev/null) || return 1
   case "$owner" in ''|*[!0-9]*) return 1 ;; esac
-  # PID 1 is every orphan’s ancestor; it cannot authorize this run.
+  # PID 1 is every orphan’s ancestor and 0 is no process: neither can
+  # authorize this run. An owner longer than 10 digits is refused first, so
+  # `[ -gt ]` never fails with an integer error on a huge value.
   [ "${#owner}" -le 10 ] && [ "$owner" -gt 1 ] || return 1
   pid=$$
   while [ "$steps" -lt 64 ]; do
@@ -51579,6 +51648,9 @@ ingest() {
   local args=() f
   for f in "$@"; do args+=(-F "files=@$f"); done
   local http_status curl_status
+  # curl -o leaves an old file in place when the upload fails, and the failure
+  # path below leaves {}, so no later check reads a previous job's record (#268).
+  rm -f /tmp/vfy_job.json
   http_status=$(curl -s -m 600 -o /tmp/vfy_job.json -w '%{http_code}' -X POST "$API/ingest/upload" \
     -F "collection=$collection" -F "strategy=$strategy" -F "chunk_size=$size" \
     -F "chunk_overlap=60" -F "min_chunk_size=$minsize" "${args[@]}")
@@ -51586,8 +51658,9 @@ ingest() {
   local job; job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_job.json'))['job_id'])" 2>/dev/null)
   if [ "$curl_status" -ne 0 ] || [[ "$http_status" != 2?? ]] || [ -z "$job" ]; then
     printf 'Upload failed: curl exit=%s HTTP=%s; response body follows:\n' "$curl_status" "$http_status" >&2
-    cat /tmp/vfy_job.json >&2
+    cat /tmp/vfy_job.json >&2 2>/dev/null
     printf '\n' >&2
+    printf '{}' > /tmp/vfy_job.json
     return 1
   fi
   wait_for_job "/ingest/job/$job" 900 >/dev/null
@@ -52727,6 +52800,7 @@ check "the ingest job still completes" $? \
 import json
 try: j=json.load(open('/tmp/vfy_busy_job.json'))
 except Exception: print('job record unreadable'); raise SystemExit
+if not isinstance(j, dict): print('job record is not an object: %s' % ' '.join(open('/tmp/vfy_busy_job.json').read().split())[:300]); raise SystemExit
 print('files_failed=%s errors=%s' % (j.get('files_failed'), json.dumps(j.get('errors'))[:300]))")"
 code=$(curl -s -m 120 -o /dev/null -w '%{http_code}' -X DELETE "$API/collections/$DC?confirm=true")
 check_eq "DELETE after the job completes succeeds" "$code" "200"
@@ -53234,8 +53308,13 @@ curl -s -m 600 -X POST "$API/ingest/upload" -F "collection=$C" -F "strategy=fixe
 job=$(python3 -c "import json;print(json.load(open('/tmp/vfy_q.json'))['job_id'])")
 wait_for_job "/ingest/job/$job" 900 >/dev/null
 
-ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json
-  api_post "/query" "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.json
+ask() {  # ask <mode> <format> <citations> -> writes /tmp/vfy_ans.json, and its HTTP status to /tmp/vfy_ans.code
+  # curl -o leaves an old file in place when a request fails, so no old answer
+  # or status is read after one (#595).
+  _rag_require_lock_owner
+  rm -f /tmp/vfy_ans.json /tmp/vfy_ans.code
+  curl -s -m 600 -o /tmp/vfy_ans.json -w '%{http_code}' -X POST "$API/query" -H 'Content-Type: application/json' \
+    -d "{\"question\":\"who approves overtime?\",\"collection\":\"$C\",\"retrieval_mode\":\"$1\",\"top_k\":3,\"alpha\":0.5,\"include_citations\":$3,\"response_format\":\"$2\"}" > /tmp/vfy_ans.code
 }
 
 if [ "$SKIP_SLOW" = "1" ]; then
@@ -53305,6 +53384,10 @@ try:
     raw = open("/tmp/vfy_ans.json", "rb").read()
 except OSError:
     raw = b""
+try:
+    code = open("/tmp/vfy_ans.code").read().strip() or "none"
+except OSError:
+    code = "none"
 body = " ".join(raw.decode("utf-8", "replace").split())[:150]
 try:
     answer = json.loads(raw).get("answer")
@@ -53312,8 +53395,10 @@ except (ValueError, AttributeError):
     answer = None
 if isinstance(answer, str) and answer.strip():
     print(len(answer))
+elif body:
+    print("error: HTTP %s: %s" % (code, body))
 else:
-    print("error: " + (body or "no response (curl exit %s)" % sys.argv[1]))
+    print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
 trials="${RAG_FORMAT_TRIALS:-3}"
@@ -53693,6 +53778,8 @@ bindings=$(cd ../.. && docker compose port proxy 80) || exit 2
 python3 ./compose_target.py "$API" "$bindings" || exit 2
 require_stack
 section "Durable evaluation session updates"
+python3 ../tests/test_session_persistence.py
+check "the embedded session-persistence sources match their IMPLEMENTATION.md copies (#267)" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_API_DIR=/app api python - < scripts/verify/session_persistence_cases.py)
 check "owned persistence failure, concurrency and interruption regressions" $?
 (cd ../.. && docker compose exec -T -e RAG_TEST_PREFIX="$PREFIX" api python - < scripts/verify/session_persistence.py)
@@ -54062,11 +54149,11 @@ code=$(curl -s -o /dev/null -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
 check_eq "a status-only change is accepted" "$code" "200"
-code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
+code=$(curl -s -o /tmp/vfy_gs422.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/$PID" -H 'Content-Type: application/json' \
   -d '{"status":"edited","question":""}')
 check_eq "an empty question is refused with 422 INVALID_PARAMETER" \
-  "$code $(jfield "['error']['code']" < /tmp/vfy_gs404.json)" "422 INVALID_PARAMETER"
+  "$code $(jfield "['error']['code']" < /tmp/vfy_gs422.json)" "422 INVALID_PARAMETER"
 code=$(curl -s -o /tmp/vfy_gs404.json -m 120 -w '%{http_code}' -X PATCH \
   "$API/goldstandard/session/$SID/pair/p_unknown" -H 'Content-Type: application/json' \
   -d '{"status":"approved"}')
@@ -60704,7 +60791,7 @@ echo "No internet on the target? Use: bash package-offline.sh"
 
 ### package-offline.sh
 
-Self-contained bundle (~4.6 GB) for an air-gapped target: source plus
+Self-contained bundle (~7.7 GB) for an air-gapped target: source plus
 `docker save` of all five images and the backup scripts' age image (#852) plus
 the Ollama model weights.
 
