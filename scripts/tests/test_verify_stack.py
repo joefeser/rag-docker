@@ -1887,6 +1887,10 @@ class StackRunTeardownTests(unittest.TestCase):
         self.assert_torn_down_after_up(box)
 
     def test_interrupt_tears_down(self):
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+            # #1103: a background job of a non-interactive shell starts with
+            # SIGINT ignored, and bash can't trap a signal ignored on entry.
+            self.skipTest('SIGINT is ignored in this process (a background job), so bash cannot trap it')
         box = Sandbox(self)
         marker = box.root / 'all-started'
         checkout = self.checkout(box, f'touch "{marker}"\nsleep 30\nexit 0\n')
