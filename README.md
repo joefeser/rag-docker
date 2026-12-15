@@ -1507,6 +1507,13 @@ Run `docker compose down -v` to delete all volumes and start fresh. Updating kee
 
 **What is backed up.** Every named volume except `ollama_models`, which holds only models the stack downloads again: `weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data`, and `lan_certs` if you have used LAN mode. A volume that doesn't exist is skipped, with a message.
 
+**What isn't backed up.** Copy these yourself: a rebuild on a new computer needs them.
+
+- `.env`, your settings. It can hold secrets, so keep the copy as safe as the keys.
+- Your own certificate and key in `proxy/certs/`, if you put them there.
+- Your edits to `docker-compose.yml`, or your `docker-compose.override.yml`.
+- `./exports/`, if you want to keep the export packages in it.
+
 ### Making a backup
 
 ```bash
@@ -1515,16 +1522,21 @@ scripts/backup.sh
 
 The script:
 
-1. finds the volume prefix: the compose project name, usually the folder name (`rag-docker`, so the volumes are `rag-docker_weaviate_data` and so on). If no volume has that prefix, it stops and lists the prefixes that have rag-docker volumes; pass the right one with `--prefix <name>`;
+1. finds the volume prefix: the project name Docker Compose uses in this folder. It is usually the folder name (`rag-docker`, so the volumes are `rag-docker_weaviate_data` and so on), unless a `name:` in a compose file or `COMPOSE_PROJECT_NAME` sets another. If Compose can't say, for example because of a mistake in `.env`, the script stops and asks for `--prefix <name>`; `docker compose config -q` shows the mistake. If no volume has that prefix, it stops and lists the prefixes that have rag-docker volumes; pass the right one with `--prefix <name>`;
 2. lists each volume it found with the number of files and folders in it (`(empty)` for an empty one: if a volume should hold data, the prefix is wrong) and asks you to confirm;
 3. stops the stack's running containers. It never removes a container or a volume;
 4. writes each volume to `<volume>-<timestamp>.tgz.age` in a new folder, `~/rag-docker-backups/<prefix>-<timestamp>/`, encrypted with [age](https://age-encryption.org) to **a new key pair for that volume alone**. The secret key goes in `<volume>-<timestamp>.key` beside it. Nothing unencrypted is written: tar and age run in a container, and only the encrypted stream reaches the disk. Each archive is decrypted and read back once before the script counts it as done;
-5. leaves the stack stopped and prints the command to start it again (`docker compose up -d`, or with the two `-f` options in LAN mode).
+5. leaves the stack stopped and prints the command to start it again, with the same `-f` files it was started with. If it can't tell which files those were, it says so and gives examples: use the `-f` files you started the stack with. With `--restart` it starts the stack again itself.
 
 Options:
 
 - `--dir <folder>` puts the backup folder somewhere else, for example an external disk. A folder inside the `rag-docker` checkout is refused, except under its `backups/` folder, which git ignores.
-- `--prefix <name> --yes` runs without asking, for a scheduled backup. `--yes` works only with `--prefix`, so a detected prefix is always confirmed.
+- `--restart` starts the services it stopped again after the backup, also when the backup fails or is interrupted. A service that was already stopped stays stopped, unless one of the others needs it. The script checks first that it can start them again, and otherwise stops before it changes anything. After a switch of modes (another set of `-f` files) it can refuse because some containers still carry the old files: start the stack once with its `-f` files and `up -d --force-recreate`.
+- `--prefix <name> --yes` runs without asking, for a scheduled backup. `--yes` works only with `--prefix`, so a detected prefix is always confirmed. **Add `--restart`, or the stack stays stopped until you start it.** For example, this crontab line makes a backup every night at 3:00 (set the folder and the project name, and the `PATH` that finds your `docker`):
+
+  ```
+  0 3 * * * cd /path/to/rag-docker && PATH=/usr/local/bin:/usr/bin:/bin scripts/backup.sh --prefix rag-docker --yes --restart >> "$HOME/rag-docker-backup.log" 2>&1
+  ```
 
 The backup folder is created readable by you only (mode 0700), and every file in it 0600.
 
@@ -1534,11 +1546,38 @@ The backup folder is created readable by you only (mode 0700), and every file in
 
 ### Restoring
 
-Give each archive followed by its own key file:
+First list the archives in the backup folder, so you restore all of them:
 
 ```bash
-scripts/restore.sh ~/rag-docker-backups/rag-docker-20261120T153000Z/weaviate_data-20261120T153000Z.tgz.age /path/to/weaviate_data-20261120T153000Z.key ~/rag-docker-backups/rag-docker-20261120T153000Z/auth_data-20261120T153000Z.tgz.age /path/to/auth_data-20261120T153000Z.key
+ls ~/rag-docker-backups/rag-docker-20261120T153000Z
 ```
+
+Then give each archive followed by its own key file. This restores the five volumes every install has. Set `T` to the backup's timestamp, `B` to its folder and `K` to the folder where you keep the keys:
+
+```bash
+T=20261120T153000Z
+B=~/rag-docker-backups/rag-docker-$T
+K=/path/to/keys
+scripts/restore.sh \
+  "$B/weaviate_data-$T.tgz.age" "$K/weaviate_data-$T.key" \
+  "$B/ingest_uploads-$T.tgz.age" "$K/ingest_uploads-$T.key" \
+  "$B/rag_sources-$T.tgz.age" "$K/rag_sources-$T.key" \
+  "$B/rag_preparation-$T.tgz.age" "$K/rag_preparation-$T.key" \
+  "$B/auth_data-$T.tgz.age" "$K/auth_data-$T.key"
+```
+
+If the backup has a `lan_certs` archive (LAN mode), add it and its key the same way.
+
+**A volume you leave out is not restored.** It keeps what it holds now, and on a new machine it stays empty. What you would be missing:
+
+| Left out | What is missing |
+|---|---|
+| `weaviate_data` | The search index and all ingested chunks |
+| `ingest_uploads` | Ingest configs, gold standard sessions, metrics and the audit log |
+| `rag_sources` | The original documents you uploaded |
+| `rag_preparation` | Documents uploaded on **Data → Prepare** and their prepared parts |
+| `auth_data` | Accounts, passwords, sessions and two-step verification |
+| `lan_certs` | The LAN certificate and key |
 
 Each archive restores the volume its name starts with. The script first decrypts every archive with its key and reads it to the end. A missing key file, a wrong key, or a damaged or incomplete archive stops it there, with `Nothing was stopped, emptied or restored.` Only then does it list the volumes that will be **emptied and replaced**, ask you to confirm (or take `--prefix <name> --yes`), stop the stack's running containers, and restore each volume, decrypting as it reads. What changed in those volumes since the backup is lost. Each archive is first extracted into a staging folder inside its volume, and the volume's old contents are replaced only once that has succeeded, so a restore whose extraction fails (a full disk, an archive changed since the check) stops at that volume and leaves it unchanged. That needs free Docker disk space for the volume's old and restored contents together. Volumes restored before it stay restored. The archives are unchanged, so fix the cause and run it again. A restore that is interrupted (Ctrl-C, a killed container) can leave a hidden `.rag-docker-restore.*` folder in the volume: backups skip it, and the next restore removes it.
 
@@ -2188,11 +2227,19 @@ cd ui && npm install --package-lock-only
 
 Commit the resulting lockfile — it is what makes UI builds reproducible.
 
-**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 and later (the pinned 1.40.2 too) store Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it:
+**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 and later (the pinned 1.40.2 too) store Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it.
+
+Resetting deletes the vector index, so make a backup first with `scripts/backup.sh` ([Backing up and restoring](#backing-up-and-restoring)). Then find the volume's real name: it is the project name, then `_weaviate_data`. This prints the project name (and only that: the full output of `docker compose config` can show secrets from `.env`):
+
+```bash
+docker compose config | grep '^name:'
+```
+
+Put that name in place of `<name>`. If you start the stack with `-f` files (LAN mode, for example), give the same ones to each `docker compose` command here:
 
 ```bash
 docker compose down
-docker volume rm rag-docker_weaviate_data   # deletes the vector index
+docker volume rm <name>_weaviate_data
 docker compose up -d
 ```
 

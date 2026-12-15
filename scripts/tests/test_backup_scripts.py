@@ -15,8 +15,12 @@ stopped, not removed; every key differs, within a run and between runs; the
 backup folder holds only the encrypted archives and their keys, 0700 and 0600,
 with no unencrypted archive and no key in the output; the refusals (a wrong
 key, a missing key file, a damaged or cut archive) leave the volume and the
-running container as they were; the prefix and location rules; and, without
-Docker, the image pins and `*.key` in .gitignore.
+running container as they were; the prefix and location rules; the project name
+is the one Compose uses in the checkout, and nothing is done when Compose can't
+give it (#1121); the closing hint gives the command the stack was started with
+(#1131); --restart starts again what the backup stopped, and only that, also
+after a failure or an interruption, and refuses before stopping anything when it
+couldn't (#1122); no value from .env is printed; and, without Docker, the image pins and `*.key` in .gitignore.
 
 Needs the docker CLI (skipped, with a message, only when it is missing); the
 age image is built once if this machine doesn't have it (network). A docker or
@@ -28,9 +32,12 @@ import hashlib
 import os
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +45,16 @@ SCRIPTS = ('scripts/backup.sh', 'scripts/restore.sh', 'scripts/backup-common.sh'
 VOLUMES = ('weaviate_data', 'ingest_uploads', 'rag_sources', 'rag_preparation', 'auth_data', 'lan_certs')
 PIN = re.compile(r'\balpine:(\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}(?![0-9a-f])')
 SECRET = 'AGE-SECRET-KEY-'
+ENV_VALUE = 'rd365-not-a-real-secret'
+# The scratch checkout's compose file: two services that only sleep.
+COMPOSE = '''services:
+  web: &service
+    image: {image}
+    command: [sleep, '600']
+    init: true
+    network_mode: none
+  other: *service
+'''
 NOTHING = 'Nothing was stopped, emptied or restored.'
 DOCKER = shutil.which('docker')
 # A listing of a volume: the root's mode and owner, every entry's path, mode,
@@ -356,21 +373,27 @@ class ScriptTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(ROOT / name), str(target))
         (self.checkout / 'backups').mkdir()
+        (self.checkout / 'docker-compose.yml').write_text(COMPOSE.format(image=self.image))
         subprocess.run(['git', 'init', '-q', str(self.checkout)], check=True)
         self.volumes = []
         self.containers = []
+        self.projects = [self.prefix]
         self.addCleanup(self.cleanup)
         self.outputs = []
 
     def cleanup(self):
         for container in self.containers:
             docker('rm', '-f', container)
+        for project in self.projects:
+            left = docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project).stdout.split()
+            if left:
+                docker('rm', '-f', *left)
         for volume in self.volumes:
             docker('volume', 'rm', '-f', volume)
 
-    def create_volume(self, name, fill=True):
-        volume = self.prefix + '_' + name
-        created = docker('volume', 'create', '--label', 'com.docker.compose.project=' + self.prefix,
+    def create_volume(self, name, fill=True, project=None):
+        volume = (project or self.prefix) + '_' + name
+        created = docker('volume', 'create', '--label', 'com.docker.compose.project=' + (project or self.prefix),
                          '--label', 'com.docker.compose.volume=' + name, volume)
         self.assertEqual(created.returncode, 0, created.stderr)
         self.volumes.append(volume)
@@ -387,9 +410,12 @@ class ScriptTests(unittest.TestCase):
     def listing(self, name):
         return self.in_volume(name, LISTING, readonly=True)
 
-    def start_container(self):
+    def start_container(self, **labels):
+        extra = []
+        for label, value in labels.items():
+            extra += ['--label', 'com.docker.compose.' + label.replace('__', '.') + '=' + value]
         started = docker('run', '-d', '--network', 'none', '--label', 'com.docker.compose.project=' + self.prefix,
-                         self.image, 'sleep', '600')
+                         *extra, self.image, 'sleep', '600')
         self.assertEqual(started.returncode, 0, started.stderr)
         self.containers.append(started.stdout.strip())
         return started.stdout.strip()
@@ -399,19 +425,43 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(state.returncode, 0, 'the container was removed: ' + state.stderr)
         return state.stdout.strip() == 'true'
 
+    def compose(self, *args, files=()):
+        """docker compose in the scratch checkout, under the test's project."""
+        options = [option for name in files for option in ('-f', name)]
+        result = docker('compose', '-p', self.prefix, *options, *args, cwd=str(self.checkout),
+                        env=self.environment(home=False))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def service(self, name):
+        """The ID of the service's container, running or not (not a one-off's)."""
+        ids = docker('ps', '-aq', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + self.prefix,
+                     '--filter', 'label=com.docker.compose.service=' + name,
+                     '--filter', 'label=com.docker.compose.oneoff=False').stdout.split()
+        self.assertEqual(len(ids), 1, ids)
+        return ids[0]
+
+    def environment(self, env=None, home=True):
+        environment = dict(os.environ)
+        if home:
+            environment['HOME'] = str(self.home)
+            if 'DOCKER_CONFIG' not in os.environ:
+                environment['DOCKER_CONFIG'] = os.path.expanduser('~/.docker')
+        for name in ('COMPOSE_PROJECT_NAME', 'COMPOSE_FILE', 'COMPOSE_PROFILES'):
+            environment.pop(name, None)
+        environment.update(env or {})
+        return environment
+
     def script(self, name, *args, env=None):
         # HOME is the test's own; the docker CLI keeps finding its context
         # (Docker Desktop's socket is named in ~/.docker) through DOCKER_CONFIG.
-        environment = dict(os.environ, HOME=str(self.home))
-        if 'DOCKER_CONFIG' not in os.environ:
-            environment['DOCKER_CONFIG'] = os.path.expanduser('~/.docker')
-        environment.pop('COMPOSE_PROJECT_NAME', None)
-        environment.update(env or {})
+        environment = self.environment(env)
         result = subprocess.run(['bash', str(self.checkout / 'scripts' / name)] + list(args), cwd=str(self.tmp),
                                 env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, universal_newlines=True)
         self.outputs.append(result.stdout + result.stderr)
         self.assertNotIn(SECRET, result.stdout + result.stderr, 'a script printed a secret key')
+        self.assertNotIn(ENV_VALUE, result.stdout + result.stderr, 'a script printed a value from .env')
         return result
 
     def wrapped(self, body):
@@ -709,6 +759,194 @@ class ScriptTests(unittest.TestCase):
         self.assertFalse((self.checkout / 'x').exists())
         _, run = self.backup('--dir', str(other / 'BACKUPS' / 'mine'))
         self.assertTrue((self.checkout / 'backups' / 'mine').is_dir())
+
+    # The project name (#1121)
+
+    def test_the_name_is_the_one_compose_uses_in_the_checkout(self):
+        override = self.prefix + 'named'
+        self.projects.append(override)
+        for project in (override, self.prefix):
+            self.create_volume('weaviate_data', fill=False, project=project)
+        _, run = self.backup()
+        pair = self.pairs(run, ('weaviate_data',))
+        (self.checkout / 'docker-compose.override.yml').write_text('name: {}\n'.format(override))
+
+        def names(expected, env=None):
+            # No terminal, so each stops at its prompt, after naming the project.
+            for script, args, line in (('backup.sh', [], "Back up project '{}'"),
+                                       ('restore.sh', pair, "Restore project '{}'")):
+                with self.subTest(script=script, expected=expected):
+                    result = self.script(script, *args, env=env)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(line.format(expected), result.stdout, result.stderr)
+                    self.assertIn('no terminal to confirm on', result.stderr)
+
+        names(override)
+        names(self.prefix, env={'COMPOSE_PROJECT_NAME': self.prefix})
+        (self.checkout / '.env').write_text('COMPOSE_PROJECT_NAME={}\n'.format(self.prefix))
+        names(self.prefix)
+
+    def test_a_name_compose_cannot_give_stops_both_scripts(self):
+        self.create_volume('weaviate_data')
+        _, run = self.backup()
+        pair = self.pairs(run, ('weaviate_data',))
+        container = self.start_container()
+        runs = sorted(run.parent.iterdir())
+        # An unterminated quote: Compose refuses the file, and quotes the value.
+        (self.checkout / '.env').write_text('API_KEY="{}\n'.format(ENV_VALUE))
+        for script, args in (('backup.sh', []), ('restore.sh', pair)):
+            with self.subTest(script=script):
+                result = self.script(script, *args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('could not get the project name from Docker Compose; pass --prefix <name>', result.stderr)
+                self.assertIn('docker compose config -q', result.stderr)
+                self.assertIn('Nothing was changed.', result.stderr)
+                self.assertTrue(self.running(container))
+        self.assertEqual(sorted(run.parent.iterdir()), runs)
+        self.backup('--dir', str(self.tmp / 'elsewhere'))
+
+    # The start command (#1131)
+
+    def hint(self, output):
+        """The folder and the command of the closing hint."""
+        found = re.search(r'^The stack is stopped\. To start it again, in (.+):\n  (docker compose .+)$', output, re.M)
+        self.assertIsNotNone(found, output)
+        return found.groups()
+
+    def test_the_hint_is_the_command_the_stack_was_started_with(self):
+        self.create_volume('weaviate_data')
+        (self.checkout / 'my files').mkdir()
+        (self.checkout / 'my files' / 'extra.yml').write_text('services: {other: {environment: {A: b}}}\n')
+        self.compose('up', '-d', files=('docker-compose.yml', 'my files/extra.yml'))
+        web = self.service('web')
+        expected = (str(self.checkout), 'docker compose -p {} -f docker-compose.yml -f my\\ files/extra.yml up -d'
+                    .format(self.prefix))
+        result, run = self.backup()
+        self.assertFalse(self.running(web))
+        self.assertEqual(self.hint(result.stdout), expected)
+        # The printed command starts the same containers.
+        started = docker(*shlex.split(expected[1])[1:], cwd=expected[0], env=self.environment(home=False))
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertTrue(self.running(web))
+        restored = self.restore(*self.pairs(run, ('weaviate_data',)))
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.hint(restored.stdout), expected)
+        # Now the stack is stopped: its stopped containers say the same.
+        result, _ = self.backup('--restart', '--dir', str(self.tmp / 'elsewhere'))
+        self.assertIn('there is nothing to start again', result.stdout)
+        self.assertEqual(self.hint(result.stdout), expected)
+        self.assertFalse(self.running(web))
+
+    def test_the_hint_names_another_project_folder(self):
+        # A stack started with --project-directory: the first file's folder isn't the project's.
+        self.create_volume('weaviate_data', fill=False)
+        self.start_container(project__working_dir='/srv/stack', project__config_files='/srv/stack/sub/a.yml,/etc/b.yml')
+        result, _ = self.backup()
+        self.assertEqual(self.hint(result.stdout), (
+            '/srv/stack', 'docker compose -p {} --project-directory . -f sub/a.yml -f /etc/b.yml up -d'.format(self.prefix)))
+
+    def test_the_hint_is_general_when_the_labels_are_missing_or_differ(self):
+        self.create_volume('weaviate_data', fill=False)
+        general = 'use the same -f files it was\nstarted with'
+        self.start_container()
+        result, _ = self.backup('--dir', str(self.tmp / 'missing'))
+        self.assertIn(general, result.stdout)
+        for files in ('/srv/a.yml', '/srv/a.yml,/srv/b.yml'):
+            self.start_container(project__working_dir='/srv', project__config_files=files)
+        result, _ = self.backup('--dir', str(self.tmp / 'differ'))
+        self.assertIn(general, result.stdout)
+        self.assertIn('docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d', result.stdout)
+
+    # --restart (#1122)
+
+    def start_stack(self):
+        """web runs, other is stopped, and a one-off container of web runs. Returns their IDs."""
+        self.create_volume('weaviate_data')
+        self.compose('up', '-d')
+        self.compose('stop', '-t', '1', 'other')
+        oneoff = self.compose('run', '-d', 'web').stdout.split()[-1]
+        self.assertTrue(self.running(oneoff))
+        return self.service('web'), self.service('other'), oneoff
+
+    def assert_only_web_runs_again(self, ids, before):
+        self.assertEqual([self.running(i) for i in ids], [True, False, False])
+        self.assertEqual(self.service('web'), ids[0], 'the container was recreated')
+        self.assertNotEqual(self.started_at(ids[0]), before, 'the container was never stopped')
+
+    @staticmethod
+    def started_at(container):
+        return docker('inspect', '-f', '{{.State.StartedAt}}', container).stdout
+
+    def test_restart_starts_again_what_the_backup_stopped(self):
+        ids = self.start_stack()
+        before = self.started_at(ids[0])
+        result, _ = self.backup('--restart')
+        self.assertIn('will be stopped (not removed), and started again after the backup.', result.stdout)
+        self.assertIn('Started again: web\n', result.stdout)
+        self.assertNotIn('The stack is stopped', result.stdout)
+        self.assert_only_web_runs_again(ids, before)
+
+    def test_without_restart_the_stack_stays_stopped(self):
+        ids = self.start_stack()
+        result, _ = self.backup()
+        self.assertNotIn('started again', result.stdout)
+        self.assertNotIn('nothing to start again', result.stdout)
+        self.assertEqual([self.running(i) for i in ids], [False, False, False])
+
+    def test_restart_starts_the_stack_after_a_failed_volume(self):
+        ids = self.start_stack()
+        before = self.started_at(ids[0])
+        env = self.wrapped('case "$*" in *"tar czf"*) exit 125 ;; esac')
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart', env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('backup FAILED for: weaviate_data', result.stderr)
+        self.assertIn('Started again: web\n', result.stdout)
+        self.assert_only_web_runs_again(ids, before)
+
+    def test_restart_starts_the_stack_after_an_interruption(self):
+        ids = self.start_stack()
+        before = self.started_at(ids[0])
+        mark = self.tmp / 'mark'
+        env = self.wrapped('case "$*" in *"tar czf"*) touch "{}"; sleep 3 ;; esac'.format(mark))
+        running = subprocess.Popen(['bash', str(self.checkout / 'scripts/backup.sh'), '--prefix', self.prefix, '--yes',
+                                    '--restart'], env=self.environment(env), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        deadline = time.time() + 60
+        while not mark.exists() and running.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(mark.exists(), 'the backup never reached the archive step')
+        running.send_signal(signal.SIGTERM)
+        output = running.communicate(timeout=120)[0]
+        self.assertEqual(running.returncode, 143, output)
+        self.assertIn('Started again: web\n', output)
+        self.assert_only_web_runs_again(ids, before)
+
+    def test_restart_says_so_when_the_start_fails(self):
+        ids = self.start_stack()
+        env = self.wrapped('case "$*" in compose*" start web") echo "{}" >&2; exit 1 ;; esac'.format(ENV_VALUE))
+        result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart', env=env)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('the stack could NOT be started again', result.stderr)
+        self.assertEqual(self.hint(result.stderr), (
+            str(self.checkout), 'docker compose -p {} -f docker-compose.yml up -d'.format(self.prefix)))
+        self.assertNotIn('Started again', result.stdout)
+        self.assertFalse(self.running(ids[0]))
+
+    def test_restart_refuses_before_it_stops_anything(self):
+        ids = self.start_stack()
+
+        def refused(message):
+            result = self.script('backup.sh', '--prefix', self.prefix, '--yes', '--restart')
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(message, result.stderr)
+            self.assertIn('Nothing was changed.', result.stderr)
+            self.assertTrue(self.running(ids[0]))
+            self.assertFalse((self.home / 'rag-docker-backups').exists())
+
+        (self.checkout / 'docker-compose.yml').write_text('services: {{web: {{image: [{}]}}}}\n'.format(ENV_VALUE))
+        refused("Docker Compose can't read the files it was started with")
+        self.start_container(project__working_dir='/srv', project__config_files='/srv/a.yml')
+        refused("don't all name the same compose files")
 
 
 if __name__ == '__main__':
