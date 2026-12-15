@@ -247,14 +247,17 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 
 ## Backup and restore
 
-- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]` stops
-  the stack's containers (never removes them) and writes `<volume>-<timestamp>.tgz.age` plus its
-  `.key` for `weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data` and
-  `lan_certs`; each archive is decrypted and listed once to check it. `ollama_models` isn't backed
-  up. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
+- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]
+  [--restart]` stops the stack's containers (never removes them) and writes
+  `<volume>-<timestamp>.tgz.age` plus its `.key` for `weaviate_data`, `ingest_uploads`,
+  `rag_sources`, `rag_preparation`, `auth_data` and `lan_certs`; each archive is decrypted and
+  listed once to check it. `ollama_models` isn't backed up. Without `--prefix`, the project is the
+  one Docker Compose names in the checkout. `--restart` starts the stopped services again
+  afterwards; without it, the script prints the command to start the stack with the files it was
+  started with. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
 - **Restore:** `scripts/restore.sh [--prefix <name>] [--yes] <archive> <key> ...` checks every
-  archive with its key before stopping anything, extracts each into the volume and swaps it in.
-  Where: `scripts/restore.sh`.
+  archive with its key before stopping anything, extracts each into the volume and swaps it in. It
+  finds the project and prints the start command as the backup does. Where: `scripts/restore.sh`.
 
 ## Export and import
 
