@@ -204,7 +204,7 @@ starts the project again in query-only mode with empty volumes and only that pac
 second machine). There, after the test accounts are made again, it checks `GET /auth/me`'s `query_only`, a load
 with `EMBED_MODEL` set to another model for that process (refused `EMBEDDING_MISMATCH`, no collection), the load
 (exit 0, the exported chunk count, an `operator.load` record), a second load (`COLLECTION_EXISTS`), that the End
-User doesn't see the loaded collection until the Engineer opens it (`PUT .../access`, kept), each of the 19 refused
+User doesn't see the loaded collection until the Engineer opens it (`PUT .../access`, kept), each of the 20 refused
 routes (`403 QUERY_ONLY`), a Developer's delete (`FORBIDDEN`) and no session (`401`), outside `RAG_SKIP_SLOW=1` an
 End User's question with an answer and citations, and an export and the package list. The project is removed when
 the run ends. Two stacks never run at once, so Docker's memory holds one answer model.
@@ -532,7 +532,7 @@ sweep removes only the `.<name>.json.<8 random>.tmp` files of interrupted saves 
 link without following it), keeps the saved settings, look-alike names and
 sub-folders, logs and keeps one it can't remove and doesn't create a missing
 folder; and that a real lifespan run (in a child process, backend sweeps mocked)
-removes them in both `ingest_configs/` and `retrieval_configs/`. The test also
+removes them in `ingest_configs/`, `retrieval_configs/` and `answer_configs/`. The test also
 checks affected embedded sources against `IMPLEMENTATION.md`. It uses disposable
 directories and does not connect to Weaviate or Ollama.
 
@@ -1311,6 +1311,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
