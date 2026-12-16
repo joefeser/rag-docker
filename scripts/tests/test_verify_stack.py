@@ -1823,6 +1823,38 @@ class StackDockerCallTests(unittest.TestCase):
                 (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
                 self.assert_only_refusal(box, checkout, expect)
 
+    def test_include_in_a_mode_compose_file_is_refused_before_that_mode_starts(self):
+        # #1144, by the PR's testing reviewer: LAN and query-only mode load another
+        # compose file after the first check, so the second check must read that one.
+        for mode, argv in (('lan', ['up', '--lan']),
+                           ('query-only', ['query-only-mode', '--package', 'ragpkg-a.tar.gz'])):
+            with self.subTest(mode=mode):
+                box = Sandbox(self)
+                checkout = box.root / 'checkout'
+                checkout.mkdir()
+                shutil.copy(ROOT / 'docker-compose.yml', checkout)
+                file = checkout / f'docker-compose.{mode}.yml'
+                file.write_text('include: [other.yml]\n' + (ROOT / file.name).read_text())
+                (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
+                (box.root / 'config-lan.json').write_text(json.dumps(lan_config(checkout, box.exports)))
+                extra = {'STUB_UP_OK': '1', 'STUB_CURL_CODE': '200'}
+                if mode == 'lan':
+                    extra['STUB_CONFIG_LAN'] = str(box.root / 'config-lan.json')
+                else:
+                    extra.update(RAG_VERIFY_LOCK_HELD='1', RAG_VERIFY_QUERY_ONLY='1')
+                    lock = box.root / 'verify.lock'
+                    lock.mkdir()
+                    (lock / 'pid').write_text(str(os.getpid()))
+                    box.exports.mkdir()
+                    (box.exports / 'ragpkg-a.tar.gz').write_bytes(b'package bytes')
+                result = box.run(['bash', str(STACK), *argv, '--checkout', str(checkout)], **extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                refusals = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('(')]
+                self.assertEqual(refusals, [f"(m) compose file '{file}' has a top-level include; "
+                                            "include is not allowed"])
+                ups = [c for c in box.calls() if c[:2] == ['docker', 'compose'] and 'up' in c]
+                self.assertEqual(len(ups), 1 if mode == 'lan' else 0, 'only LAN mode\'s default start may run')
+
     def test_real_compose_hides_include_and_dotenv_from_the_configuration(self):
         # #1144: the real Compose (config only: nothing is built or started) puts the
         # outside value into the api's environment by both routes, and neither output
