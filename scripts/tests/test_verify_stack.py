@@ -1678,6 +1678,71 @@ class StackDockerCallTests(unittest.TestCase):
                 docker = [c[1:] for c in box.calls() if c[0] == 'docker']
                 self.assertFalse(any('build' in c or 'up' in c for c in docker if c[:1] == ['compose']))
 
+    def test_real_compose_shows_env_file_to_the_guard(self):
+        # #156, by the PR's testing reviewer: the stub stands in for Compose above,
+        # so this asks the real one (config only: nothing is built or started). The
+        # usual output hides an env_file, --no-env-resolution shows it, also through
+        # `extends` and when the file is missing but optional, and the guard refuses it.
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        for name, service in (
+                ('plain', 'env_file: {root}/outside.env'),
+                ('optional', 'env_file: [{{path: {root}/missing.env, required: false}}]'),
+                ('extends', 'extends: {{file: {root}/base.yml, service: base}}')):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                (box.root / 'outside.env').write_text('FROM_HOST=1\n')
+                (box.root / 'base.yml').write_text('services:\n  base:\n    env_file: outside.env\n')
+                override = box.root / 'override.yml'
+                override.write_text('services:\n  api:\n    ' + service.format(root=box.root) + '\n')
+                env = {**os.environ, 'RAG_VERIFY_PORT': '8081', 'RAG_EXPORTS_DIR': str(box.exports),
+                       'COMPOSE_FILE': ':'.join(str(f) for f in (ROOT / 'docker-compose.yml', override,
+                                                                 ROOT / 'docker-compose.verify.yml'))}
+                for target, flags in (('config.json', []), ('config-raw.json', ['--no-env-resolution'])):
+                    result = subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', *flags,
+                                             '--format', 'json'],
+                                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (box.root / target).write_text(result.stdout)
+                resolved = json.loads((box.root / 'config.json').read_text())
+                self.assertNotIn('env_file', resolved['services']['api'])
+                run = box.run(['bash', str(STACK), 'up'], STUB_CONFIG_RAW=str(box.root / 'config-raw.json'))
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                refusals = [line for line in run.stdout.splitlines() if line.lstrip(' -').startswith('(')]
+                self.assertEqual(len(refusals), 1, run.stdout)
+                self.assertIn("(l) service 'api' loads env_file", refusals[0])
+
+    def test_the_guard_leaves_no_scratch_configuration(self):
+        # #156, by the PR's testing reviewer: both scratch files hold the resolved
+        # environment, so they are removed whether the check passes or stops the run.
+        for name, extra in (('accepted', {'STUB_UP_OK': '1', 'STUB_CURL_CODE': '200'}),
+                            ('no --no-env-resolution', {'STUB_NO_ENV_RESOLUTION_FAIL': '1'}),
+                            ('refused', {'STUB_CONFIG_RAW': 'config-raw.json'})):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                config = passing_config(ROOT, box.exports)
+                (box.root / 'config.json').write_text(json.dumps(config))
+                if 'STUB_CONFIG_RAW' in extra:
+                    config['services']['api']['env_file'] = '/elsewhere/.env'
+                    (box.root / 'config-raw.json').write_text(json.dumps(config))
+                    extra = {'STUB_CONFIG_RAW': str(box.root / 'config-raw.json')}
+                result = box.run(['bash', str(STACK), 'up'], **extra)
+                self.assertEqual(result.returncode, 0 if name == 'accepted' else 2, result.stdout + result.stderr)
+                self.assertEqual([str(p) for p in box.tmp.rglob('rag-verify-config.*')], [])
+
+    def test_the_build_check_calls_stack_up_with_options_it_takes(self):
+        # #156, by the PR's testing reviewer: build-check.sh is `up`'s caller, and an
+        # option `up` no longer takes (--pull) would fail every PR's build check.
+        script = (ROOT / '.claude/skills/rag-pr-review/build-check.sh').read_text()
+        calls = re.findall(r'bash "\$main/scripts/verify/stack\.sh" (up [^;\n]*);', script)
+        self.assertEqual(len(calls), 1, calls)
+        argv = [str(ROOT) if a == '$bundle/merged' else a for a in shlex.split(calls[0])]
+        box = Sandbox(self)
+        (box.root / 'config.json').write_text(json.dumps(passing_config(ROOT, box.exports)))
+        result = box.run(['bash', str(STACK), *argv], STUB_UP_OK='1', STUB_CURL_CODE='200')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_guard_refusal_stops_before_build(self):
         box = Sandbox(self)
         bad = passing_config(ROOT, box.exports)
