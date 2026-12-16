@@ -53,6 +53,8 @@ python3 "$REPO_ROOT/scripts/tests/test_tailwind_output.py"
 check "the built UI CSS keeps the Tailwind 4 rules the migration relies on (#773)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_pin.py"
 check "the Weaviate pin is the same everywhere and Dependabot leaves it alone (#530)" $?
+python3 "$REPO_ROOT/scripts/tests/test_proxy_keepalive.py"
+check "the API keeps an idle connection longer than the proxy, in both proxy configurations (#1143)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_upgrade.py"
 check "the Weaviate upgrade-path helper's host tests pass, with a fake docker (#805)" $?
 python3 "$REPO_ROOT/scripts/tests/test_upgrade_backup.py"
@@ -153,6 +155,37 @@ for path in /api/health /; do
   code=$(command curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Host: rebind.invalid:$EXPECTED_PORT" "${API%/api}$path")
   check_eq "the proxy refuses another Host with 421 at $path (#664)" "$code" "421"
 done
+
+# ── a POST after an idle pause (#1143) ───────────────────────────────────────
+# The API keeps an idle connection longer than the proxy does. With uvicorn's
+# default of 5 s, a POST sent on a connection it was just closing got a 502. The
+# pauses end around 5 s; each POST is sent once, and `{}` is refused before any
+# model call. test_proxy_keepalive.py checks the two values themselves.
+codes=$(api_post_code "/query" '{}')
+for pause in 4.90 4.92 4.94 4.96 4.98 5.00; do
+  sleep "$pause"
+  codes="$codes $(api_post_code "/query" '{}')"
+done
+check_eq "a POST after about 5 s idle reaches the API, never a 502 (#1143)" "$codes" "422 422 422 422 422 422 422"
+
+# The same, without depending on timing: the running API must leave an idle
+# connection open well past uvicorn's default of 5 s. The check above passes
+# whenever a POST misses the few milliseconds of the close; this one can't.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'ENDPY'
+import http.client, select, sys
+conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
+conn.request('GET', '/health')
+conn.getresponse().read()
+sock = conn.sock
+if sock is None:
+    sys.exit('    the API closed the connection after one request')
+if select.select([sock], [], [], 8)[0]:
+    sys.exit('    the API closed an idle connection within 8 s')
+conn.request('GET', '/health')
+conn.getresponse().read()
+ENDPY
+)
+check "the running API keeps an idle connection open for more than 8 s (#1143)" $?
 
 (cd "$REPO_ROOT" && python3 - <<'ENDPY'
 import json, subprocess
