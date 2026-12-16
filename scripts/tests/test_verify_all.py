@@ -3,6 +3,7 @@
 - The LLM pre-check (llm_sanity.py) runs only when a selected suite calls the
   LLM and RAG_SKIP_SLOW isn't 1 (#119).
 - The summary gives each suite's elapsed time; the total line is unchanged (#1087).
+- suite_inputs.py, which lets a re-review skip suites, can read that summary (#1088).
 
 Each test runs a copy of all.sh, lib.sh, lock.sh and llm_sanity.py in a scratch
 checkout, with stub suites, an empty fixtures.py, its own lock and fixtures
@@ -15,11 +16,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = ROOT / 'scripts/verify'
+sys.path.insert(0, str(VERIFY))
+import suite_inputs
 
 # Logs its arguments, and a marker when the script on stdin is llm_sanity.py;
 # answers like the pre-check with STUB_SANITY_TEXT and STUB_SANITY_EXIT.
@@ -161,6 +165,18 @@ class AllShTests(unittest.TestCase):
         minutes, seconds = int(rows[0].group(3)), int(rows[0].group(4))
         self.assertGreaterEqual(minutes * 60 + seconds, 1)
         self.assertIn('At least one suite failed.', result.stdout)
+
+    def test_the_suite_record_reads_what_all_sh_prints(self):
+        # If the two formats drift apart, no evaluation writes a record again.
+        names = ['07_settings', '18_lan']
+        for name in names:
+            self.suite(name)
+        for status, expected in ((0, 'ok'), (1, 'FAIL')):
+            with self.subTest(expected):
+                self.suite('18_lan', status=status)
+                result = self.run_all(*names)
+                log = '{}\nverify project rag-verify removed\nstack.sh exit={}\n'.format(result.stdout, result.returncode)
+                self.assertEqual(suite_inputs.read_log(log, names), {'07_settings': 'ok', '18_lan': expected})
 
 
 if __name__ == '__main__':

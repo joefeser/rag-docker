@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -601,6 +602,16 @@ class CommandLineTests(Scratch):
                 result = self.command('record', '--checkout', self.tree, '--plan', plan, '--out', out)
                 self.assertEqual(result.returncode, 1)
                 self.assertFalse(out.exists())
+
+    def test_the_commands_in_the_review_skill_are_ones_the_tool_takes(self):
+        skill = (ROOT / REVIEW_SKILL).read_text().replace('\\\n', ' ')
+        found = re.findall(r'suite_inputs\.py ((?:plan|record) --[^\n]*)', skill)
+        self.assertEqual([command.split()[0] for command in found], ['plan', 'record'])
+        for command in found:
+            with self.subTest(command):
+                command = command.replace('"$(gh api user --jq .login)"', LOGIN).replace('<mode>', 'container')
+                options = tool.parse(shlex.split(re.sub(r'[\[\]]', '', re.sub(r'<([a-z-]+)>', r'\1', command))))
+                self.assertEqual(str(options.checkout), 'bundle/merged')
 
 
 # --- The real map ------------------------------------------------------------
