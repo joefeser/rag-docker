@@ -3604,7 +3604,7 @@ Developer also Data and Tune, an Engineer also Admin.
 
 **Elements:**
 
-- Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575).
+- Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575). When the list loads and is empty, because the account can use no collection, the page says "No collections yet: import documents, or ask an AI Engineer for access."; it says nothing of the kind while the list is loading or after it failed (#1128).
 - Question text input (multi-line, submit via "Ask" button or Ctrl+Enter; plain Enter inserts a newline).
 - Citations toggle (checkbox, off by default, labeled "Show source citations").
 - Answer display area (markdown-rendered).
@@ -4907,8 +4907,16 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       every API call by request interception and holds each query's answer until the check
       releases it: an answer and a failure for A released after the switch to B, an answer
       released after A→B→A, two queries in flight released latest first, a second Ctrl+Enter
-      while loading, an answer and an error on screen when the collection changes, and Ask
-      used on B while A is still in flight. All eight checks fail on the code before #511.*
+      while loading, an answer and an error on screen when the collection changes, Ask used on
+      B while A is still in flight, an answer and a failure for A that arrive while B is in
+      flight (B is still awaited), and the question and the citations toggle kept when the
+      collection changes. All of them fail on the code before #511 except the last, a guard
+      for the question and the toggle.*
+- [x] The Q&A page says "No collections yet: import documents, or ask an AI Engineer for access." when the collection list loads and is empty, and not while the list is loading, after it failed, or when it has a collection (#1128).
+      *Evidence: `scripts/verify/browser/qa_page.js` (suite 06, through `ui_criteria.js`) answers
+      the list with an empty one (the message shows, not as an alert or in the error colour),
+      holds it and then releases two collections (no message before or after), and fails it
+      until **Retry** loads an empty one (the alert alone, then the message alone).*
 - [x] Logging in through the login page opens `/qa` as the account's role; the session is an HttpOnly, `SameSite=Strict` cookie that page scripts can't read, nothing about the user is kept in browser storage, the session persists across navigation and reloads, and Log out ends it at the API and returns to the login page (#25).
       *Evidence: `scripts/verify/browser/ui_criteria.js` (suite 06) logs in with the harness's engineer through the form against the real API, and checks the cookie, storage, navigation and logout (chosen from the account menu).*
 - [x] Login page, setup-required page, forced and voluntary password change, the API's messages for a failed or throttled login, and the return to the login or password page on `401 AUTH_REQUIRED` or `403 PASSWORD_CHANGE_REQUIRED` (#25).
@@ -5022,7 +5030,13 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       never a JSON syntax error).*
 
 - [x] Retrieval save confirmations and errors stay with their selection generation; the newest acknowledged success survives a newer failure and publishes at most once.
-  *Evidence: `browser/query_config.js` stale success/failure, both acknowledged-success response orders, superseded notices/errors, independent notice timers and three-save edited-draft cases.*
+      *`scripts/verify/browser/query_config.js` (suite 06) holds each save's response and releases
+      it late, after a newer save or after the selection changed: a stale success or failure
+      shows no notice and changes no settings; an acknowledged success is kept whichever of it
+      and a newer failure answers first; a superseded notice or error goes, and each "Saved!"
+      has its own timer; with three saves, the late oldest one neither replaces the edited draft
+      nor shows "Saved!", and the newest one's error stays; and a failure after a published save
+      shows its error and keeps the failed draft, while the next query uses the saved settings.*
 
 - [x] Running and recent jobs on the pages (#617, §7.15): an ingest started on the Import page,
       the page left and opened again, is listed, opens by itself and shows its result once it ends;
