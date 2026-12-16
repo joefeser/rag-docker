@@ -1517,14 +1517,22 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
 cases: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -1881,8 +1889,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 

@@ -20,6 +20,9 @@ export default function QAPage() {
   const [error, setError] = useState('')
   // A failed collection list is shown, not swallowed (#379).
   const [listError, setListError] = useState('')
+  // The list loaded and the account can use no collection. False while the list
+  // is loading and after a first load that failed (#1128).
+  const [noCollections, setNoCollections] = useState(false)
   // Each query belongs to a request generation (#511). A new question or a
   // collection change starts a new one; only the current generation's query
   // may show its answer or error, or end the loading state.
@@ -33,6 +36,7 @@ export default function QAPage() {
     api.getCollections().then(r => {
       setCollections(r.collections)
       setListError('')
+      setNoCollections(r.collections.length === 0)
       if (r.collections.length > 0) setCollection(c => c || r.collections[0].name)
     }).catch((e: unknown) => setListError(`Could not load the collections: ${e instanceof Error ? e.message : String(e)}`))
   }
@@ -112,6 +116,9 @@ export default function QAPage() {
           {listError}
           <button type="button" onClick={() => loadCollections()} className="ml-2 underline hover:text-red-800">Retry</button>
         </p>
+      )}
+      {noCollections && !listError && (
+        <p className="text-gray-600 text-sm mb-3">No collections yet: import documents, or ask an AI Engineer for access.</p>
       )}
       <textarea
         value={question}
