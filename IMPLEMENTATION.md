@@ -27106,7 +27106,7 @@ const EXPLANATIONS: Record<string, string> = {
   overlap: 'Like Fixed Size, but each piece shares some text with the next one. This helps the system find answers that fall near a boundary. A good general-purpose choice.',
   language: 'Splits at natural sentence and paragraph breaks before falling back to character count. Keeps sentences intact. Recommended for most narrative documents.',
   context_aware: "Uses the document's own structure — headings, paragraphs, tables — to define boundaries. Best for structured reports, policies, or manuals with clear section headings.",
-  semantic: 'Groups sentences that are about the same topic together, regardless of their position. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
+  semantic: 'Groups consecutive sentences that are about the same topic, starting a new piece where the topic changes. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
 }
 
 export default function StrategyExplainer({ strategy }: { strategy: string }) {
@@ -27408,6 +27408,9 @@ export default function QAPage() {
   const [error, setError] = useState('')
   // A failed collection list is shown, not swallowed (#379).
   const [listError, setListError] = useState('')
+  // The list loaded and the account can use no collection. False while the list
+  // is loading and after a first load that failed (#1128).
+  const [noCollections, setNoCollections] = useState(false)
   // Each query belongs to a request generation (#511). A new question or a
   // collection change starts a new one; only the current generation's query
   // may show its answer or error, or end the loading state.
@@ -27421,6 +27424,7 @@ export default function QAPage() {
     api.getCollections().then(r => {
       setCollections(r.collections)
       setListError('')
+      setNoCollections(r.collections.length === 0)
       if (r.collections.length > 0) setCollection(c => c || r.collections[0].name)
     }).catch((e: unknown) => setListError(`Could not load the collections: ${e instanceof Error ? e.message : String(e)}`))
   }
@@ -27500,6 +27504,9 @@ export default function QAPage() {
           {listError}
           <button type="button" onClick={() => loadCollections()} className="ml-2 underline hover:text-red-800">Retry</button>
         </p>
+      )}
+      {noCollections && !listError && (
+        <p className="text-gray-600 text-sm mb-3">No collections yet: import documents, or ask an AI Engineer for access.</p>
       )}
       <textarea
         value={question}
@@ -31444,6 +31451,32 @@ RAG_VERIFY_OLLAMA_PORT=11435 bash scripts/verify/stack.sh run --external-ollama 
 
 Exits non-zero if any check fails.
 
+## Stack-free pre-push gate (#506)
+
+Before pushing, run the repository-wide settings and embedded-copy checks without
+starting the live or verify stack:
+
+~~~bash
+bash scripts/verify/prepush.sh
+~~~
+
+The script hashes the complete api/ Docker build context and uses the digest to
+name and label its own rag-prepush-api image. It rebuilds when any file or
+symlink in that context changes and reuses the image only when its label matches
+the checkout. The repository-wide settings test runs in that image with
+--network none, the checkout mounted read-only at /repo, and
+RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
+discovery as failures. It then discovers and runs every
+test_*_implementation.py file on the host, so newly added embedded-copy checks
+are included automatically. Every check reports PASS or FAIL, and any failure
+makes the command exit non-zero.
+
+The gate uses only its content-addressed image and short-lived --rm container;
+it makes no Compose calls and does not create, start, stop or remove any other
+container, network or volume. A warm image avoids rebuilding the API dependency
+layers. A cold build may take longer. This gate complements the full stack-based
+verification suite above; it does not replace it.
+
 Before the suites, when a selected suite calls the LLM and `RAG_SKIP_SLOW` isn't 1, `all.sh`
 asks the answer LLM one question with a known answer (`llm_sanity.py`) and stops with restart
 advice if the Ollama runner is degraded (#119). The run ends with a summary: the total time, then
@@ -31647,7 +31680,7 @@ against" below).
 | Command | What it does |
 |---|---|
 | `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
+| `stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -31675,7 +31708,8 @@ What makes it separate from the live stack:
 - **A copy of the models.** The Ollama models are copied once from the live
   `rag-docker_ollama_models` into the volume `rag-verify-ollama-models` (about
   2.5 GB). Every `up` checks the copy against the live store by sha256 and
-  repairs any difference. The live volume is mounted read-only, in a throwaway
+  repairs any difference. Symlinks in the copy are deleted first, never
+  followed (#156). The live volume is mounted read-only, in a throwaway
   container with no network, and only for that copy. The copy is kept by
   `down`, so later runs don't copy again. With no live model volume, the copy
   is skipped and the verify project's Ollama pulls the models into it, which
@@ -31692,8 +31726,9 @@ What makes it separate from the live stack:
   copy; anything but the proxy published, on loopback at the verify port; a
   mount other than a volume or a read-only bind from inside the checkout
   (never its `exports` folder), apart from the api's own exports folder; and
-  the Docker socket. It can't see `env_file`, which compose merges into the
-  environment.
+  the Docker socket. `env_file`, which compose merges into the environment,
+  is read from `docker compose config --no-env-resolution` and refused; a
+  Compose that can't run that fails the check (#156).
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -31778,14 +31813,19 @@ reason. By default `run` names them in a warning, with the command to stop one
 (`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
 live `rag-docker` stack runs beside the verify project. With
 `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
-anything is built or removed; with any value other than `0` or `1`, `run`
-exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
-failed `docker ps`, means nothing is seen. `up` doesn't check.
+anything is built or removed; with any value other than unset, empty, `0` or
+`1`, `run` exits 2 like a bad argument. A project whose checkout has moved or
+can't be read, or a failed `docker ps`, means nothing is seen. `up` doesn't
+check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
-reviewing what a branch runs is the security review's job.
+reviewing what a branch runs is the security review's job. The verify
+containers can also reach the host's ports through `host.docker.internal`,
+the live stack's 8080 included. That is an accepted residual risk (#156):
+the suites already have full access to Docker, and external-Ollama mode
+needs that path to reach the host's Ollama.
 
 ### The live stack is refused
 
@@ -32630,7 +32670,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
+| `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
 | `../tests/test_package_archives.py` | host-side: `package.sh` and `package-offline.sh` in a scratch git repository with `docker` stubbed hold exactly the tracked files of `HEAD`, and refuse outside a git top level (#384), run in a checkout reached through a symlink, and ignore the user's system and global git config (#447); embedded copies; registered by suite 01 |
 | `../tests/test_offline_package_and_llm_sanity.py` | host-side: every embedded copy of `package-offline.sh` and `llm_sanity.py` in `IMPLEMENTATION.md` matches the file (#270); registered by suite 01 |
@@ -32721,7 +32763,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
-| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact and model cache, the README badge and the embedded copies (#24), registered by infrastructure |
+| `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
+| `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
+| `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
 | `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
@@ -32907,14 +32951,22 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
 cases: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -33271,8 +33323,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 
@@ -33522,7 +33576,7 @@ exit "$overall"
 # live stack (#152).
 #
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -33534,6 +33588,7 @@ exit "$overall"
 # helpers stop the orphaned suite (see lock.sh). `up` leaves the project running and prints the
 # environment that points docker compose and the suites at it; `down` removes
 # it. --checkout picks the checkout to build and test (default: this one).
+# `run` also warns when other rag-docker compose projects are running, or refuses with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 (#608).
 #
 # The verify project is compose project `rag-verify` on port RAG_VERIFY_PORT
 # (default 8081; 8080 is refused), with its own empty volumes, its own image
@@ -33556,7 +33611,9 @@ exit "$overall"
 # any published port but the proxy on loopback at the verify port; a mount
 # other than a volume or a read-only bind from inside the checkout (never its
 # exports folder), apart from the api's own exports folder; the Docker socket.
-# It can't see env_file, which compose merges into the environment.
+# env_file, which compose merges into the environment, is read from `docker
+# compose config --no-env-resolution` and refused; a Compose that can't run
+# that fails the check (#156).
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -33614,6 +33671,10 @@ exit "$overall"
 # What this does not do: the suites, and anything else the checkout runs on the
 # host, still have full access to Docker. It keeps verification away from the
 # live stack by accident, not from hostile code; that is the security review's.
+# The verify containers can also reach the host's ports through
+# host.docker.internal, the live stack's 8080 included: an accepted residual
+# risk (#156), since the suites already have full access to Docker and
+# external-Ollama mode needs that path.
 set -uo pipefail
 
 PROJECT=rag-verify
@@ -33665,7 +33726,6 @@ if [ "$CMD" = query-only-mode ]; then
   [ "${RAG_VERIFY_QUERY_ONLY:-}" = 1 ] || fail "query-only-mode runs only in a stack.sh run --query-only"
 fi
 CHECKOUT="$HARNESS"
-PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
@@ -33701,9 +33761,6 @@ while [ "$#" -gt 0 ]; do
     --disabled)
       [ "$CMD" = telemetry-mode ] || usage
       OTEL_ENABLED=false; shift ;;
-    --pull)
-      [ "$CMD" = up ] || usage
-      PULL=1; shift ;;
     -*) usage ;;
     *)
       [ "$CMD" = run ] || usage
@@ -33992,9 +34049,12 @@ IMAGEPY
 
 # Runs in the throwaway container: /live is the live store (read-only), /copy
 # the verify copy. Every file is compared by sha256 and copied when missing or
-# different; files the live store doesn't have are removed.
+# different; files the live store doesn't have are removed. Symlinks in the
+# copy are deleted first, never followed (#156).
 SYNC='set -euo pipefail
 copied=0; repaired=0; removed=0
+# Symlinks in the copy go first, so none can divert a copy (#156).
+while IFS= read -r -d "" l; do rm -f "$l"; removed=$((removed + 1)); done < <(find /copy -type l -print0)
 cd /live
 while IFS= read -r -d "" f; do
   f="${f#./}"
@@ -34044,13 +34104,20 @@ do_seed() {
 
 # ── the guard on the resolved configuration ──────────────────────────────────
 do_guard() {
-  local config rc
+  local config raw rc
   config=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || fail "could not create a scratch file."
+  raw=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || { rm -f "$config"; fail "could not create a scratch file."; }
   if ! docker compose -p "$PROJECT" config --format json > "$config"; then
-    rm -f "$config"
+    rm -f "$config" "$raw"
     fail "docker compose config failed for $CHECKOUT."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" <<'GUARDPY'
+  # env_file is merged into environment above, so it is read without that (#156).
+  # A Compose that can't do this fails the check: nothing is built or started.
+  if ! docker compose -p "$PROJECT" config --no-env-resolution --format json > "$raw"; then
+    rm -f "$config" "$raw"
+    fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
+  fi
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" <<'GUARDPY'
 import json, os, sys
 
 checkout, exports, port, path = sys.argv[1:5]
@@ -34267,6 +34334,17 @@ if not (len(mounts) == 1 and mounts[0].get('type') == 'bind' and real(mounts[0].
     problems.append(f"(f) the api's /app/exports must be bound from {exports}, not "
                     f"{[m.get('source') for m in mounts] or 'nothing'}")
 
+# (l) env_file (#156): the resolved configuration has it merged into
+# environment, so it is read from the one without env resolution, and refused.
+if len(sys.argv) > 8:
+    unresolved = json.load(open(sys.argv[8]))
+    for svc, service in ((unresolved.get('services') or {}).items()):
+        if isinstance(service, dict) and 'env_file' in service:
+            entries = service['env_file']
+            files = [e.get('path') if isinstance(e, dict) else e
+                     for e in (entries if isinstance(entries, list) else [entries])]
+            problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
 if problems:
     print('The resolved compose configuration is refused:')
     for problem in problems:
@@ -34274,7 +34352,7 @@ if problems:
     sys.exit(2)
 GUARDPY
   rc=$?
-  rm -f "$config"
+  rm -f "$config" "$raw"
   [ "$rc" -eq 0 ] || fail "the verify project's configuration is refused (see above); nothing was built or started."
 }
 
@@ -34403,7 +34481,7 @@ do_up() {
   do_seed
   do_guard
   printf 'building the verify project from %s...\n' "$CHECKOUT"
-  docker compose -p "$PROJECT" build ${PULL:+--pull} || fail "the build failed."
+  docker compose -p "$PROJECT" build || fail "the build failed."
   if ! docker compose -p "$PROJECT" up -d --wait --wait-timeout 900; then
     # Weaviate can be slow to report healthy (#130): one more try.
     printf 'the first start failed; trying once more...\n'
@@ -50823,6 +50901,10 @@ python3 "$REPO_ROOT/scripts/tests/test_version_agreement.py"
 check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506)" $?
+python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
+check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_error_envelope.py)
 check "API errors answer in the JSON envelope, dependency failures 503 (#373)" $?
@@ -57785,7 +57867,20 @@ async function runQueryConfigTests(browser, base, reporter) {
     await setValue(page, '() => document.querySelector("input[type=range]")', '19');
     await release(page, '/api/retrieval/config', A, { method: 'POST' });
     await assertSettings(page, { ...A, top_k: 19 });
-    assert.equal(await page.evaluate(() => document.body.innerText.includes('Saved!')), false);
+    assert.equal(await shows(page, 'Saved!'), false, 'the late older save showed "Saved!"');
+    assert.equal(await shows(page, 'Newest failed'), true, "the newest save's error was cleared by the older saves");
+  }]);
+  // Testing reviewer case (#229): a published save is not republished when the next save fails.
+  cases.push(['a newest failure after a published save keeps the failed draft and the saved query settings', async page => {
+    await save(page);
+    await release(page, '/api/retrieval/config', A, { method: 'POST' });
+    assert.equal(await shows(page, 'Saved!'), true, 'the first save showed no "Saved!"');
+    await setValue(page, '() => document.querySelector("input[type=range]")', '17');
+    await save(page);
+    await release(page, '/api/retrieval/config', { error: { message: 'Second save failed' } }, { method: 'POST', status: 500 });
+    assert.equal(await shows(page, 'Second save failed'), true, 'the newest save failure was not shown');
+    await assertSettings(page, { ...A, top_k: 17 });
+    await assertQuery(page, A);
   }]);
   // #376: a citation's score is a number (higher is better) or null when Weaviate gave none.
   cases.push(['citations show a numeric score and n/a for a null score', async page => {
@@ -60037,10 +60132,672 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 })().catch(e => { console.log('  HARNESS FAILURE: ' + e.message); process.exit(2); });
 ```
 
+### CONTRIBUTING.md
+
+Contributor guidance for the stack-free pre-push gate and the full verify suite.
+
+~~~~markdown
+# Contributing
+
+Thanks for your interest in improving the RAG Platform. Bug reports, fixes, and
+documentation improvements are all welcome.
+
+## Before you start
+
+- **Found a bug or want a feature?** Open an issue using one of the templates
+  before starting significant work, so we can agree on the approach first.
+- **Found a security problem?** Don't open a public issue. See
+  [SECURITY.md](SECURITY.md).
+- By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Making a change
+
+1. Fork the repository and create a branch from `develop`.
+2. Bring the stack up and make your change (see [Quick start](README.md#quick-start)).
+3. Before pushing, run the stack-free pre-push gate:
+   `bash scripts/verify/prepush.sh`. It runs repository-wide settings validation
+   in an isolated API image with no network and a read-only checkout, then runs
+   every embedded-copy check. The image is reused only for the exact API Docker
+   build context; a cold image build can take longer. The gate does not start or
+   stop either stack and does not touch Docker volumes. See
+   [scripts/verify/README.md](scripts/verify/README.md). It complements, but
+   does not replace, the verification suite below.
+4. Run the verification suite. It runs on a disposable verify project, never
+   on your own stack: stack.sh builds your branch as compose project rag-verify
+   on port 8081, with its own empty volumes, runs the suite and removes the
+   project again.
+
+   ~~~bash
+   bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
+   RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
+   ~~~
+
+   The suite exits non-zero if any check fails. See
+   [scripts/verify/README.md](scripts/verify/README.md) for details.
+5. If you change dependencies, follow
+   [Dependency management](README.md#dependency-management) and commit the
+   regenerated lock files.
+6. Dependency bumps need companion edits, which Dependabot can't make: a bump
+   of `ui/package.json` also updates its embedded copy in `IMPLEMENTATION.md`
+   (`### ui/package.json`); a bump of the collector image in
+   `docker-compose.telemetry.yml` also updates `telemetry/image.json` (the image
+   and its per-architecture config IDs) and the version named in
+   `telemetry/README.md`.
+7. Open a pull request against `develop` and fill in the template.
+
+## Pull request expectations
+
+- Keep each pull request focused on one change.
+- Describe what changed and why, and link the related issue.
+- Update `README.md` or the relevant spec when behaviour changes.
+- Say which verification run you did (full or `RAG_SKIP_SLOW=1`) and whether it
+  passed.
+
+The maintainer merges pull requests. When the maintainer's own agents may merge a
+PR is in [CLAUDE.md](CLAUDE.md#merging-into-develop).
+Workflows on pull requests from forks run after the maintainer approves them.
+
+## How releases are worked
+
+[docs/WORKFLOW.md](docs/WORKFLOW.md) describes how the maintainer's release work
+runs: intake into Jira, release planning and lanes, how each step is marked, and
+evaluation and merge. It names the file that holds each rule.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+[MIT License](LICENSE).
+
+First-party UI and MCP versions track the repository release. When preparing a release, update `ui/package.json`, the root package versions in `ui/package-lock.json`, `mcp/mcpapp.py`, and the `service.version` default in `api/services/telemetry.py` together with their embedded documentation.
+
+## Release checklist
+
+- Before publishing a release, confirm that `SECURITY.md` names the supported
+  release policy accurately and links to the latest published release.
+~~~~
+
+### scripts/verify/prepush_cache.py
+
+Content-addressed identity for the isolated API image used by the pre-push gate.
+
+```python
+#!/usr/bin/env python3
+"""Content identity for the stack-free pre-push API image."""
+import hashlib
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def input_digest(api_context):
+    """Hash every file-like input in the API Docker build context."""
+    root = Path(api_context).resolve()
+    if not root.is_dir():
+        raise ValueError('API build context is not a directory: {}'.format(root))
+    dockerfile = root / 'Dockerfile'
+    requirements = root / 'requirements.txt'
+    if not dockerfile.is_file() or not requirements.is_file():
+        raise ValueError('API build context needs Dockerfile and requirements.txt')
+
+    digest = hashlib.sha256()
+    entries = []
+
+    def fail_walk(error):
+        raise error
+
+    for current, directories, files in os.walk(root, topdown=True, onerror=fail_walk, followlinks=False):
+        current_path = Path(current)
+        for name in directories + files:
+            path = current_path / name
+            entries.append(path)
+    for path in sorted(entries, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix().encode('utf-8')
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        digest.update(relative + b'\0' + oct(mode).encode('ascii') + b'\0')
+        if path.is_symlink():
+            target = os.readlink(path).encode('utf-8')
+            digest.update(b'link\0' + str(len(target)).encode('ascii') + b'\0' + target)
+        elif path.is_dir():
+            digest.update(b'dir\0')
+        elif path.is_file():
+            size = path.stat().st_size
+            digest.update(b'file\0' + str(size).encode('ascii') + b'\0')
+            with path.open('rb') as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                    digest.update(chunk)
+        else:
+            raise ValueError('unsupported API build-context entry: {}'.format(path))
+        digest.update(b'\0entry\0')
+    return digest.hexdigest()
+
+
+def image_tag(digest):
+    if len(digest) != 64 or any(char not in '0123456789abcdef' for char in digest):
+        raise ValueError('expected a lowercase SHA-256 digest')
+    return 'rag-prepush-api:{}'.format(digest[:24])
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: prepush_cache.py API_BUILD_CONTEXT', file=sys.stderr)
+        return 2
+    try:
+        value = input_digest(argv[1])
+    except (OSError, ValueError) as error:
+        print('prepush image inputs: {}'.format(error), file=sys.stderr)
+        return 2
+    print(value)
+    print(image_tag(value))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
+```
+
+### scripts/verify/prepush_runner.py
+
+Fail-closed unittest runner: import errors, skipped tests and empty discovery fail.
+
+```python
+#!/usr/bin/env python3
+"""Run one unittest file and fail closed on skips or empty discovery."""
+import importlib.util
+import io
+import sys
+import unittest
+from pathlib import Path
+
+
+def run_test_file(test_file):
+    path = Path(test_file).resolve()
+    if not path.is_file():
+        return False, 'test file does not exist: {}'.format(path)
+    sys.path.insert(0, str(path.parent))
+    module_name = 'prepush_test_{}'.format(abs(hash(str(path))))
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            return False, 'could not load test module: {}'.format(path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+    except Exception as error:
+        return False, 'could not discover {}: {!r}'.format(path, error)
+
+    count = suite.countTestCases()
+    if count == 0:
+        return False, 'no tests discovered in {}'.format(path)
+    output = io.StringIO()
+    result = unittest.TextTestRunner(stream=output, verbosity=2).run(suite)
+    details = output.getvalue()
+    if result.skipped:
+        skips = '; '.join('{}: {}'.format(test.id(), reason) for test, reason in result.skipped)
+        details += 'Skipped tests are not accepted: {}\n'.format(skips)
+    if not result.wasSuccessful() or result.skipped:
+        return False, details or 'test run failed'
+    return True, '{} tests passed'.format(count)
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: prepush_runner.py TEST_FILE', file=sys.stderr)
+        return 2
+    ok, details = run_test_file(argv[1])
+    if ok:
+        print('PASS: {}'.format(Path(argv[1]).name))
+        return 0
+    print('FAIL: {}'.format(Path(argv[1]).name), file=sys.stderr)
+    print(details, file=sys.stderr, end='' if details.endswith('\n') else '\n')
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv))
+```
+
+### scripts/verify/prepush.sh
+
+Stack-free pre-push settings and embedded-copy checks (#506).
+
+```bash
+#!/usr/bin/env bash
+# Stack-free settings and embedded-copy checks before pushing.
+set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+API_DIR="$REPO_ROOT/api"
+SETTINGS_TEST="$REPO_ROOT/scripts/tests/test_settings_validation.py"
+RUNNER="$REPO_ROOT/scripts/verify/prepush_runner.py"
+FAILURES=0
+
+fail_check() {
+  printf 'FAIL: %s\n' "$1" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+run_check() {
+  label="$1"
+  shift
+  if output=$("$@" 2>&1); then
+    printf 'PASS: %s\n' "$label"
+  else
+    status=$?
+    printf 'FAIL: %s (exit %s)\n' "$label" "$status" >&2
+    [ -z "$output" ] || printf '%s\n' "$output" >&2
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+if [ ! -f "$API_DIR/Dockerfile" ] || [ ! -f "$API_DIR/requirements.txt" ] \
+  || [ ! -f "$SETTINGS_TEST" ] || [ ! -f "$RUNNER" ] || [ ! -f "$REPO_ROOT/IMPLEMENTATION.md" ]; then
+  fail_check 'pre-push prerequisites (API build inputs, settings test, runner and repository mount)'
+  exit 1
+fi
+
+if cache_info=$(python3 "$SCRIPT_DIR/prepush_cache.py" "$API_DIR" 2>&1); then
+  INPUT_DIGEST="$(printf '%s\n' "$cache_info" | sed -n '1p')"
+  IMAGE="$(printf '%s\n' "$cache_info" | sed -n '2p')"
+  cached_digest=$(docker image inspect --format '{{ index .Config.Labels "org.rag.prepush.input-sha256" }}' "$IMAGE" 2>/dev/null || true)
+  if [ "$cached_digest" = "$INPUT_DIGEST" ]; then
+    IMAGE_READY=1
+    printf 'PASS: API image cache matches this checkout (%s)\n' "$IMAGE"
+  elif build_output=$(docker build --file "$API_DIR/Dockerfile" --tag "$IMAGE" \
+      --label "org.rag.prepush.input-sha256=$INPUT_DIGEST" "$API_DIR" 2>&1); then
+    cached_digest=$(docker image inspect --format '{{ index .Config.Labels "org.rag.prepush.input-sha256" }}' "$IMAGE" 2>/dev/null || true)
+    if [ "$cached_digest" = "$INPUT_DIGEST" ]; then
+      IMAGE_READY=1
+      printf 'PASS: API image built for this checkout (%s)\n' "$IMAGE"
+    else
+      IMAGE_READY=0
+      fail_check 'API image has no matching build-context digest label'
+      [ -z "$build_output" ] || printf '%s\n' "$build_output" >&2
+    fi
+  else
+    IMAGE_READY=0
+    fail_check 'API image build'
+    [ -z "$build_output" ] || printf '%s\n' "$build_output" >&2
+  fi
+else
+  IMAGE_READY=0
+  fail_check 'API image input digest'
+  printf '%s\n' "$cache_info" >&2
+fi
+
+if [ "$IMAGE_READY" = 1 ]; then
+  run_check 'repository-wide settings validation (isolated API image, no network, read-only checkout)' \
+    docker run --rm --network none \
+      --mount "type=bind,source=$REPO_ROOT,target=/repo,readonly" \
+      --workdir /repo --env RAG_TEST_API_DIR=/repo/api \
+      "$IMAGE" python3 /repo/scripts/verify/prepush_runner.py \
+      /repo/scripts/tests/test_settings_validation.py
+else
+  fail_check 'settings validation not run because the isolated API image is unavailable'
+fi
+
+if [ ! -d "$REPO_ROOT/scripts/tests" ]; then
+  fail_check 'embedded-copy test directory is missing'
+else
+  if implementation_files=$(find "$REPO_ROOT/scripts/tests" -maxdepth 1 -type f \
+      -name 'test_*_implementation.py' -print | LC_ALL=C sort); then
+    test_count=0
+    if [ -n "$implementation_files" ]; then
+      while IFS= read -r test_file; do
+        [ -n "$test_file" ] || continue
+        test_count=$((test_count + 1))
+        run_check "embedded-copy check $(basename "$test_file")" \
+          env -u RAG_TEST_API_DIR python3 "$RUNNER" "$test_file"
+      done <<< "$implementation_files"
+    fi
+    if [ "$test_count" -eq 0 ]; then
+      fail_check 'no test_*_implementation.py files were discovered'
+    fi
+  else
+    fail_check 'embedded-copy test discovery failed'
+  fi
+fi
+
+if [ "$FAILURES" -eq 0 ]; then
+  printf 'Pre-push gate passed: all checks ran and passed.\n'
+  exit 0
+fi
+printf 'Pre-push gate failed: %s check(s) failed or were not run.\n' "$FAILURES" >&2
+exit 1
+```
+
+### scripts/tests/test_prepush.py
+
+Host-only regressions for the pre-push gate helpers and isolation rules (#506).
+
+```python
+"""Host-only regressions for the stack-free pre-push gate (#506).
+
+Run: python3 scripts/tests/test_prepush.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+VERIFY = ROOT / 'scripts/verify'
+sys.path.insert(0, str(VERIFY))
+import prepush_cache  # noqa: E402
+import prepush_runner  # noqa: E402
+
+
+class ImageIdentityTests(unittest.TestCase):
+    def test_unreadable_context_traversal_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            with patch.object(prepush_cache.os, 'walk', side_effect=OSError('unreadable context')):
+                with self.assertRaisesRegex(OSError, 'unreadable context'):
+                    prepush_cache.input_digest(context)
+
+    def test_api_build_context_changes_get_a_new_image_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            dockerfile = context / 'Dockerfile'
+            requirements = context / 'requirements.txt'
+            source = context / 'main.py'
+            dockerfile.write_text('FROM python:3.11-slim\n')
+            requirements.write_text('fastapi==1.0\n')
+            source.write_text('value = 1\n')
+            first = prepush_cache.input_digest(context)
+            self.assertEqual(len(first), 64)
+            self.assertRegex(prepush_cache.image_tag(first), r'^rag-prepush-api:[0-9a-f]{24}$')
+            dockerfile.write_text('FROM python:3.11\n')
+            changed_dockerfile = prepush_cache.input_digest(context)
+            self.assertNotEqual(changed_dockerfile, first)
+            self.assertNotEqual(prepush_cache.image_tag(changed_dockerfile), prepush_cache.image_tag(first))
+            dockerfile.write_text('FROM python:3.11-slim\n')
+            requirements.write_text('fastapi==2.0\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+            requirements.write_text('fastapi==1.0\n')
+            source.write_text('value = 2\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_runner_rejects_empty_discovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'empty.py'
+            test_file.write_text('# intentionally empty\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('no tests discovered', details)
+
+    def test_runner_rejects_skipped_repository_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'skipped.py'
+            test_file.write_text(
+                'import unittest\n'
+                'class Checks(unittest.TestCase):\n'
+                ' def test_repository(self): self.skipTest("repository mount missing")\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('repository mount missing', details)
+
+    def test_runner_preserves_normal_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'passing.py'
+            test_file.write_text(
+                'import unittest\n'
+                'class Checks(unittest.TestCase):\n'
+                ' def test_ok(self): self.assertTrue(True)\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertTrue(ok, details)
+
+
+class GateIsolationTests(unittest.TestCase):
+    def test_script_uses_only_its_content_addressed_image_and_isolated_container(self):
+        text = (VERIFY / 'prepush.sh').read_text()
+        cache = (VERIFY / 'prepush_cache.py').read_text()
+        self.assertIn('rag-prepush-api:', cache)
+        self.assertIn('docker image inspect', text)
+        self.assertIn('org.rag.prepush.input-sha256', text)
+        self.assertIn('--network none', text)
+        self.assertIn('--mount "type=bind,source=$REPO_ROOT,target=/repo,readonly"', text)
+        self.assertIn('--env RAG_TEST_API_DIR=/repo/api', text)
+        self.assertNotRegex(text, r'\bdocker\s+compose\b')
+        self.assertNotRegex(text, r'\bdocker\s+volume\b')
+        self.assertNotRegex(text, r'--(?:tag|-t)(?:=|\s+)(?:rag-docker|rag-verify)')
+
+    def test_script_discovers_implementation_checks_and_fails_closed(self):
+        text = (VERIFY / 'prepush.sh').read_text()
+        self.assertIn("-name 'test_*_implementation.py'", text)
+        self.assertIn('no test_*_implementation.py files were discovered', text)
+        self.assertIn('FAILURES=$((FAILURES + 1))', text)
+        self.assertIn('exit 1', text)
+
+
+DOCKER_STUB = r'''#!/usr/bin/env python3
+"""Controlled docker shim for exercising prepush.sh without starting Docker."""
+import json
+import os
+import subprocess
+import sys
+
+state = os.environ['PREPUSH_STUB_STATE']
+args = sys.argv[1:]
+with open(os.path.join(state, 'calls.jsonl'), 'a') as stream:
+    stream.write(json.dumps(args) + '\n')
+labels_path = os.path.join(state, 'labels.json')
+if os.path.exists(labels_path):
+    with open(labels_path) as stream:
+        labels = json.load(stream)
+else:
+    labels = {}
+
+if args[:2] == ['image', 'inspect']:
+    image = args[-1]
+    if image not in labels:
+        raise SystemExit(1)
+    print(labels[image])
+elif args[0] == 'build':
+    if os.environ.get('PREPUSH_STUB_FAIL_BUILD') == '1':
+        print('stubbed build failure', file=sys.stderr)
+        raise SystemExit(1)
+    image = args[args.index('--tag') + 1]
+    digest_label = args[args.index('--label') + 1]
+    labels[image] = digest_label.split('=', 1)[1]
+    with open(labels_path, 'w') as stream:
+        json.dump(labels, stream)
+elif args[0] == 'run':
+    image_index = next(index for index, value in enumerate(args)
+                       if value.startswith('rag-prepush-api:'))
+    root = os.environ['PREPUSH_STUB_ROOT']
+    command = [value.replace('/repo', root) for value in args[image_index + 1:]]
+    environment = dict(os.environ, RAG_TEST_API_DIR=os.path.join(root, 'api'))
+    raise SystemExit(subprocess.run(command, env=environment).returncode)
+else:
+    print('unexpected docker call: {}'.format(args), file=sys.stderr)
+    raise SystemExit(97)
+'''
+
+PASSING_TEST = (
+    'import unittest\n'
+    'class Checks(unittest.TestCase):\n'
+    '    def test_ok(self): self.assertTrue(True)\n'
+    'if __name__ == "__main__": unittest.main()\n')
+
+
+class GateRunTests(unittest.TestCase):
+    """Exercise the shell gate against a fixture repository and a docker shim."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / 'repo'
+        self.state = base / 'state'
+        self.stub_bin = base / 'bin'
+        for folder in (self.root / 'api', self.root / 'scripts/tests',
+                       self.root / 'scripts/verify', self.state, self.stub_bin):
+            folder.mkdir(parents=True)
+        for name in ('prepush.sh', 'prepush_cache.py', 'prepush_runner.py'):
+            shutil.copy(VERIFY / name, self.root / 'scripts/verify' / name)
+        (self.root / 'api/Dockerfile').write_text('FROM python:3.12-slim\n')
+        (self.root / 'api/requirements.txt').write_text('fastapi==1.0\n')
+        (self.root / 'IMPLEMENTATION.md').write_text('# fixture\n')
+        (self.root / 'scripts/tests/test_settings_validation.py').write_text(PASSING_TEST)
+        (self.root / 'scripts/tests/test_fixture_implementation.py').write_text(PASSING_TEST)
+        stub = self.stub_bin / 'docker'
+        stub.write_text(DOCKER_STUB)
+        stub.chmod(0o755)
+        self.env = dict(os.environ)
+        self.env.update({
+            'PATH': '{}:{}'.format(self.stub_bin, self.env.get('PATH', '')),
+            'PREPUSH_STUB_STATE': str(self.state),
+            'PREPUSH_STUB_ROOT': str(self.root),
+        })
+        self.env.pop('RAG_TEST_API_DIR', None)
+
+    def gate(self):
+        calls_file = self.state / 'calls.jsonl'
+        calls_file.unlink(missing_ok=True)
+        result = subprocess.run(
+            ['bash', str(self.root / 'scripts/verify/prepush.sh')],
+            env=self.env, capture_output=True, text=True, timeout=120)
+        calls = ([json.loads(line) for line in calls_file.read_text().splitlines()]
+                 if calls_file.exists() else [])
+        return result, calls
+
+    def test_gate_runs_with_a_private_image_and_restricted_container(self):
+        result, calls = self.gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Pre-push gate passed', result.stdout)
+        self.assertEqual(sorted({call[0] for call in calls}), ['build', 'image', 'run'])
+        build = next(call for call in calls if call[0] == 'build')
+        self.assertRegex(build[build.index('--tag') + 1], r'^rag-prepush-api:[0-9a-f]{24}$')
+        run = next(call for call in calls if call[0] == 'run')
+        self.assertIn('--rm', run)
+        self.assertEqual(run[run.index('--network') + 1], 'none')
+        self.assertIn('type=bind,source={},target=/repo,readonly'.format(self.root), run)
+        self.assertIn('RAG_TEST_API_DIR=/repo/api', run)
+        self.assertNotIn('compose', [call[0] for call in calls])
+        self.assertNotIn('volume', [call[0] for call in calls])
+
+    def test_gate_reuses_a_matching_image_then_rebuilds_for_changed_inputs(self):
+        self.assertEqual(self.gate()[0].returncode, 0)
+        cached, calls = self.gate()
+        self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+        self.assertNotIn('build', [call[0] for call in calls])
+        self.assertIn('API image cache matches this checkout', cached.stdout)
+        (self.root / 'api/requirements.txt').write_text('fastapi==2.0\n')
+        changed, calls = self.gate()
+        self.assertEqual(changed.returncode, 0, changed.stdout + changed.stderr)
+        self.assertIn('build', [call[0] for call in calls])
+        self.assertIn('API image built for this checkout', changed.stdout)
+
+    def test_gate_fails_when_an_embedded_copy_check_fails(self):
+        (self.root / 'scripts/tests/test_fixture_implementation.py').write_text(
+            PASSING_TEST.replace('self.assertTrue(True)', 'self.fail("copy drift")'))
+        result, _ = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FAIL: embedded-copy check test_fixture_implementation.py',
+                      result.stderr)
+
+    def test_gate_fails_closed_on_skipped_or_empty_settings_checks(self):
+        settings = self.root / 'scripts/tests/test_settings_validation.py'
+        cases = (
+            ('skipped', PASSING_TEST.replace('self.assertTrue(True)',
+                                             'self.skipTest("fixture skip")')),
+            ('empty', '# no checks discovered\n'),
+        )
+        for name, contents in cases:
+            with self.subTest(name=name):
+                settings.write_text(contents)
+                result, _ = self.gate()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('FAIL: repository-wide settings validation', result.stderr)
+
+    def test_gate_fails_if_the_api_image_cannot_be_built(self):
+        self.env['PREPUSH_STUB_FAIL_BUILD'] = '1'
+        result, calls = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FAIL: API image build', result.stderr)
+        self.assertNotIn('run', [call[0] for call in calls])
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
+### scripts/tests/test_prepush_implementation.py
+
+Host-only exact-copy checks for the pre-push gate and workflow guidance.
+
+```python
+"""Keep the pre-push gate, workflow and contributor instructions copyable."""
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+FILES = (
+    ('.github/workflows/verify.yml', 'yaml'),
+    ('CONTRIBUTING.md', 'markdown'),
+    ('scripts/verify/01_infrastructure.sh', 'bash'),
+    ('scripts/verify/README.md', 'markdown'),
+    ('scripts/verify/prepush.sh', 'bash'),
+    ('scripts/verify/prepush_cache.py', 'python'),
+    ('scripts/verify/prepush_runner.py', 'python'),
+    ('scripts/tests/test_ci_workflow.py', 'python'),
+    ('scripts/tests/test_prepush.py', 'python'),
+    ('scripts/tests/test_prepush_implementation.py', 'python'),
+)
+
+
+def embedded_copy(document, name, language):
+    header = '### {}\n\n'.format(name)
+    start = document.index(header) + len(header)
+    if language == 'markdown':
+        fence_pattern = r'(?m)^(?P<fence>`{4,}|~{4,})'
+    else:
+        fence_pattern = r'(?m)^(?P<fence>`{3,}|~{3,})'
+    opening = re.search(
+        fence_pattern + re.escape(language) + r'[ \t]*\n', document[start:])
+    if opening is None:
+        raise ValueError('could not find opening fence for {}'.format(name))
+    fence = opening.group('fence')
+    content_start = start + opening.end()
+    closing = re.search(
+        r'(?m)^' + re.escape(fence[0]) + r'{' + str(len(fence)) + r',}[ \t]*$',
+        document[content_start:])
+    if closing is None:
+        raise ValueError('could not find closing fence for {}'.format(name))
+    content_end = content_start + closing.start()
+    if content_end > content_start and document[content_end - 1] == '\n':
+        content_end -= 1
+    return document[content_start:content_end]
+
+
+class EmbeddedPrepushTests(unittest.TestCase):
+    def test_implementation_copies_match_the_checkout(self):
+        document = (ROOT / 'IMPLEMENTATION.md').read_text()
+        for name, language in FILES:
+            with self.subTest(file=name):
+                self.assertEqual(embedded_copy(document, name, language),
+                                 (ROOT / name).read_text().rstrip('\n'))
+
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
 ### .github/workflows/verify.yml
 
 The CI run of the verification suite on every pull request to `develop` or
-`main` (#24) and on every push to `develop` (#1036); see "Continuous
+`main` (#24) and on every push to `develop` (#1036); superseded runs are cancelled per PR or push ref (#538); see "Continuous
 integration" in `scripts/verify/README.md`.
 
 ```yaml
@@ -60062,6 +60819,12 @@ on:
     branches: [develop, main]
   push:
     branches: [develop]
+
+# Superseded runs waste minutes; use the PR number for pull requests and the branch ref for develop pushes.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 jobs:
@@ -60360,7 +61123,7 @@ copies, run by `01_infrastructure.sh`.
 
 ```python
 """Host-only check of the CI workflow that runs the verify suite on pull requests
-and on pushes to develop (#24, #1036).
+and on pushes to develop (#24, #1036, #538).
 
 Reads .github/workflows/verify.yml as text: its trigger, permissions and
 action pins, the stack.sh up / all.sh / stack.sh down sequence on the
@@ -60459,6 +61222,13 @@ def step_with(text, needle):
 
 
 class TriggerAndPermissionTests(unittest.TestCase):
+    def test_superseded_runs_cancel_per_pr_or_push_ref(self):
+        self.assertEqual(top_block(workflow(), 'concurrency'), [
+            'concurrency:',
+            '  group: verify-${{ github.event.pull_request.number || github.ref }}',
+            '  cancel-in-progress: true',
+        ])
+
     def test_runs_on_pull_requests_to_develop_and_main_and_pushes_to_develop(self):
         text = workflow()
         self.assertEqual(top_block(text, 'on'),
@@ -60518,6 +61288,51 @@ class SuiteTests(unittest.TestCase):
                        'bash scripts/verify/stack.sh down'):
             with self.subTest(step=needle):
                 self.assertIn('if: always()', step_with(text, needle)[1])
+
+
+class WorkflowRegressionCoverageTests(unittest.TestCase):
+    def test_only_cache_exports_may_fail_softly_in_either_job(self):
+        text = workflow()
+        soft_steps = []
+        for name in ('verify', 'external-ollama'):
+            job_text = job(text, name)
+            for step in steps(job_text):
+                if re.search(r'(?m)^\s*continue-on-error:', code(step)):
+                    soft_steps.append((name, step))
+            for needle in ('bash scripts/verify/stack.sh up', 'bash scripts/verify/all.sh'):
+                with self.subTest(job=name, step=needle):
+                    self.assertNotRegex(code(step_with(job_text, needle)[1]), r'(?m)^\s*continue-on-error:')
+            export = step_with(job_text, 'id: export')[1]
+            self.assertIn('continue-on-error: true', code(export))
+        self.assertEqual(len(soft_steps), 2)
+        for name, step in soft_steps:
+            with self.subTest(job=name):
+                self.assertIn('id: export', step)
+
+    def test_cache_hydration_is_conditional_for_both_jobs(self):
+        verify_load = step_with(verify_job(), 'name: Load the cached models')[1]
+        self.assertIn("if: steps.cache.outputs.cache-hit == 'true'", code(verify_load))
+        external_pull = step_with(external_job(), 'name: Pull the models into the native Ollama')[1]
+        self.assertIn('HIT: ${{ steps.cache.outputs.cache-hit }}', external_pull)
+        self.assertIn('[ "$HIT" = true ]', external_pull)
+        self.assertIn('sudo cp -a "$RUNNER_TEMP/native-models/." "$store/"', external_pull)
+
+    def test_verify_model_copy_containers_keep_their_isolation_and_mount_flags(self):
+        load = code(step_with(verify_job(), 'name: Load the cached models')[1])
+        self.assertIn('docker run --rm --network none', load)
+        self.assertIn('/cache:ro', load)
+        export = code(step_with(verify_job(), 'id: export')[1])
+        self.assertIn('docker run --rm --network none --user "$(id -u):$(id -g)"', export)
+        self.assertIn('rag-verify-ollama-models:/copy:ro', export)
+
+    def test_both_jobs_publish_stack_environment_and_timestamped_logs(self):
+        for name, job_text in (('verify', verify_job()), ('external-ollama', external_job())):
+            with self.subTest(job=name):
+                start = code(step_with(job_text, 'bash scripts/verify/stack.sh up')[1])
+                self.assertIn('>> "$GITHUB_ENV"', start)
+                self.assertNotIn('GITHUB_OUTPUT', start)
+                logs = code(step_with(job_text, 'docker compose -p rag-verify logs')[1])
+                self.assertIn('--timestamps', logs)
 
 
 class ModelCacheTests(unittest.TestCase):
@@ -70104,7 +70919,8 @@ if (require.main === module) (async () => {
 // Q&A answers belong to the query that produced them (#511). Every API call is
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
-// after a newer query. Non-ASCII UI text is written as \u escapes.
+// after a newer query. The page also says when the account can use no collection
+// (#1128). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -70123,12 +70939,14 @@ const reply = (answer, over = {}) => ({
 });
 
 // Each POST /api/query gets its own held answer, in the order the page sent them.
-function qaOpen(held) {
+// `routes` replaces or adds answers.
+function qaOpen(held, routes = {}) {
   return {
     role: 'engineer', path: '/qa', routes: {
       'GET /api/collections': json(200, { collections: COLS }),
       'GET /api/retrieval/config/*': call => json(200, retrievalConfig(call.path.split('/').pop())),
       'POST /api/query': () => { const h = hold(); held.push(h); return h; },
+      ...routes,
     },
   };
 }
@@ -70272,12 +71090,96 @@ function qaCases() {
     await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
     assert.equal((await shown(s.page)).answer, 'Answer on B.');
   });
+  // T9: a stale response that arrives while the latest query is still in flight
+  // neither shows itself nor ends the latest query's wait.
+  add('A late A answer that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A answer was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A answer ended B's wait");
+    await fill(s.page, 'textarea', 'Third question?');
+    await ctrlEnter(s.page);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(queries(s).length, 2, 'Ctrl+Enter sent a query while B was still in flight');
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T10: the same, for a stale failure.
+  add('A late A failure that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], apiError(500, 'INTERNAL_ERROR', 'Synthetic failure on A.'), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A failure was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A failure ended B's wait");
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T11: a collection change keeps the question and the citations toggle.
+  add('Changing the collection keeps the question and the citations toggle', async (s, held) => {
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply('Answer on A.')), 'Question on A?');
+    await choose(s.page, B);
+    const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
+    assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
+  });
+  return cases;
+}
+
+// The page's message for an account that can use no collection (#1128).
+const NO_COLLECTIONS = 'No collections yet: import documents, or ask an AI Engineer for access.';
+const LIST_FAILED = 'Could not load the collections:';
+const notices = page => page.evaluate(want => ({
+  message: document.body.innerText.includes(want),
+  alert: document.querySelector('[role=alert]')?.textContent.trim() || null,
+  asError: [...document.querySelectorAll('p.text-red-600')].some(p => p.textContent.includes(want)),
+}), NO_COLLECTIONS);
+
+function noCollectionsCases() {
+  const cases = [];
+  const add = (name, list, run) => cases.push({ name, open: qaOpen([], { 'GET /api/collections': list }), run });
+
+  add('An empty collection list shows the no-collections message, not as an error', json(200, { collections: [] }), async s => {
+    await waitText(s.page, NO_COLLECTIONS);
+    assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+  });
+  const list = hold();
+  add('The no-collections message is not shown while the list is loading, nor once it has collections', () => list, async s => {
+    await waitText(s.page, 'Ask a Question');
+    await waitFor(s.page, () => document.querySelector('select'), 'the collection select');
+    assert.equal((await notices(s.page)).message, false, 'the message was shown while the list was loading');
+    list.release(json(200, { collections: COLS }));
+    await ready(s.page);
+    assert.equal((await notices(s.page)).message, false, 'the message was shown with two collections');
+  });
+  let failing = true;
+  add('A failed list shows only its alert, and a Retry that loads an empty list shows the message instead',
+    () => failing ? apiError(500, 'INTERNAL_ERROR', 'Synthetic list failure.') : json(200, { collections: [] }), async s => {
+      await waitText(s.page, LIST_FAILED);
+      assert.equal((await notices(s.page)).message, false, 'the message was shown with the alert');
+      failing = false;
+      await press(s.page, 'Retry');
+      await waitText(s.page, NO_COLLECTIONS);
+      assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+    });
   return cases;
 }
 
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
+  await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
 }
 
 module.exports = { runQaPageTests };
