@@ -163,6 +163,11 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Saved retrieval settings per collection:** `GET /api/retrieval/config/{collection}`,
   `POST /api/retrieval/config`. Where: `api/routers/retrieval_config.py`,
   `api/services/retrieval_config.py`.
+- **Saved answer settings per collection:** rules, scope, set replies, hand-off topics and a
+  temperature for that collection's answers, added to the built-in prompt:
+  `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
+  the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
+  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
   service; the cause is logged, not sent. Where: `api/routers/query.py`.
 

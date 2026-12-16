@@ -38,7 +38,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from services import collection_writes, jobstore
+from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
 from services import parts, sources, splitter
@@ -834,6 +834,10 @@ def _run(job_id: str, collection: str, operation: str, params: dict, *, source_c
         telemetry.outcome("error", exc)
         finish(status="failed", error_code=exc.code, error=exc.message,
                error_detail=exc.detail)
+    except answer_config.InvalidAnswerSettings as exc:
+        # Found before the collection is replaced, so it is unchanged (#1106).
+        telemetry.outcome("error", exc)
+        finish(status="failed", error_code="TUNE_FAILED", error=str(exc))
     except Exception as exc:                          # noqa: BLE001
         telemetry.outcome("error", exc)
         _log.exception("Tuning %r on %r failed", operation, collection)
