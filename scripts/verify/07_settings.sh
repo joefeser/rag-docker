@@ -13,6 +13,9 @@ check "settings embedded implementation copies match runtime" $?
 section "Settings refused before work, backends mocked (#386)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_settings_validation.py)
 check "test_settings_validation.py registered regression checks" $?
+section "Per-collection answer settings, backends mocked (#1106)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
+check "test_answer_config.py registered regression checks" $?
 section "Settings validation before work"
 RAG_API="$API" python3 ./settings_validation.py
 check "live settings validation and owned-fixture cleanup" $?

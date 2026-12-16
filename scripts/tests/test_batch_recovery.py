@@ -562,6 +562,25 @@ class RecoveryTests(unittest.TestCase):
                     config.unlink()
                     config.write_bytes(saved)
 
+    def test_linked_answer_settings_are_refused_before_cutover(self):
+        # #1106: never followed, and refused before the copy is made, since the
+        # copy would otherwise answer without its collection's rules.
+        folder = Path(settings.upload_dir) / 'answer_configs'
+        folder.mkdir()
+        outside = self.root / 'outside-answers.json'
+        outside.write_text(json.dumps({'collection': 'Corpus', 'rules': 'outside config bytes'}))
+        (folder / 'Corpus.json').symlink_to(outside)
+        with self.assertRaises(wc.answer_config.InvalidAnswerSettings) as error:
+            self.rebuild()
+        self.assertIn('not a regular file', str(error.exception))
+        self.assertNotIn('outside config bytes', str(error.exception))
+        self.assertEqual(self.cols.get('Corpus').rows, {r['id']: r for r in self.original})
+        self.assertEqual(list(self.cols.items), ['Corpus'])
+        self.assertFalse(list(recovery._root().glob('*.json')))
+        self.assertEqual([p.name for p in folder.iterdir()], ['Corpus.json'])
+        self.assertTrue((folder / 'Corpus.json').is_symlink())
+        self.assertIn('outside config bytes', outside.read_text())
+
     def test_duplicate_uuid_is_a_typed_refusal(self):
         # #890: a repeated UUID is refused with a ValueError subclass carrying
         # the key, and the reindex snapshot recognises it by type, not wording.

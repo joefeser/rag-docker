@@ -40,7 +40,10 @@ async def embed(text: str) -> list[float]:
         return embeddings[0] if embeddings else []
 
 
-async def _chat(model: str, system: str, user: str) -> str:
+async def _chat(model: str, system: str, user: str, temperature: float | None = None) -> str:
+    options = {"num_ctx": settings.ollama_num_ctx}
+    if temperature is not None:          # 0 is a setting too
+        options["temperature"] = temperature
     async with httpx.AsyncClient(timeout=300.0) as client:
         resp = await client.post(
             f"{_BASE}/api/chat",
@@ -52,7 +55,7 @@ async def _chat(model: str, system: str, user: str) -> str:
                 ],
                 "stream": False,
                 # In the request, never on the server, which may be shared (#673).
-                "options": {"num_ctx": settings.ollama_num_ctx},
+                "options": options,
                 "keep_alive": keep_alive(),
             },
         )
@@ -61,9 +64,10 @@ async def _chat(model: str, system: str, user: str) -> str:
 
 
 @telemetry.traced("ollama.chat")
-async def chat(system: str, user: str) -> str:
-    """A call to the answer model: query's reformulation and answer (#671)."""
-    return await _chat(settings.answer_model, system, user)
+async def chat(system: str, user: str, temperature: float | None = None) -> str:
+    """A call to the answer model: query's reformulation and answer (#671). With
+    no temperature the model's own default applies, and none is sent (#1106)."""
+    return await _chat(settings.answer_model, system, user, temperature)
 
 
 @telemetry.traced("ollama.chat")
