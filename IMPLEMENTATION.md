@@ -32684,7 +32684,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); six `POST`s, each sent once after about 5 s idle, never get a 502 (#1143, about 30 s); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); six `POST`s, each sent once after about 5 s idle, never get a 502, and the running API keeps an idle connection open for more than 8 s (#1143, about 40 s); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
 | `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
 | `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
@@ -51020,6 +51020,25 @@ for pause in 4.90 4.92 4.94 4.96 4.98 5.00; do
   codes="$codes $(api_post_code "/query" '{}')"
 done
 check_eq "a POST after about 5 s idle reaches the API, never a 502 (#1143)" "$codes" "422 422 422 422 422 422 422"
+
+# The same, without depending on timing: the running API must leave an idle
+# connection open well past uvicorn's default of 5 s. The check above passes
+# whenever a POST misses the few milliseconds of the close; this one can't.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'ENDPY'
+import http.client, select, sys
+conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
+conn.request('GET', '/health')
+conn.getresponse().read()
+sock = conn.sock
+if sock is None:
+    sys.exit('    the API closed the connection after one request')
+if select.select([sock], [], [], 8)[0]:
+    sys.exit('    the API closed an idle connection within 8 s')
+conn.request('GET', '/health')
+conn.getresponse().read()
+ENDPY
+)
+check "the running API keeps an idle connection open for more than 8 s (#1143)" $?
 
 (cd "$REPO_ROOT" && python3 - <<'ENDPY'
 import json, subprocess

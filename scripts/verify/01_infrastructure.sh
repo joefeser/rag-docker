@@ -168,6 +168,25 @@ for pause in 4.90 4.92 4.94 4.96 4.98 5.00; do
 done
 check_eq "a POST after about 5 s idle reaches the API, never a 502 (#1143)" "$codes" "422 422 422 422 422 422 422"
 
+# The same, without depending on timing: the running API must leave an idle
+# connection open well past uvicorn's default of 5 s. The check above passes
+# whenever a POST misses the few milliseconds of the close; this one can't.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'ENDPY'
+import http.client, select, sys
+conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
+conn.request('GET', '/health')
+conn.getresponse().read()
+sock = conn.sock
+if sock is None:
+    sys.exit('    the API closed the connection after one request')
+if select.select([sock], [], [], 8)[0]:
+    sys.exit('    the API closed an idle connection within 8 s')
+conn.request('GET', '/health')
+conn.getresponse().read()
+ENDPY
+)
+check "the running API keeps an idle connection open for more than 8 s (#1143)" $?
+
 (cd "$REPO_ROOT" && python3 - <<'ENDPY'
 import json, subprocess
 ids = subprocess.check_output(['docker', 'compose', 'ps', '-q'], text=True).split()
