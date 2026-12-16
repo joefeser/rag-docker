@@ -246,6 +246,15 @@ without `Host` has an empty host and gets 421 too (HTTP/1.1 without `Host` keeps
 | `/api/` | `http://api:8000/` | Strip `/api` prefix. Forwards the browser's `Host` with its port (`$http_host`), which the API compares with `Origin` (§3.1.8), and the client address as `X-Real-IP`. Request body at most 512 MB, for the whole request (every file of a multi-file upload together), and streamed to the API rather than buffered to nginx's disk first (`proxy_request_buffering off`). Read timeout 300 s, connect timeout 10 s |
 | `/` | `http://ui:3000/` | SPA fallback to `index.html` |
 
+**Idle connections to the API (#1143).** nginx keeps idle connections to the API and reuses them (its default since
+1.29.7). It closes one after 60 s (`keepalive_timeout 60s` in `upstream api`, in both `proxy/nginx.conf` and
+`proxy/nginx.lan.conf`), and uvicorn after 75 s (`--timeout-keep-alive 75` in `api/Dockerfile`). The API's value must
+stay the longer one, so that nginx always closes first. Otherwise nginx can send a request on a connection uvicorn is
+just closing: it repeats a failed `GET` on another connection, but not a `POST`, which then gets a `502` while the API
+is healthy. No retry of `POST` requests is configured. The other two upstreams need no setting: the UI serves only
+`GET` and `HEAD`, which nginx repeats, and the Ollama relay (§2.7) keeps no idle connections, because its
+`proxy_pass` names an address and not an `upstream` block.
+
 ### 2.3 Model Initialization
 
 The `ollama` service uses a custom entrypoint script (`ollama/entrypoint.sh`) that starts the Ollama server and then pulls required models. Compose mounts it read-only at `/entrypoint.sh` and runs it as `["/bin/bash", "/entrypoint.sh"]`, so it needs no executable bit (§11.5).
@@ -3595,7 +3604,7 @@ Developer also Data and Tune, an Engineer also Admin.
 
 **Elements:**
 
-- Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575).
+- Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575). When the list loads and is empty, because the account can use no collection, the page says "No collections yet: import documents, or ask an AI Engineer for access."; it says nothing of the kind while the list is loading or after it failed (#1128).
 - Question text input (multi-line, submit via "Ask" button or Ctrl+Enter; plain Enter inserts a newline).
 - Citations toggle (checkbox, off by default, labeled "Show source citations").
 - Answer display area (markdown-rendered).
@@ -4898,8 +4907,16 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       every API call by request interception and holds each query's answer until the check
       releases it: an answer and a failure for A released after the switch to B, an answer
       released after A→B→A, two queries in flight released latest first, a second Ctrl+Enter
-      while loading, an answer and an error on screen when the collection changes, and Ask
-      used on B while A is still in flight. All eight checks fail on the code before #511.*
+      while loading, an answer and an error on screen when the collection changes, Ask used on
+      B while A is still in flight, an answer and a failure for A that arrive while B is in
+      flight (B is still awaited), and the question and the citations toggle kept when the
+      collection changes. All of them fail on the code before #511 except the last, a guard
+      for the question and the toggle.*
+- [x] The Q&A page says "No collections yet: import documents, or ask an AI Engineer for access." when the collection list loads and is empty, and not while the list is loading, after it failed, or when it has a collection (#1128).
+      *Evidence: `scripts/verify/browser/qa_page.js` (suite 06, through `ui_criteria.js`) answers
+      the list with an empty one (the message shows, not as an alert or in the error colour),
+      holds it and then releases two collections (no message before or after), and fails it
+      until **Retry** loads an empty one (the alert alone, then the message alone).*
 - [x] Logging in through the login page opens `/qa` as the account's role; the session is an HttpOnly, `SameSite=Strict` cookie that page scripts can't read, nothing about the user is kept in browser storage, the session persists across navigation and reloads, and Log out ends it at the API and returns to the login page (#25).
       *Evidence: `scripts/verify/browser/ui_criteria.js` (suite 06) logs in with the harness's engineer through the form against the real API, and checks the cookie, storage, navigation and logout (chosen from the account menu).*
 - [x] Login page, setup-required page, forced and voluntary password change, the API's messages for a failed or throttled login, and the return to the login or password page on `401 AUTH_REQUIRED` or `403 PASSWORD_CHANGE_REQUIRED` (#25).
@@ -5013,7 +5030,13 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       never a JSON syntax error).*
 
 - [x] Retrieval save confirmations and errors stay with their selection generation; the newest acknowledged success survives a newer failure and publishes at most once.
-  *Evidence: `browser/query_config.js` stale success/failure, both acknowledged-success response orders, superseded notices/errors, independent notice timers and three-save edited-draft cases.*
+      *`scripts/verify/browser/query_config.js` (suite 06) holds each save's response and releases
+      it late, after a newer save or after the selection changed: a stale success or failure
+      shows no notice and changes no settings; an acknowledged success is kept whichever of it
+      and a newer failure answers first; a superseded notice or error goes, and each "Saved!"
+      has its own timer; with three saves, the late oldest one neither replaces the edited draft
+      nor shows "Saved!", and the newest one's error stays; and a failure after a published save
+      shows its error and keeps the failed draft, while the next query uses the saved settings.*
 
 - [x] Running and recent jobs on the pages (#617, §7.15): an ingest started on the Import page,
       the page left and opened again, is listed, opens by itself and shows its result once it ends;
@@ -5153,6 +5176,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: `scripts/tests/test_prepush.py`, run on the host by suite 01, runs the gate with a Docker shim for missing prerequisites, failed/skipped/empty settings checks, no embedded-copy discovery, and an embedded-copy failure; its cache tests cover ignored entries, symlinks, unsupported entries, unreadable traversal and malformed image digests. `scripts/tests/test_prepush_implementation.py` checks the embedded copies.*
 - [x] `scripts/verify/stack.sh run` checks, once, after the verify lock and before anything is built, for other rag-docker Compose projects that are running (#608): a running container counts when its `com.docker.compose.project.config_files` label lists a `docker-compose.yml` in a folder that holds `scripts/verify/stack.sh`; `rag-verify` never counts, and each project is named once, sorted. By default it names them in a warning on stderr (shared Docker memory can fail an LLM check, the `docker compose -p <name> stop` command, and the opt-in) and the run goes on with its exit status unchanged; with `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it exits 2 before any `docker compose` call and releases the verify lock; any other value exits 2 before any Docker command. A failed `docker ps` finds nothing. `up` doesn't check.
   *Evidence: `scripts/tests/test_verify_stack.py` `OtherProjectsTests`, with Docker stubbed.*
+- [x] The API keeps an idle connection open longer than the proxy does, in the default and the LAN configuration, so a `POST` after an idle pause doesn't get a 502 from a connection the API is just closing (#1143, §2.2). Both values are set explicitly, and nothing retries a `POST`.
+  *Evidence: `scripts/tests/test_proxy_keepalive.py`, run on the host by suite 01, reads uvicorn's `--timeout-keep-alive` from `api/Dockerfile` and `keepalive_timeout` from both nginx files, and fails when one is missing or the API's isn't the longer. Suite 01 also sends a `POST /query` through the running proxy and then six more, each after about 5 s idle, and expects the API's own 422 every time. That check can't force the race, which lasts milliseconds; the host test is the one that always fails on a wrong order.*
 
 - [ ] Request and dependency tracing classify Weaviate 4.23.1 timeouts as `timeout` and its connection, startup, gRPC-unavailable and closed-client failures as `connection`, including a connection error in `__cause__`; API 4xx responses retain `rag.outcome=error` with unset server-span status and 5xx responses set server-span status `ERROR` (#283, #507). Rollback deletion and listed-name iteration have dependency spans.
   *Evidence pending: `scripts/tests/test_tracing.py` and `scripts/tests/test_tracing_review.py` in the built API image with `--network none` (suite 01), after Mike's clean security review and explicit go-ahead; these tests have not been run.*

@@ -251,7 +251,7 @@ against" below).
 | Command | What it does |
 |---|---|
 | `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
+| `stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -279,7 +279,8 @@ What makes it separate from the live stack:
 - **A copy of the models.** The Ollama models are copied once from the live
   `rag-docker_ollama_models` into the volume `rag-verify-ollama-models` (about
   2.5 GB). Every `up` checks the copy against the live store by sha256 and
-  repairs any difference. The live volume is mounted read-only, in a throwaway
+  repairs any difference. Symlinks in the copy are deleted first, never
+  followed (#156). The live volume is mounted read-only, in a throwaway
   container with no network, and only for that copy. The copy is kept by
   `down`, so later runs don't copy again. With no live model volume, the copy
   is skipped and the verify project's Ollama pulls the models into it, which
@@ -296,8 +297,16 @@ What makes it separate from the live stack:
   copy; anything but the proxy published, on loopback at the verify port; a
   mount other than a volume or a read-only bind from inside the checkout
   (never its `exports` folder), apart from the api's own exports folder; and
-  the Docker socket. It can't see `env_file`, which compose merges into the
-  environment.
+  the Docker socket. `env_file`, which compose merges into the environment,
+  is read from `docker compose config --no-env-resolution` and refused; a
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -382,14 +391,19 @@ reason. By default `run` names them in a warning, with the command to stop one
 (`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
 live `rag-docker` stack runs beside the verify project. With
 `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
-anything is built or removed; with any value other than `0` or `1`, `run`
-exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
-failed `docker ps`, means nothing is seen. `up` doesn't check.
+anything is built or removed; with any value other than unset, empty, `0` or
+`1`, `run` exits 2 like a bad argument. A project whose checkout has moved or
+can't be read, or a failed `docker ps`, means nothing is seen. `up` doesn't
+check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
-reviewing what a branch runs is the security review's job.
+reviewing what a branch runs is the security review's job. The verify
+containers can also reach the host's ports through `host.docker.internal`,
+the live stack's 8080 included. That is an accepted residual risk (#156):
+the suites already have full access to Docker, and external-Ollama mode
+needs that path to reach the host's Ollama.
 
 ### The live stack is refused
 
@@ -1234,7 +1248,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); six `POST`s, each sent once after about 5 s idle, never get a 502, and the running API keeps an idle connection open for more than 8 s (#1143, about 40 s); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
 | `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
 | `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
@@ -1327,10 +1341,14 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
+| `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
+| `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
+| `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
+| `../tests/test_proxy_keepalive.py` | host-only: uvicorn's `--timeout-keep-alive` (`api/Dockerfile`) is longer than nginx's `keepalive_timeout` for the API in `proxy/nginx.conf` and `proxy/nginx.lan.conf`, both are set, no compose file replaces the api's command, and the embedded copies match (#1143); registered by `01_infrastructure.sh` |
 | `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
 | `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; both scripts use the project name Compose gives in the checkout (an override `name:`, with `COMPOSE_PROJECT_NAME` from the environment or `.env` winning, and the files in `COMPOSE_FILE`), and stop, printing no value from `.env`, when Compose refuses the configuration (#1121); the closing hint gives the command the stack was started with, or general examples when the containers' labels are missing or differ (#1131); `--restart` starts again only the service that ran, in the same container, also after a failed volume, a stop that fails and a SIGTERM (one that cuts the stop short included), with the project folder the stack was started in, reports a failing start, and refuses before stopping anything when the labels differ, Compose can't read the files or the containers can't be listed (#1122); the README's restore example restores the five volumes every install has (#1123); the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
@@ -1405,6 +1423,54 @@ Two rules the hard way:
   strings passes and proves nothing. Several early versions of these tests
   passed vacuously — asserting on a selector that matched nothing, or comparing
   a count to itself.
+
+## Suites carried over on a re-review
+
+When a pull request is evaluated again, a suite whose inputs haven't changed
+since it last passed on that PR isn't run again: its result carries over, and
+the recap names the run it came from (#1088). `suite_inputs.py` decides this.
+CI, `all.sh`, `stack.sh` and the run before a release don't use it.
+
+**The map,** `suite_inputs.json`, places every tracked file:
+
+- `full_run`: files every suite depends on. A change to one reruns everything.
+- `suites`: for each suite of `all.sh`, `files` (what it runs or reads), `also`
+  (files it reads that still need a place elsewhere in the map, such as a whole
+  folder it only lists) and `refs` (files it reads from another git ref).
+- `no_suite`: files no suite reads.
+
+A pattern is a path in which `*` matches within one folder, with `**/` at the
+start for any folder and `/**` at the end for everything below one.
+
+**The decision.** `plan` hashes each suite's files and compares them with the
+record in the PR's latest recap. A suite runs again when its hash changed, or it
+failed last time or in this evaluation's targeted stage. Every suite runs when a
+`full_run` file changed, a file isn't in the map, the suites, the mode, the tool
+or the map changed, git ignores a `.env*` or `docker-compose*.yml` file in the
+checkout, or anything is missing, invalid or unreadable. The tool and the map come
+from the main checkout. The PR's own map can add inputs to it and never remove one.
+
+**The record.** `record` writes one only when the log shows exactly the planned
+suites and the checkout is still the one planned. A full run with a failure
+leaves none, and with no record the next head gets a full run.
+
+**Adding a file or a suite.** `test_suite_inputs.py` fails until it is in the map.
+Add a file to every suite that runs, reads or exercises it. Use `no_suite` only
+when no suite does, and `full_run` when in doubt. A new suite gets an entry under
+`suites`, in the order of `all.sh`.
+
+**Limits:**
+
+- An `api/` change reruns every suite.
+- `IMPLEMENTATION.md` is an input of most suites, so a change that also updates
+  a copy embedded there reruns those suites.
+- The hashes don't cover the machine: Docker's version, the model copy or the
+  host's Ollama.
+- The test finds the files that a suite's scripts and tests name in their text.
+  It can't find a name put together while the test runs, or a file only the
+  running service reads: whoever adds such a check adds its files to the map.
+- When the reviewer added a test file to the checkout, the next head gets a full
+  run unless that file is in it.
 
 ## Bundled-model integrity
 
@@ -1515,14 +1581,22 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
 cases: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -1879,8 +1953,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 

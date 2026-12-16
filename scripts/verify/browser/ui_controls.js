@@ -44,8 +44,13 @@ const selected = (page, i) => page.evaluate(n => document.querySelectorAll('sele
 const modalOpen = page => page.evaluate(() => !!document.querySelector('.fixed.inset-0'));
 const waitSelected = (page, i, why) => waitFor(page, n => !!document.querySelectorAll('select')[n]?.value, why || 'the collection select to be filled', i);
 
+// The folders tempFiles made. They go after each section, not after uploadFile:
+// the browser reads a file only when its form is sent.
+const tempDirs = [];
+const removeTempDirs = () => tempDirs.splice(0).forEach(d => fs.rmSync(d, { recursive: true, force: true }));
 function tempFiles(names) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfyui-'));
+  tempDirs.push(dir);
   return names.map(n => { const f = path.join(dir, n); fs.writeFileSync(f, 'inert test file\n'); return f; });
 }
 async function queueFiles(page, names) {
@@ -1777,7 +1782,9 @@ function groupsCases() {
 
 async function runUiControlTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
-  const run = (section, cases) => S.runCases(browser, baseUrl, reporter, section, cases);
+  const run = async (section, cases) => {
+    try { await S.runCases(browser, baseUrl, reporter, section, cases); } finally { removeTempDirs(); }
+  };
   await run('Collections table and create modal (#400)', collectionsCases());
   await run('Import queue, sliders and "+ New" modal (#400)', importCases());
   await run('Navigation, roles and redirects (#400); the API enforces the roles (#25)', navigationCases());

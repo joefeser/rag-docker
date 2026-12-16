@@ -759,6 +759,11 @@ http {
 
     upstream api {
         server api:8000;
+        # How long an idle connection to the API is kept for reuse. Keep it below
+        # uvicorn's --timeout-keep-alive (api/Dockerfile), so nginx always closes
+        # first: a POST sent on a connection the API is just closing gets a 502,
+        # and nginx doesn't repeat a POST (#1143, scripts/tests/test_proxy_keepalive.py).
+        keepalive_timeout 60s;
     }
 
     upstream ui {
@@ -919,6 +924,11 @@ http {
 
     upstream api {
         server api:8000;
+        # How long an idle connection to the API is kept for reuse. Keep it below
+        # uvicorn's --timeout-keep-alive (api/Dockerfile), so nginx always closes
+        # first: a POST sent on a connection the API is just closing gets a 502,
+        # and nginx doesn't repeat a POST (#1143, scripts/tests/test_proxy_keepalive.py).
+        keepalive_timeout 60s;
     }
 
     upstream ui {
@@ -1076,7 +1086,11 @@ ENV HF_HUB_OFFLINE=1 \
 
 COPY . .
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Idle connections stay open longer here than in the proxy (keepalive_timeout in
+# proxy/nginx.conf and nginx.lan.conf), so the proxy always closes first: a POST
+# it sends on a connection uvicorn is just closing gets a 502 (#1143). Keep the
+# order; scripts/tests/test_proxy_keepalive.py checks it.
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]
 ```
 
 ### api/requirements.txt
@@ -27106,7 +27120,7 @@ const EXPLANATIONS: Record<string, string> = {
   overlap: 'Like Fixed Size, but each piece shares some text with the next one. This helps the system find answers that fall near a boundary. A good general-purpose choice.',
   language: 'Splits at natural sentence and paragraph breaks before falling back to character count. Keeps sentences intact. Recommended for most narrative documents.',
   context_aware: "Uses the document's own structure — headings, paragraphs, tables — to define boundaries. Best for structured reports, policies, or manuals with clear section headings.",
-  semantic: 'Groups sentences that are about the same topic together, regardless of their position. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
+  semantic: 'Groups consecutive sentences that are about the same topic, starting a new piece where the topic changes. Produces the most meaningful chunks but is the slowest option. Best for long, dense documents.',
 }
 
 export default function StrategyExplainer({ strategy }: { strategy: string }) {
@@ -27408,6 +27422,9 @@ export default function QAPage() {
   const [error, setError] = useState('')
   // A failed collection list is shown, not swallowed (#379).
   const [listError, setListError] = useState('')
+  // The list loaded and the account can use no collection. False while the list
+  // is loading and after a first load that failed (#1128).
+  const [noCollections, setNoCollections] = useState(false)
   // Each query belongs to a request generation (#511). A new question or a
   // collection change starts a new one; only the current generation's query
   // may show its answer or error, or end the loading state.
@@ -27421,6 +27438,7 @@ export default function QAPage() {
     api.getCollections().then(r => {
       setCollections(r.collections)
       setListError('')
+      setNoCollections(r.collections.length === 0)
       if (r.collections.length > 0) setCollection(c => c || r.collections[0].name)
     }).catch((e: unknown) => setListError(`Could not load the collections: ${e instanceof Error ? e.message : String(e)}`))
   }
@@ -27500,6 +27518,9 @@ export default function QAPage() {
           {listError}
           <button type="button" onClick={() => loadCollections()} className="ml-2 underline hover:text-red-800">Retry</button>
         </p>
+      )}
+      {noCollections && !listError && (
+        <p className="text-gray-600 text-sm mb-3">No collections yet: import documents, or ask an AI Engineer for access.</p>
       )}
       <textarea
         value={question}
@@ -31678,7 +31699,7 @@ against" below).
 | Command | What it does |
 |---|---|
 | `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
+| `stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -31706,7 +31727,8 @@ What makes it separate from the live stack:
 - **A copy of the models.** The Ollama models are copied once from the live
   `rag-docker_ollama_models` into the volume `rag-verify-ollama-models` (about
   2.5 GB). Every `up` checks the copy against the live store by sha256 and
-  repairs any difference. The live volume is mounted read-only, in a throwaway
+  repairs any difference. Symlinks in the copy are deleted first, never
+  followed (#156). The live volume is mounted read-only, in a throwaway
   container with no network, and only for that copy. The copy is kept by
   `down`, so later runs don't copy again. With no live model volume, the copy
   is skipped and the verify project's Ollama pulls the models into it, which
@@ -31723,8 +31745,16 @@ What makes it separate from the live stack:
   copy; anything but the proxy published, on loopback at the verify port; a
   mount other than a volume or a read-only bind from inside the checkout
   (never its `exports` folder), apart from the api's own exports folder; and
-  the Docker socket. It can't see `env_file`, which compose merges into the
-  environment.
+  the Docker socket. `env_file`, which compose merges into the environment,
+  is read from `docker compose config --no-env-resolution` and refused; a
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -31809,14 +31839,19 @@ reason. By default `run` names them in a warning, with the command to stop one
 (`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
 live `rag-docker` stack runs beside the verify project. With
 `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
-anything is built or removed; with any value other than `0` or `1`, `run`
-exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
-failed `docker ps`, means nothing is seen. `up` doesn't check.
+anything is built or removed; with any value other than unset, empty, `0` or
+`1`, `run` exits 2 like a bad argument. A project whose checkout has moved or
+can't be read, or a failed `docker ps`, means nothing is seen. `up` doesn't
+check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
-reviewing what a branch runs is the security review's job.
+reviewing what a branch runs is the security review's job. The verify
+containers can also reach the host's ports through `host.docker.internal`,
+the live stack's 8080 included. That is an accepted residual risk (#156):
+the suites already have full access to Docker, and external-Ollama mode
+needs that path to reach the host's Ollama.
 
 ### The live stack is refused
 
@@ -32661,7 +32696,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
 | `lock.sh` | one verify run at a time: a second `all.sh` or suite exits 3 while another is running, because runs share collection names, scratch files and fixtures. An inherited lock is trusted only while its holder is an ancestor, so a suite orphaned by a dead run exits 3 instead of acting on a later run's project (#184). Tested by `scripts/tests/test_verify_lock.sh` |
 | `fixtures.py` | the test corpus — six file types plus edge cases, stdlib only; `ui_ingest/` holds the files and `manifest.json` of suite 22 (#641) |
-| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
+| `01_infrastructure.sh` | §10.5 — ports, health, config lifecycle, startup sweeps; the proxy answers `Host` localhost and 127.0.0.1 and refuses another with 421 (#664); six `POST`s, each sent once after about 5 s idle, never get a 502, and the running API keeps an idle connection open for more than 8 s (#1143, about 40 s); registers the pre-push helper regressions and embedded-copy synchronization check (#506) |
 | `prepush.sh` | stack-free pre-push settings validation in a content-addressed API image plus automatic discovery of every embedded-copy check; no Compose or volume operations (#506) |
 | `prepush_cache.py` / `prepush_runner.py` | API context digest and fail-closed unittest execution helpers for the pre-push gate (#506) |
 | `../tests/test_error_envelope.py` | controlled JSON error envelope and dependency-failure 503 regressions through the app (#373), registered by suite 01 |
@@ -32754,10 +32789,14 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
+| `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
+| `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
+| `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
 | `../tests/test_weaviate_pin.py` | host-only: the Weaviate image is a plain release tag, stated the same in the offline packaging list, README, SPECIFICATIONS.md and the embedded copies, and Dependabot ignores its updates (#530); the nginx tag in SPECIFICATIONS.md's compose copy and 11.3 image list matches docker-compose.yml (#665), registered by infrastructure |
+| `../tests/test_proxy_keepalive.py` | host-only: uvicorn's `--timeout-keep-alive` (`api/Dockerfile`) is longer than nginx's `keepalive_timeout` for the API in `proxy/nginx.conf` and `proxy/nginx.lan.conf`, both are set, no compose file replaces the api's command, and the embedded copies match (#1143); registered by `01_infrastructure.sh` |
 | `../tests/test_weaviate_upgrade.py` | host-only: suite 25's helper with a fake `docker`: the tags it upgrades between and its refusals, the read-back comparison, the labels, no published port, the internal network, the snapshot settings, the step order, stopping at a failure, removal after a pass and a failure, never an image; the embedded copies (#805), registered by infrastructure |
 | `../tests/test_upgrade_backup.py` | host-only: the README's 1.1.0 → 1.2.0 upgrade blocks, run as written under bash, `zsh -c` and interactive zsh with comments off, against stub `docker`, `git` and `curl`; the stub docker accepts only mounts inside its temp directory and only the README's two container commands: no block holds a `#` comment line; the backup skips a missing volume (a wrong prefix) and counts only existing volumes' archives, and writes each copy to a `.tmp` file that replaces the archive only once `gzip -t` passes, so a failed or corrupt copy prints `backup FAILED` and keeps an earlier archive; the rollback is gated on `git checkout v1.1.0` and checks every archive (`gzip -t`, `tar tzf`) and volume before it empties any, and a failed restore stops before `compose up`; alpine is pinned by version and digest; git ignores `backups/` (#679, #693), registered by infrastructure |
 | `../tests/test_backup_scripts.py` | runs from the host, standard library plus the docker CLI: `scripts/backup.sh` and `scripts/restore.sh` (#848) on throwaway volumes of a random project of their own (`rd848t<hex>`, with compose's labels, removed afterwards), run from a scratch git checkout with their own `HOME`: a backup then a restore gives back every file, folder, link, mode and owner; every volume gets its own key, and no two keys match over two runs; the backup folder (0700) holds only `.tgz.age` archives and `.key` files (0600), with no unencrypted archive and no key in the output; a missing volume is skipped and a running container of the project is stopped, not removed; a wrong key, a missing key file and a damaged or cut archive change nothing and stop nothing, and a wrong key or a Docker error in the check shows what age or Docker said; an extraction that fails after the check (a damaged copy fed by a docker wrapper) leaves the volume unchanged, its root's mode and owner included; a Docker error in the key step is shown, with no line holding a secret key; the prefix and location refusals, and the checkout named in another case refused where the filesystem ignores case; both scripts use the project name Compose gives in the checkout (an override `name:`, with `COMPOSE_PROJECT_NAME` from the environment or `.env` winning, and the files in `COMPOSE_FILE`), and stop, printing no value from `.env`, when Compose refuses the configuration (#1121); the closing hint gives the command the stack was started with, or general examples when the containers' labels are missing or differ (#1131); `--restart` starts again only the service that ran, in the same container, also after a failed volume, a stop that fails and a SIGTERM (one that cuts the stop short included), with the project folder the stack was started in, reports a failing start, and refuses before stopping anything when the labels differ, Compose can't read the files or the containers can't be listed (#1122); the README's restore example restores the five volumes every install has (#1123); the age image pins (the README's alpine, an exact `age` package), its tag following the whole Dockerfile and the age folder (a stub docker: a new digest, an added instruction, an added or changed parser directive, or a file added to or changed in `scripts/age` gives a new tag, a comment, a blank line or a `# key=value` comment after the first comment doesn't, and removing the added file gives the tag back, #852, #856, #862; with no `sha256sum` the same tag from `shasum`, and with neither a refusal before any build; an unreadable entry in `scripts/age` stops `rb_image` before any docker call, and the listing leaves `pipefail` off in the scripts that source it, #937), a volume holding an interrupted restore's `.rag-docker-restore.*` folder backed up without it, the folder left in place, and restored without it (#856), and `*.key` in `.gitignore`. Skipped, with a message, only when the docker CLI is missing; it builds the age image (`scripts/age`) if this machine doesn't have it, which needs the network. Registered by infrastructure |
@@ -32832,6 +32871,54 @@ Two rules the hard way:
   strings passes and proves nothing. Several early versions of these tests
   passed vacuously — asserting on a selector that matched nothing, or comparing
   a count to itself.
+
+## Suites carried over on a re-review
+
+When a pull request is evaluated again, a suite whose inputs haven't changed
+since it last passed on that PR isn't run again: its result carries over, and
+the recap names the run it came from (#1088). `suite_inputs.py` decides this.
+CI, `all.sh`, `stack.sh` and the run before a release don't use it.
+
+**The map,** `suite_inputs.json`, places every tracked file:
+
+- `full_run`: files every suite depends on. A change to one reruns everything.
+- `suites`: for each suite of `all.sh`, `files` (what it runs or reads), `also`
+  (files it reads that still need a place elsewhere in the map, such as a whole
+  folder it only lists) and `refs` (files it reads from another git ref).
+- `no_suite`: files no suite reads.
+
+A pattern is a path in which `*` matches within one folder, with `**/` at the
+start for any folder and `/**` at the end for everything below one.
+
+**The decision.** `plan` hashes each suite's files and compares them with the
+record in the PR's latest recap. A suite runs again when its hash changed, or it
+failed last time or in this evaluation's targeted stage. Every suite runs when a
+`full_run` file changed, a file isn't in the map, the suites, the mode, the tool
+or the map changed, git ignores a `.env*` or `docker-compose*.yml` file in the
+checkout, or anything is missing, invalid or unreadable. The tool and the map come
+from the main checkout. The PR's own map can add inputs to it and never remove one.
+
+**The record.** `record` writes one only when the log shows exactly the planned
+suites and the checkout is still the one planned. A full run with a failure
+leaves none, and with no record the next head gets a full run.
+
+**Adding a file or a suite.** `test_suite_inputs.py` fails until it is in the map.
+Add a file to every suite that runs, reads or exercises it. Use `no_suite` only
+when no suite does, and `full_run` when in doubt. A new suite gets an entry under
+`suites`, in the order of `all.sh`.
+
+**Limits:**
+
+- An `api/` change reruns every suite.
+- `IMPLEMENTATION.md` is an input of most suites, so a change that also updates
+  a copy embedded there reruns those suites.
+- The hashes don't cover the machine: Docker's version, the model copy or the
+  host's Ollama.
+- The test finds the files that a suite's scripts and tests name in their text.
+  It can't find a name put together while the test runs, or a file only the
+  running service reads: whoever adds such a check adds its files to the map.
+- When the reviewer added a test file to the checkout, the next head gets a full
+  run unless that file is in it.
 
 ## Bundled-model integrity
 
@@ -32942,14 +33029,22 @@ make no backend calls; like the other modules, the file runs standalone with
 ## Q&A page answer checks
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
-API call the Q&A page makes and holds each query's answer until the check releases it. Eight
+API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
 cases: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
-and latency) and an error already shown; and after the switch Ask is enabled at once and asks
-B. All eight fail on the code before #511. Like the other modules, it runs on its own against
-a UI with no backend:
+and latency) and an error already shown; after the switch Ask is enabled at once and asks B;
+an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
+B awaited; and changing the collection keeps the question and the citations toggle. All but the
+last fail on the code before #511.
+
+Three more cases cover an account that can use no collection (#1128): an empty list shows "No
+collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
+message is not shown while the list is loading or once it has collections; and a failed list
+shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+Like the other modules, it runs on its own against a UI with no backend:
 
 ```bash
 RAG_UI_BASE=http://127.0.0.1:3000 RAG_CHROMIUM_PATH=/path/to/chromium node scripts/verify/browser/qa_page.js
@@ -33306,8 +33401,10 @@ mode's scores for the same chunks (within 1e-3). Its collections are deleted at 
 `n/a` for a `null` score.
 
 Retrieval deferred cases also cover superseded success/error notices, notice timer
-ownership, both orders of an acknowledged success and newer failure, and a
-three-save race that must not republish the same result over new edits.
+ownership, both orders of an acknowledged success and newer failure, a
+three-save race that must not republish the same result over new edits, and a
+failure after a published save, which keeps the failed draft while queries use
+the saved settings.
 
 ### Optional telemetry foundation (#282)
 
@@ -33557,7 +33654,7 @@ exit "$overall"
 # live stack (#152).
 #
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -33569,6 +33666,7 @@ exit "$overall"
 # helpers stop the orphaned suite (see lock.sh). `up` leaves the project running and prints the
 # environment that points docker compose and the suites at it; `down` removes
 # it. --checkout picks the checkout to build and test (default: this one).
+# `run` also warns when other rag-docker compose projects are running, or refuses with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 (#608).
 #
 # The verify project is compose project `rag-verify` on port RAG_VERIFY_PORT
 # (default 8081; 8080 is refused), with its own empty volumes, its own image
@@ -33591,7 +33689,15 @@ exit "$overall"
 # any published port but the proxy on loopback at the verify port; a mount
 # other than a volume or a read-only bind from inside the checkout (never its
 # exports folder), apart from the api's own exports folder; the Docker socket.
-# It can't see env_file, which compose merges into the environment.
+# env_file, which compose merges into the environment, is read from `docker
+# compose config --no-env-resolution` and refused; a Compose that can't run
+# that fails the check (#156). Two more ways to load a host file don't show
+# there, so they are checked on disk (#1144): a top-level include in a compose
+# file this script loads is refused, and so is a top-level line there that isn't
+# a plainly written key, which could hide one; a .env in the checkout that
+# resolves outside it is refused. What the caller sets is not checked: shell
+# variables, COMPOSE_ENV_FILES, and a .env in the folder this script runs from
+# when that isn't the checkout.
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -33649,6 +33755,10 @@ exit "$overall"
 # What this does not do: the suites, and anything else the checkout runs on the
 # host, still have full access to Docker. It keeps verification away from the
 # live stack by accident, not from hostile code; that is the security review's.
+# The verify containers can also reach the host's ports through
+# host.docker.internal, the live stack's 8080 included: an accepted residual
+# risk (#156), since the suites already have full access to Docker and
+# external-Ollama mode needs that path.
 set -uo pipefail
 
 PROJECT=rag-verify
@@ -33700,7 +33810,6 @@ if [ "$CMD" = query-only-mode ]; then
   [ "${RAG_VERIFY_QUERY_ONLY:-}" = 1 ] || fail "query-only-mode runs only in a stack.sh run --query-only"
 fi
 CHECKOUT="$HARNESS"
-PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
@@ -33736,9 +33845,6 @@ while [ "$#" -gt 0 ]; do
     --disabled)
       [ "$CMD" = telemetry-mode ] || usage
       OTEL_ENABLED=false; shift ;;
-    --pull)
-      [ "$CMD" = up ] || usage
-      PULL=1; shift ;;
     -*) usage ;;
     *)
       [ "$CMD" = run ] || usage
@@ -34027,9 +34133,12 @@ IMAGEPY
 
 # Runs in the throwaway container: /live is the live store (read-only), /copy
 # the verify copy. Every file is compared by sha256 and copied when missing or
-# different; files the live store doesn't have are removed.
+# different; files the live store doesn't have are removed. Symlinks in the
+# copy are deleted first, never followed (#156).
 SYNC='set -euo pipefail
 copied=0; repaired=0; removed=0
+# Symlinks in the copy go first, so none can divert a copy (#156).
+while IFS= read -r -d "" l; do rm -f "$l"; removed=$((removed + 1)); done < <(find /copy -type l -print0)
 cd /live
 while IFS= read -r -d "" f; do
   f="${f#./}"
@@ -34079,14 +34188,21 @@ do_seed() {
 
 # ── the guard on the resolved configuration ──────────────────────────────────
 do_guard() {
-  local config rc
+  local config raw rc
   config=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || fail "could not create a scratch file."
+  raw=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || { rm -f "$config"; fail "could not create a scratch file."; }
   if ! docker compose -p "$PROJECT" config --format json > "$config"; then
-    rm -f "$config"
+    rm -f "$config" "$raw"
     fail "docker compose config failed for $CHECKOUT."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" <<'GUARDPY'
-import json, os, sys
+  # env_file is merged into environment above, so it is read without that (#156).
+  # A Compose that can't do this fails the check: nothing is built or started.
+  if ! docker compose -p "$PROJECT" config --no-env-resolution --format json > "$raw"; then
+    rm -f "$config" "$raw"
+    fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
+  fi
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" "$COMPOSE_FILE" <<'GUARDPY'
+import json, os, re, sys
 
 checkout, exports, port, path = sys.argv[1:5]
 # default, or lan (#26): LAN mode's proxy serves TLS on container port 443.
@@ -34302,6 +34418,50 @@ if not (len(mounts) == 1 and mounts[0].get('type') == 'bind' and real(mounts[0].
     problems.append(f"(f) the api's /app/exports must be bound from {exports}, not "
                     f"{[m.get('source') for m in mounts] or 'nothing'}")
 
+# (l) env_file (#156): the resolved configuration has it merged into
+# environment, so it is read from the one without env resolution, and refused.
+if len(sys.argv) > 8:
+    unresolved = json.load(open(sys.argv[8]))
+    for svc, service in ((unresolved.get('services') or {}).items()):
+        if isinstance(service, dict) and 'env_file' in service:
+            entries = service['env_file']
+            files = [e.get('path') if isinstance(e, dict) else e
+                     for e in (entries if isinstance(entries, list) else [entries])]
+            problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
+# (m) include (#1144): compose applies it, with its own env_file, before it
+# prints either configuration, so the compose files are read. The host may have
+# no YAML library, so every top-level line must be a plainly written key: a
+# merge key, an escaped name or flow style could bring an include in unseen.
+KEY = re.compile(r'''(?:([\w.-]+)|"([\w.-]+)"|'([\w.-]+)')\s*:(?:\s|$)''', re.ASCII)
+for file in (sys.argv[9].split(':') if len(sys.argv) > 9 else []):
+    top = None
+    for number, line in enumerate(open(file, encoding='utf-8-sig').read().splitlines(), 1):
+        text = line.lstrip(' ')
+        if re.match(r'(---|\.\.\.)\s*(\s#.*)?$', line):
+            top = None  # a new YAML document
+            continue
+        if not text.strip() or text.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(text)
+        top = indent if top is None else top
+        if indent > top:
+            continue
+        key = KEY.match(text)
+        if not key:
+            problems.append(f"(m) compose file {file!r} line {number}: a top-level line that isn't a plainly "
+                            "written key could hide an include; it is not allowed")
+            break
+        if 'include' in key.groups():
+            problems.append(f"(m) compose file {file!r} has a top-level include; include is not allowed")
+            break
+
+# (n) .env (#1144): compose loads the checkout's .env for ${VAR}, so a link to
+# a file outside the checkout would feed a host file in.
+dotenv = os.path.join(checkout, '.env')
+if os.path.lexists(dotenv) and not inside(dotenv, checkout):
+    problems.append(f"(n) the checkout's .env resolves to {real(dotenv)!r}, outside the checkout; it is not allowed")
+
 if problems:
     print('The resolved compose configuration is refused:')
     for problem in problems:
@@ -34309,7 +34469,7 @@ if problems:
     sys.exit(2)
 GUARDPY
   rc=$?
-  rm -f "$config"
+  rm -f "$config" "$raw"
   [ "$rc" -eq 0 ] || fail "the verify project's configuration is refused (see above); nothing was built or started."
 }
 
@@ -34438,7 +34598,7 @@ do_up() {
   do_seed
   do_guard
   printf 'building the verify project from %s...\n' "$CHECKOUT"
-  docker compose -p "$PROJECT" build ${PULL:+--pull} || fail "the build failed."
+  docker compose -p "$PROJECT" build || fail "the build failed."
   if ! docker compose -p "$PROJECT" up -d --wait --wait-timeout 900; then
     # Weaviate can be slow to report healthy (#130): one more try.
     printf 'the first start failed; trying once more...\n'
@@ -50840,6 +51000,9 @@ python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
 check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
+# The map of what each suite reads, which lets a re-review skip suites (#1088).
+python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
+check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"
@@ -50848,6 +51011,8 @@ python3 "$REPO_ROOT/scripts/tests/test_tailwind_output.py"
 check "the built UI CSS keeps the Tailwind 4 rules the migration relies on (#773)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_pin.py"
 check "the Weaviate pin is the same everywhere and Dependabot leaves it alone (#530)" $?
+python3 "$REPO_ROOT/scripts/tests/test_proxy_keepalive.py"
+check "the API keeps an idle connection longer than the proxy, in both proxy configurations (#1143)" $?
 python3 "$REPO_ROOT/scripts/tests/test_weaviate_upgrade.py"
 check "the Weaviate upgrade-path helper's host tests pass, with a fake docker (#805)" $?
 python3 "$REPO_ROOT/scripts/tests/test_upgrade_backup.py"
@@ -50948,6 +51113,37 @@ for path in /api/health /; do
   code=$(command curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Host: rebind.invalid:$EXPECTED_PORT" "${API%/api}$path")
   check_eq "the proxy refuses another Host with 421 at $path (#664)" "$code" "421"
 done
+
+# ── a POST after an idle pause (#1143) ───────────────────────────────────────
+# The API keeps an idle connection longer than the proxy does. With uvicorn's
+# default of 5 s, a POST sent on a connection it was just closing got a 502. The
+# pauses end around 5 s; each POST is sent once, and `{}` is refused before any
+# model call. test_proxy_keepalive.py checks the two values themselves.
+codes=$(api_post_code "/query" '{}')
+for pause in 4.90 4.92 4.94 4.96 4.98 5.00; do
+  sleep "$pause"
+  codes="$codes $(api_post_code "/query" '{}')"
+done
+check_eq "a POST after about 5 s idle reaches the API, never a 502 (#1143)" "$codes" "422 422 422 422 422 422 422"
+
+# The same, without depending on timing: the running API must leave an idle
+# connection open well past uvicorn's default of 5 s. The check above passes
+# whenever a POST misses the few milliseconds of the close; this one can't.
+(cd "$REPO_ROOT" && docker compose exec -T api python - <<'ENDPY'
+import http.client, select, sys
+conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=10)
+conn.request('GET', '/health')
+conn.getresponse().read()
+sock = conn.sock
+if sock is None:
+    sys.exit('    the API closed the connection after one request')
+if select.select([sock], [], [], 8)[0]:
+    sys.exit('    the API closed an idle connection within 8 s')
+conn.request('GET', '/health')
+conn.getresponse().read()
+ENDPY
+)
+check "the running API keeps an idle connection open for more than 8 s (#1143)" $?
 
 (cd "$REPO_ROOT" && python3 - <<'ENDPY'
 import json, subprocess
@@ -57824,7 +58020,20 @@ async function runQueryConfigTests(browser, base, reporter) {
     await setValue(page, '() => document.querySelector("input[type=range]")', '19');
     await release(page, '/api/retrieval/config', A, { method: 'POST' });
     await assertSettings(page, { ...A, top_k: 19 });
-    assert.equal(await page.evaluate(() => document.body.innerText.includes('Saved!')), false);
+    assert.equal(await shows(page, 'Saved!'), false, 'the late older save showed "Saved!"');
+    assert.equal(await shows(page, 'Newest failed'), true, "the newest save's error was cleared by the older saves");
+  }]);
+  // Testing reviewer case (#229): a published save is not republished when the next save fails.
+  cases.push(['a newest failure after a published save keeps the failed draft and the saved query settings', async page => {
+    await save(page);
+    await release(page, '/api/retrieval/config', A, { method: 'POST' });
+    assert.equal(await shows(page, 'Saved!'), true, 'the first save showed no "Saved!"');
+    await setValue(page, '() => document.querySelector("input[type=range]")', '17');
+    await save(page);
+    await release(page, '/api/retrieval/config', { error: { message: 'Second save failed' } }, { method: 'POST', status: 500 });
+    assert.equal(await shows(page, 'Second save failed'), true, 'the newest save failure was not shown');
+    await assertSettings(page, { ...A, top_k: 17 });
+    await assertQuery(page, A);
   }]);
   // #376: a citation's score is a number (higher is better) or null when Weaviate gave none.
   cases.push(['citations show a numeric score and n/a for a null score', async page => {
@@ -58443,11 +58652,13 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
     const failure = failed503(FAIL), failureAgain = failed503(FAIL_AGAIN);
     const listed = { status: 200, contentType: 'application/json', body: JSON.stringify({ collections: [info(FIRST), info(SECOND)] }) };
     // Answers GET /api/collections as mode.list says, and the retrieval settings.
+    // While mode.hold is set, the list request is kept in mode.held, unanswered.
     async function stub(s) {
-      const mode = { list: 'pass' };
+      const mode = { list: 'pass', hold: false, held: [] };
       await s.page.setRequestInterception(true);
       s.page.on('request', request => {
         const path = new URL(request.url()).pathname;
+        if (request.method() === 'GET' && path === '/api/collections' && mode.hold) { mode.held.push(request); return; }
         if (request.method() === 'GET' && path === '/api/collections') return request.respond(mode.list === 'fail' ? failure : mode.list === 'fail-again' ? failureAgain : listed);
         if (request.method() === 'GET' && path.startsWith('/api/retrieval/config/')) {
           const name = decodeURIComponent(path.split('/').pop());
@@ -58482,6 +58693,9 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
 
     // A fresh page with nothing chosen: a Retry that fails again keeps the alert
     // and its Retry button (#593), and a later Retry selects the first collection.
+    // The "Retry that fails again" check also passes on the UI before #594: it
+    // covers existing behaviour and is no regression test for #593. It fails if
+    // the catch keeps the first reason.
     // No case checks that Gold Standard keeps a collection already chosen before
     // a Retry (#593): its collection is page-local, starts empty and is set only
     // by this list load and by the selector, which has no options while the list
@@ -58531,6 +58745,31 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         r.check('Q&A after Retrieval: a successful Retry keeps the collection chosen on the Retrieval page',
                 !!sel && sel.value === SECOND, JSON.stringify(sel));
         noPageErrors(s, 'Q&A after Retrieval');
+      } finally { await s.ctx.close(); }
+    }
+
+    // A Retry still in flight when the user leaves Q&A and picks a collection on
+    // the Retrieval page must not select the first collection over that choice
+    // (#593): the list load reads the selection when the list arrives.
+    {
+      const s = await session(browser, BASE, 'engineer');
+      try {
+        const mode = await stub(s);
+        mode.list = 'fail';
+        await s.page.goto(BASE + '/qa', { waitUntil: 'networkidle2' }); await sleep(1500);
+        mode.list = 'pass'; mode.hold = true;
+        await clickByText(s.page, 'Retry'); await sleep(500);
+        r.check('Q&A in-flight Retry: the Retry request is held', mode.held.length === 1, `${mode.held.length} held`);
+        mode.hold = false;
+        await chooseFromMenu(s.page, 'tune', 'Retrieval'); await sleep(1500);
+        await setValue(s.page, "() => document.querySelector('select')", SECOND); await sleep(500);
+        for (const h of mode.held) h.respond(listed);
+        await sleep(1000);
+        await clickByText(s.page, 'Q&A'); await sleep(1500);
+        const sel = await selection(s.page, false);
+        r.check('Q&A in-flight Retry: a collection picked on Retrieval meanwhile is not replaced by the first one (#593)',
+                !!sel && sel.value === SECOND, JSON.stringify(sel));
+        noPageErrors(s, 'Q&A in-flight Retry');
       } finally { await s.ctx.close(); }
     }
   }
@@ -58882,7 +59121,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
           await input.uploadFile(small);
           await sleep(300);
           const first = await clickByText(s.page, 'Start Ingest');
-          await sleep(4500);                     // A's first poll has answered completed
+          // A's first poll answers completed; on a timeout the check below reports the page.
+          await s.page.waitForFunction(() => {
+            const text = (document.querySelector('#root')?.innerText || '').replace(/\s+/g, ' ');   // as bodyText reads it
+            return text.includes('Files: 1/1') && text.includes('completed');
+          }, { timeout: 15000 }).catch(() => {});
           const ended = await bodyText(s.page);
           r.check('the job ID stays shown after the job ends',
                   first && uploads(s) === 1 && pollsA(s) >= 1 && ended.includes('Files: 1/1') && ended.includes('completed') &&
@@ -68587,7 +68830,8 @@ if (require.main === module) {
 // Shared fixture for the UI control checks (#400): the real built UI in a fresh
 // browser context, with every /api/ request answered by the check itself. Nothing
 // reaches the backend: an /api/ request with no stub is answered 599 and recorded,
-// and the case fails on it.
+// and the case fails on it. A route that throws or gives no answer is answered 500
+// and fails the case too (#462).
 const { makeReporter, readNav, openMenu, chooseFromMenu } = require('./lib');
 
 const json = (status, body) => ({ status, type: 'application/json', body: JSON.stringify(body) });
@@ -68608,7 +68852,7 @@ function hold() {
 async function openPage(browser, base, { role = 'engineer', routes = {}, path = '/', fastPolls = false, onDialog } = {}) {
   const ctx = await browser.createBrowserContext();
   const page = await ctx.newPage();
-  const errors = [], unstubbed = [], calls = [];
+  const errors = [], unstubbed = [], failedStubs = [], calls = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('dialog', async d => { if (onDialog) await onDialog(d); else await d.dismiss(); });
   // Who is logged in, as the API would say (#25): `role`, or nobody for null. A
@@ -68655,17 +68899,33 @@ async function openPage(browser, base, { role = 'engineer', routes = {}, path = 
       route = key === undefined ? undefined : routes[key];
     }
     if (route === undefined) { unstubbed.push(method + ' ' + url.pathname); return request.respond({ status: 599, contentType: 'text/plain', body: 'unstubbed' }); }
-    const answer = typeof route === 'function' ? await route(call) : route;
-    const a = answer && answer.promise ? await answer.promise : answer;
+    let a;
+    try {
+      const answer = typeof route === 'function' ? await route(call) : route;
+      a = answer && answer.promise ? await answer.promise : answer;
+      if (!a?.status) throw new Error('the route gave no answer');
+    } catch (e) {
+      failedStubs.push(`${method} ${url.pathname}: ${e?.message || e}`);
+      a = { status: 500, type: 'text/plain', body: 'failed stub' };
+    }
     try { await request.respond({ status: a.status, contentType: a.type || 'application/json', body: a.body }); }
     catch { /* the page navigated away while the answer was held */ }
   });
   if (path) await page.goto(base + path, { waitUntil: 'domcontentloaded' });
-  return { ctx, page, errors, unstubbed, calls };
+  return { ctx, page, errors, unstubbed, failedStubs, calls };
 }
 
 const callsTo = (s, method, path) => s.calls.filter(c => c.method === method && c.path === path);
 const text = page => page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').trim());
+
+// Waits until the page has sent at least n requests to a path.
+async function waitCalls(s, method, path, n = 1) {
+  const end = Date.now() + 8000;
+  while (callsTo(s, method, path).length < n) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${n} ${method} ${path}, got ${callsTo(s, method, path).length}; page: ${(await text(s.page)).slice(0, 500)}`);
+    await new Promise(r => setTimeout(r, 20));
+  }
+}
 
 async function waitFor(page, fn, why, ...args) {
   try { await page.waitForFunction(fn, { timeout: 8000 }, ...args); }
@@ -68715,7 +68975,8 @@ async function waitPath(page, want) {
 }
 
 // Runs each { name, opts, run(session) } in its own page. A case fails on a thrown
-// error, a React page error or an /api/ request it did not stub.
+// error, a React page error, an /api/ request it did not stub or a stub that
+// failed; a failed stub's reason comes first, since it is the cause.
 async function runCases(browser, base, reporter, section, cases) {
   reporter.section(section);
   for (const c of cases) {
@@ -68725,16 +68986,18 @@ async function runCases(browser, base, reporter, section, cases) {
       await c.run(s);
       if (s.errors.length) throw new Error('page errors: ' + s.errors.join(' | '));
       if (s.unstubbed.length) throw new Error('unstubbed API calls: ' + s.unstubbed.join(', '));
+      if (s.failedStubs.length) throw new Error('the case passed otherwise');
       reporter.check(c.name, true);
     } catch (e) {
-      reporter.check(c.name, false, String(e.message || e).slice(0, 700));
+      const stubs = s?.failedStubs.length ? `failed stubs: ${s.failedStubs.join(', ')}; ` : '';
+      reporter.check(c.name, false, (stubs + String(e.message || e)).slice(0, 700));
     } finally {
       if (s) await s.ctx.close().catch(() => {});
     }
   }
 }
 
-module.exports = { json, apiError, html, hold, openPage, callsTo, text, waitFor, waitText, click, press, fill, fillNth, forms, buttonState, nav, readNav, openMenu, chooseFromMenu, path, waitPath, runCases, makeReporter };
+module.exports = { json, apiError, html, hold, openPage, callsTo, waitCalls, text, waitFor, waitText, click, press, fill, fillNth, forms, buttonState, nav, readNav, openMenu, chooseFromMenu, path, waitPath, runCases, makeReporter };
 ```
 
 ### scripts/verify/browser/ui_controls.js
@@ -68786,8 +69049,13 @@ const selected = (page, i) => page.evaluate(n => document.querySelectorAll('sele
 const modalOpen = page => page.evaluate(() => !!document.querySelector('.fixed.inset-0'));
 const waitSelected = (page, i, why) => waitFor(page, n => !!document.querySelectorAll('select')[n]?.value, why || 'the collection select to be filled', i);
 
+// The folders tempFiles made. They go after each section, not after uploadFile:
+// the browser reads a file only when its form is sent.
+const tempDirs = [];
+const removeTempDirs = () => tempDirs.splice(0).forEach(d => fs.rmSync(d, { recursive: true, force: true }));
 function tempFiles(names) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vfyui-'));
+  tempDirs.push(dir);
   return names.map(n => { const f = path.join(dir, n); fs.writeFileSync(f, 'inert test file\n'); return f; });
 }
 async function queueFiles(page, names) {
@@ -70519,7 +70787,9 @@ function groupsCases() {
 
 async function runUiControlTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
-  const run = (section, cases) => S.runCases(browser, baseUrl, reporter, section, cases);
+  const run = async (section, cases) => {
+    try { await S.runCases(browser, baseUrl, reporter, section, cases); } finally { removeTempDirs(); }
+  };
   await run('Collections table and create modal (#400)', collectionsCases());
   await run('Import queue, sliders and "+ New" modal (#400)', importCases());
   await run('Navigation, roles and redirects (#400); the API enforces the roles (#25)', navigationCases());
@@ -70557,7 +70827,7 @@ if (require.main === module) (async () => {
 // failure labels are checked by transfer_page.js (#382) and not repeated here.
 const assert = require('node:assert/strict');
 const S = require('./stub');
-const { json, apiError, html, hold, callsTo, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
+const { json, apiError, html, hold, callsTo, waitCalls, waitFor, waitText, press, fill, fillNth, buttonState, waitPath } = S;
 
 const A = 'VfyUiA', B = 'VfyUiB';
 const DOT = '\u00b7', DASH = '\u2014', ELLIPSIS = '\u2026', ARROW = '\u2192';
@@ -70671,15 +70941,16 @@ function goldCases() {
       let dialogs = 0;
       s.page.on('dialog', d => { dialogs++; assert.match(d.message(), /Start a new session\?/); });
       confirmAnswer = false;
+      // press returns once the dialog is answered and the click handler is done.
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
       assert.equal(dialogs, 1);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 0);
       confirmAnswer = true;
+      const lists = callsTo(s, 'GET', '/api/goldstandard/sessions').length;
       await press(s.page, 'Generate Pairs');
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/goldstandard/generate');
+      // The page reads the session list again once the POST is answered.
+      await waitCalls(s, 'GET', '/api/goldstandard/sessions', lists + 1);
       assert.equal(dialogs, 2);
       assert.equal(callsTo(s, 'POST', '/api/goldstandard/generate').length, 1);
     } },
@@ -70742,6 +71013,10 @@ function goldCases() {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, true);
     } },
+    { name: 'Export Approved is enabled when the only reviewed pair is edited', open: review({}, [pair('p1', 'pending'), pair('p3', 'edited')]), async run(s) {
+      await loadSession(s.page);
+      assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
+    } },
     { name: 'Export Approved is enabled when a pair is approved', open: review(), async run(s) {
       await loadSession(s.page);
       assert.equal((await buttonState(s.page, 'Export Approved')).disabled, false);
@@ -70763,15 +71038,16 @@ function transferCases() {
   const xfer = (routes = {}) => ({ role: 'developer', path: '/transfer', fastPolls: true, routes: common(routes) });
   const pkgs = { 'GET /api/packages': json(200, { packages: PACKAGES }) };
   return [
-    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer(), async run(s) {
+    { name: 'Export lists each collection with its chunk count, selects the first and looks up the fidelity of a newly chosen one', open: xfer({
+        // A different fidelity for each, so the text shows whose answer arrived.
+        'GET /api/tune/*': call => { const name = call.path.split('/').pop(); return json(200, tune(name, name === B ? 'metadata-only' : 'with-sources')); } }), async run(s) {
       await waitSelected(s.page, 0);
       assert.deepEqual(await optionTexts(s.page, 0), [`${A} (12 chunks)`, `${B} (0 chunks)`]);
       assert.equal(await s.page.evaluate(() => document.querySelector('select').value), A);
-      await waitFor(s.page, () => true, 'a tick');
+      await waitText(s.page, 'Fidelity: with-sources');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + A).length, 1);
       await fillNth(s.page, 'select', 0, B);
-      await waitFor(s.page, () => true, 'a tick');
-      await new Promise(r => setTimeout(r, 200));
+      await waitText(s.page, 'Fidelity: metadata-only');
       assert.equal(callsTo(s, 'GET', '/api/tune/' + B).length, 1);
     } },
     (() => {
@@ -70795,9 +71071,7 @@ function transferCases() {
       await waitText(s.page, 'Done.');
       await s.page.click('input[type=checkbox]');
       await press(s.page, 'Export');
-      await waitFor(s.page, () => true, 'a tick');
-      await waitFor(s.page, () => window.__forms !== undefined, 'page');
-      await new Promise(r => setTimeout(r, 300));
+      await waitCalls(s, 'POST', '/api/export', 2);
       const posts = callsTo(s, 'POST', '/api/export');
       assert.deepEqual(posts.map(c => c.body), [{ collection: A, include_models: false, encryption: 'key' }, { collection: A, include_models: true, encryption: 'key' }]);
     } },
@@ -70925,6 +71199,24 @@ function healthCases() {
   ];
 }
 
+// -- The shared stub ---------------------------------------------------------
+// runCases must fail a case whose route throws or gives no answer, and say why.
+function stubFailureCase(browser, base) {
+  const help = route => ({ role: 'developer', path: '/help/transfer', routes: common(route ? { 'GET /api/help/transfer': route } : {}) });
+  const shown = s => waitText(s.page, 'Could not load the help content');
+  return { name: 'A route that throws or gives no answer fails its case and names the reason', open: help(), async run() {
+    const seen = [];
+    await S.runCases(browser, base, { section() {}, check: (name, ok, detail = '') => seen.push({ name, ok, detail }) }, '', [
+      { name: 'throws', open: help(() => { throw new Error('Synthetic stub error.'); }), run: shown },
+      { name: 'no answer', open: help(() => undefined), async run(s) { await shown(s); throw new Error('Synthetic case error.'); } },
+    ]);
+    assert.deepEqual(seen, [
+      { name: 'throws', ok: false, detail: 'failed stubs: GET /api/help/transfer: Synthetic stub error.; the case passed otherwise' },
+      { name: 'no answer', ok: false, detail: 'failed stubs: GET /api/help/transfer: the route gave no answer; Synthetic case error.' },
+    ]);
+  } };
+}
+
 async function runUiPageTests(browser, base, reporter) {
   const run = (section, cases) => S.runCases(browser, base, reporter, section, cases);
   await run('Gold Standard generate and review actions (#400)', goldCases());
@@ -70932,6 +71224,7 @@ async function runUiPageTests(browser, base, reporter) {
   await run('Transfer package list and import (#400)', packageCases());
   await run('Help page error state and cross-links (#400)', helpCases());
   await run('Health latency stat row, chart and empty state (#400)', healthCases());
+  await run('The shared stub reports a route that fails (#462)', [stubFailureCase(browser, base)]);
 }
 
 module.exports = { runUiPageTests };
@@ -70951,7 +71244,8 @@ if (require.main === module) (async () => {
 // Q&A answers belong to the query that produced them (#511). Every API call is
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
-// after a newer query. Non-ASCII UI text is written as \u escapes.
+// after a newer query. The page also says when the account can use no collection
+// (#1128). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -70970,12 +71264,14 @@ const reply = (answer, over = {}) => ({
 });
 
 // Each POST /api/query gets its own held answer, in the order the page sent them.
-function qaOpen(held) {
+// `routes` replaces or adds answers.
+function qaOpen(held, routes = {}) {
   return {
     role: 'engineer', path: '/qa', routes: {
       'GET /api/collections': json(200, { collections: COLS }),
       'GET /api/retrieval/config/*': call => json(200, retrievalConfig(call.path.split('/').pop())),
       'POST /api/query': () => { const h = hold(); held.push(h); return h; },
+      ...routes,
     },
   };
 }
@@ -71119,12 +71415,96 @@ function qaCases() {
     await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
     assert.equal((await shown(s.page)).answer, 'Answer on B.');
   });
+  // T9: a stale response that arrives while the latest query is still in flight
+  // neither shows itself nor ends the latest query's wait.
+  add('A late A answer that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], json(200, reply('Answer from VfyQaA only')), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A answer was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A answer ended B's wait");
+    await fill(s.page, 'textarea', 'Third question?');
+    await ctrlEnter(s.page);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(queries(s).length, 2, 'Ctrl+Enter sent a query while B was still in flight');
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T10: the same, for a stale failure.
+  add('A late A failure that arrives while the B query is in flight changes nothing, and B is still awaited', async (s, held) => {
+    await ready(s.page);
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await choose(s.page, B);
+    await ask(s.page, 'Question on B?');
+    await untilQueries(s, 2);
+    await release(s, held[0], apiError(500, 'INTERNAL_ERROR', 'Synthetic failure on A.'), 'Question on A?');
+    assertNothingFrom(await shown(s.page), B, 'the late A failure was shown while B was in flight');
+    assert.equal((await buttonState(s.page, 'Thinking' + ELLIPSIS))?.disabled, true, "the late A failure ended B's wait");
+    await release(s, held[1], json(200, reply('Answer on B.')), 'Question on B?');
+    assert.equal((await shown(s.page)).answer, 'Answer on B.');
+  });
+  // T11: a collection change keeps the question and the citations toggle.
+  add('Changing the collection keeps the question and the citations toggle', async (s, held) => {
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'Question on A?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply('Answer on A.')), 'Question on A?');
+    await choose(s.page, B);
+    const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
+    assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
+  });
+  return cases;
+}
+
+// The page's message for an account that can use no collection (#1128).
+const NO_COLLECTIONS = 'No collections yet: import documents, or ask an AI Engineer for access.';
+const LIST_FAILED = 'Could not load the collections:';
+const notices = page => page.evaluate(want => ({
+  message: document.body.innerText.includes(want),
+  alert: document.querySelector('[role=alert]')?.textContent.trim() || null,
+  asError: [...document.querySelectorAll('p.text-red-600')].some(p => p.textContent.includes(want)),
+}), NO_COLLECTIONS);
+
+function noCollectionsCases() {
+  const cases = [];
+  const add = (name, list, run) => cases.push({ name, open: qaOpen([], { 'GET /api/collections': list }), run });
+
+  add('An empty collection list shows the no-collections message, not as an error', json(200, { collections: [] }), async s => {
+    await waitText(s.page, NO_COLLECTIONS);
+    assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+  });
+  const list = hold();
+  add('The no-collections message is not shown while the list is loading, nor once it has collections', () => list, async s => {
+    await waitText(s.page, 'Ask a Question');
+    await waitFor(s.page, () => document.querySelector('select'), 'the collection select');
+    assert.equal((await notices(s.page)).message, false, 'the message was shown while the list was loading');
+    list.release(json(200, { collections: COLS }));
+    await ready(s.page);
+    assert.equal((await notices(s.page)).message, false, 'the message was shown with two collections');
+  });
+  let failing = true;
+  add('A failed list shows only its alert, and a Retry that loads an empty list shows the message instead',
+    () => failing ? apiError(500, 'INTERNAL_ERROR', 'Synthetic list failure.') : json(200, { collections: [] }), async s => {
+      await waitText(s.page, LIST_FAILED);
+      assert.equal((await notices(s.page)).message, false, 'the message was shown with the alert');
+      failing = false;
+      await press(s.page, 'Retry');
+      await waitText(s.page, NO_COLLECTIONS);
+      assert.deepEqual(await notices(s.page), { message: true, alert: null, asError: false });
+    });
   return cases;
 }
 
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
+  await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
 }
 
 module.exports = { runQaPageTests };
