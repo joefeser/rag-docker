@@ -32220,7 +32220,14 @@ What makes it separate from the live stack:
   (never its `exports` folder), apart from the api's own exports folder; and
   the Docker socket. `env_file`, which compose merges into the environment,
   is read from `docker compose config --no-env-resolution` and refused; a
-  Compose that can't run that fails the check (#156).
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -33256,6 +33263,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
+| `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
+| `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
+| `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
@@ -33335,6 +33345,54 @@ Two rules the hard way:
   strings passes and proves nothing. Several early versions of these tests
   passed vacuously — asserting on a selector that matched nothing, or comparing
   a count to itself.
+
+## Suites carried over on a re-review
+
+When a pull request is evaluated again, a suite whose inputs haven't changed
+since it last passed on that PR isn't run again: its result carries over, and
+the recap names the run it came from (#1088). `suite_inputs.py` decides this.
+CI, `all.sh`, `stack.sh` and the run before a release don't use it.
+
+**The map,** `suite_inputs.json`, places every tracked file:
+
+- `full_run`: files every suite depends on. A change to one reruns everything.
+- `suites`: for each suite of `all.sh`, `files` (what it runs or reads), `also`
+  (files it reads that still need a place elsewhere in the map, such as a whole
+  folder it only lists) and `refs` (files it reads from another git ref).
+- `no_suite`: files no suite reads.
+
+A pattern is a path in which `*` matches within one folder, with `**/` at the
+start for any folder and `/**` at the end for everything below one.
+
+**The decision.** `plan` hashes each suite's files and compares them with the
+record in the PR's latest recap. A suite runs again when its hash changed, or it
+failed last time or in this evaluation's targeted stage. Every suite runs when a
+`full_run` file changed, a file isn't in the map, the suites, the mode, the tool
+or the map changed, git ignores a `.env*` or `docker-compose*.yml` file in the
+checkout, or anything is missing, invalid or unreadable. The tool and the map come
+from the main checkout. The PR's own map can add inputs to it and never remove one.
+
+**The record.** `record` writes one only when the log shows exactly the planned
+suites and the checkout is still the one planned. A full run with a failure
+leaves none, and with no record the next head gets a full run.
+
+**Adding a file or a suite.** `test_suite_inputs.py` fails until it is in the map.
+Add a file to every suite that runs, reads or exercises it. Use `no_suite` only
+when no suite does, and `full_run` when in doubt. A new suite gets an entry under
+`suites`, in the order of `all.sh`.
+
+**Limits:**
+
+- An `api/` change reruns every suite.
+- `IMPLEMENTATION.md` is an input of most suites, so a change that also updates
+  a copy embedded there reruns those suites.
+- The hashes don't cover the machine: Docker's version, the model copy or the
+  host's Ollama.
+- The test finds the files that a suite's scripts and tests name in their text.
+  It can't find a name put together while the test runs, or a file only the
+  running service reads: whoever adds such a check adds its files to the map.
+- When the reviewer added a test file to the checkout, the next head gets a full
+  run unless that file is in it.
 
 ## Bundled-model integrity
 
@@ -34107,7 +34165,13 @@ exit "$overall"
 # exports folder), apart from the api's own exports folder; the Docker socket.
 # env_file, which compose merges into the environment, is read from `docker
 # compose config --no-env-resolution` and refused; a Compose that can't run
-# that fails the check (#156).
+# that fails the check (#156). Two more ways to load a host file don't show
+# there, so they are checked on disk (#1144): a top-level include in a compose
+# file this script loads is refused, and so is a top-level line there that isn't
+# a plainly written key, which could hide one; a .env in the checkout that
+# resolves outside it is refused. What the caller sets is not checked: shell
+# variables, COMPOSE_ENV_FILES, and a .env in the folder this script runs from
+# when that isn't the checkout.
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -34611,8 +34675,8 @@ do_guard() {
     rm -f "$config" "$raw"
     fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" <<'GUARDPY'
-import json, os, sys
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" "$COMPOSE_FILE" <<'GUARDPY'
+import json, os, re, sys
 
 checkout, exports, port, path = sys.argv[1:5]
 # default, or lan (#26): LAN mode's proxy serves TLS on container port 443.
@@ -34838,6 +34902,39 @@ if len(sys.argv) > 8:
             files = [e.get('path') if isinstance(e, dict) else e
                      for e in (entries if isinstance(entries, list) else [entries])]
             problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
+# (m) include (#1144): compose applies it, with its own env_file, before it
+# prints either configuration, so the compose files are read. The host may have
+# no YAML library, so every top-level line must be a plainly written key: a
+# merge key, an escaped name or flow style could bring an include in unseen.
+KEY = re.compile(r'''(?:([\w.-]+)|"([\w.-]+)"|'([\w.-]+)')\s*:(?:\s|$)''', re.ASCII)
+for file in (sys.argv[9].split(':') if len(sys.argv) > 9 else []):
+    top = None
+    for number, line in enumerate(open(file, encoding='utf-8-sig').read().splitlines(), 1):
+        text = line.lstrip(' ')
+        if re.match(r'(---|\.\.\.)\s*(\s#.*)?$', line):
+            top = None  # a new YAML document
+            continue
+        if not text.strip() or text.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(text)
+        top = indent if top is None else top
+        if indent > top:
+            continue
+        key = KEY.match(text)
+        if not key:
+            problems.append(f"(m) compose file {file!r} line {number}: a top-level line that isn't a plainly "
+                            "written key could hide an include; it is not allowed")
+            break
+        if 'include' in key.groups():
+            problems.append(f"(m) compose file {file!r} has a top-level include; include is not allowed")
+            break
+
+# (n) .env (#1144): compose loads the checkout's .env for ${VAR}, so a link to
+# a file outside the checkout would feed a host file in.
+dotenv = os.path.join(checkout, '.env')
+if os.path.lexists(dotenv) and not inside(dotenv, checkout):
+    problems.append(f"(n) the checkout's .env resolves to {real(dotenv)!r}, outside the checkout; it is not allowed")
 
 if problems:
     print('The resolved compose configuration is refused:')
@@ -51386,6 +51483,9 @@ python3 "$REPO_ROOT/scripts/tests/test_verify_all.py"
 check "all.sh runs the LLM pre-check only for LLM suites and times each suite (#119, #1087)" $?
 python3 "$REPO_ROOT/scripts/tests/test_suite_registration.py"
 check "the verify suites run the test files #386 registered" $?
+# The map of what each suite reads, which lets a re-review skip suites (#1088).
+python3 "$REPO_ROOT/scripts/tests/test_suite_inputs.py"
+check "every tracked file and suite is in the suite inputs map, and a doubt gives a full run (#1088)" $?
 python3 "$REPO_ROOT/scripts/tests/test_dependency_floors.py"
 check "pinned dependencies are at or above their patched versions (#522)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ui_dependencies.py"

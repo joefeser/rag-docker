@@ -294,7 +294,14 @@ What makes it separate from the live stack:
   (never its `exports` folder), apart from the api's own exports folder; and
   the Docker socket. `env_file`, which compose merges into the environment,
   is read from `docker compose config --no-env-resolution` and refused; a
-  Compose that can't run that fails the check (#156).
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -1330,6 +1337,9 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
+| `suite_inputs.json` | the map of what each suite reads (#1088): `full_run` (files every suite depends on), each suite's `files`, `also` and `refs`, and `no_suite` (files no suite reads) |
+| `suite_inputs.py` | host-side, standard library only: `plan` decides which suites a re-review runs and which carry over, and `record` writes the record for the recap; used by `rag-pr-review-tests`, not by `all.sh`. See "Suites carried over on a re-review" |
+| `../tests/test_suite_inputs.py` | host-only, needs a git checkout: each reason for a full run, each refusal to write a record, and the map covers every suite, every tracked file and what each suite's tests name; registered by suite 01 |
 | `../tests/test_ci_workflow.py` | host-only: the CI workflow's trigger, permissions, action pins, verify-project sequence, logs artifact, model cache, per-PR/push concurrency, the README badge and embedded copies (#24, #538), registered by infrastructure |
 | `../tests/test_prepush.py` | host-only: content-addressed API context cache, skipped/empty unittest rejection, and isolation/discovery guardrails (#506), registered by infrastructure |
 | `../tests/test_prepush_implementation.py` | host-only: exact `IMPLEMENTATION.md` copies of the pre-push gate, contributing guidance, infrastructure runner and workflow checks; registered by infrastructure and auto-discovered by the pre-push gate |
@@ -1409,6 +1419,54 @@ Two rules the hard way:
   strings passes and proves nothing. Several early versions of these tests
   passed vacuously — asserting on a selector that matched nothing, or comparing
   a count to itself.
+
+## Suites carried over on a re-review
+
+When a pull request is evaluated again, a suite whose inputs haven't changed
+since it last passed on that PR isn't run again: its result carries over, and
+the recap names the run it came from (#1088). `suite_inputs.py` decides this.
+CI, `all.sh`, `stack.sh` and the run before a release don't use it.
+
+**The map,** `suite_inputs.json`, places every tracked file:
+
+- `full_run`: files every suite depends on. A change to one reruns everything.
+- `suites`: for each suite of `all.sh`, `files` (what it runs or reads), `also`
+  (files it reads that still need a place elsewhere in the map, such as a whole
+  folder it only lists) and `refs` (files it reads from another git ref).
+- `no_suite`: files no suite reads.
+
+A pattern is a path in which `*` matches within one folder, with `**/` at the
+start for any folder and `/**` at the end for everything below one.
+
+**The decision.** `plan` hashes each suite's files and compares them with the
+record in the PR's latest recap. A suite runs again when its hash changed, or it
+failed last time or in this evaluation's targeted stage. Every suite runs when a
+`full_run` file changed, a file isn't in the map, the suites, the mode, the tool
+or the map changed, git ignores a `.env*` or `docker-compose*.yml` file in the
+checkout, or anything is missing, invalid or unreadable. The tool and the map come
+from the main checkout. The PR's own map can add inputs to it and never remove one.
+
+**The record.** `record` writes one only when the log shows exactly the planned
+suites and the checkout is still the one planned. A full run with a failure
+leaves none, and with no record the next head gets a full run.
+
+**Adding a file or a suite.** `test_suite_inputs.py` fails until it is in the map.
+Add a file to every suite that runs, reads or exercises it. Use `no_suite` only
+when no suite does, and `full_run` when in doubt. A new suite gets an entry under
+`suites`, in the order of `all.sh`.
+
+**Limits:**
+
+- An `api/` change reruns every suite.
+- `IMPLEMENTATION.md` is an input of most suites, so a change that also updates
+  a copy embedded there reruns those suites.
+- The hashes don't cover the machine: Docker's version, the model copy or the
+  host's Ollama.
+- The test finds the files that a suite's scripts and tests name in their text.
+  It can't find a name put together while the test runs, or a file only the
+  running service reads: whoever adds such a check adds its files to the map.
+- When the reviewer added a test file to the checkout, the next head gets a full
+  run unless that file is in it.
 
 ## Bundled-model integrity
 
