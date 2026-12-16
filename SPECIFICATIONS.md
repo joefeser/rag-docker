@@ -246,6 +246,15 @@ without `Host` has an empty host and gets 421 too (HTTP/1.1 without `Host` keeps
 | `/api/` | `http://api:8000/` | Strip `/api` prefix. Forwards the browser's `Host` with its port (`$http_host`), which the API compares with `Origin` (§3.1.8), and the client address as `X-Real-IP`. Request body at most 512 MB, for the whole request (every file of a multi-file upload together), and streamed to the API rather than buffered to nginx's disk first (`proxy_request_buffering off`). Read timeout 300 s, connect timeout 10 s |
 | `/` | `http://ui:3000/` | SPA fallback to `index.html` |
 
+**Idle connections to the API (#1143).** nginx keeps idle connections to the API and reuses them (its default since
+1.29.7). It closes one after 60 s (`keepalive_timeout 60s` in `upstream api`, in both `proxy/nginx.conf` and
+`proxy/nginx.lan.conf`), and uvicorn after 75 s (`--timeout-keep-alive 75` in `api/Dockerfile`). The API's value must
+stay the longer one, so that nginx always closes first. Otherwise nginx can send a request on a connection uvicorn is
+just closing: it repeats a failed `GET` on another connection, but not a `POST`, which then gets a `502` while the API
+is healthy. No retry of `POST` requests is configured. The other two upstreams need no setting: the UI serves only
+`GET` and `HEAD`, which nginx repeats, and the Ollama relay (§2.7) keeps no idle connections, because its
+`proxy_pass` names an address and not an `upstream` block.
+
 ### 2.3 Model Initialization
 
 The `ollama` service uses a custom entrypoint script (`ollama/entrypoint.sh`) that starts the Ollama server and then pulls required models. Compose mounts it read-only at `/entrypoint.sh` and runs it as `["/bin/bash", "/entrypoint.sh"]`, so it needs no executable bit (§11.5).
@@ -5165,6 +5174,8 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
   *Evidence: `scripts/tests/test_ci_workflow.py`, run on the host by suite 01 as the check `the CI workflow runs the verify suite on every pull request (#24)`, checks the trigger, permissions, pins, step order, the always-run logs, upload and teardown, the cache key and save conditions, the badge and the embedded copies; it fails on the code before #24. The workflow's own run on the #24 pull request is its first execution.*
 - [x] `scripts/verify/stack.sh run` checks, once, after the verify lock and before anything is built, for other rag-docker Compose projects that are running (#608): a running container counts when its `com.docker.compose.project.config_files` label lists a `docker-compose.yml` in a folder that holds `scripts/verify/stack.sh`; `rag-verify` never counts, and each project is named once, sorted. By default it names them in a warning on stderr (shared Docker memory can fail an LLM check, the `docker compose -p <name> stop` command, and the opt-in) and the run goes on with its exit status unchanged; with `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it exits 2 before any `docker compose` call and releases the verify lock; any other value exits 2 before any Docker command. A failed `docker ps` finds nothing. `up` doesn't check.
   *Evidence: `scripts/tests/test_verify_stack.py` `OtherProjectsTests`, with Docker stubbed.*
+- [x] The API keeps an idle connection open longer than the proxy does, in the default and the LAN configuration, so a `POST` after an idle pause doesn't get a 502 from a connection the API is just closing (#1143, §2.2). Both values are set explicitly, and nothing retries a `POST`.
+  *Evidence: `scripts/tests/test_proxy_keepalive.py`, run on the host by suite 01, reads uvicorn's `--timeout-keep-alive` from `api/Dockerfile` and `keepalive_timeout` from both nginx files, and fails when one is missing or the API's isn't the longer. Suite 01 also sends a `POST /query` through the running proxy and then six more, each after about 5 s idle, and expects the API's own 422 every time. That check can't force the race, which lasts milliseconds; the host test is the one that always fails on a wrong order.*
 
 - [ ] Request and dependency tracing classify Weaviate 4.23.1 timeouts as `timeout` and its connection, startup, gRPC-unavailable and closed-client failures as `connection`, including a connection error in `__cause__`; API 4xx responses retain `rag.outcome=error` with unset server-span status and 5xx responses set server-span status `ERROR` (#283, #507). Rollback deletion and listed-name iteration have dependency spans.
   *Evidence pending: `scripts/tests/test_tracing.py` and `scripts/tests/test_tracing_review.py` in the built API image with `--network none` (suite 01), after Mike's clean security review and explicit go-ahead; these tests have not been run.*
