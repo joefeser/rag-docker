@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # The build and run check: step 8 of SKILL.md runs this file, from the
 # maintainer's skills directory, as
-#   bash {skills}/rag-pr-review/build-check.sh <bundle>
+#   bash "{skills}/rag-pr-review/build-check.sh" "<bundle>"
 # It is a file rather than a heredoc in SKILL.md because Claude Code substitutes
 # positional-argument tokens in a skill's text when the skill is invoked with
 # arguments, which mangled the script (#502).
 set -u
-bundle=$1
+bundle=${1:-}
+# Checked before anything else, so a wrong path isn't read as a FAILED build (#505).
+{ [ -n "$bundle" ] && [ -d "$bundle/merged" ]; } || { echo "STOP: the bundle path is empty or has no merged/ folder: '$bundle/merged'"; exit 1; }
 main=$(git worktree list --porcelain | awk 'NR==1 {print $2}')
 # The trusted harness: the main checkout's must be develop's ("The verify project" in reference.md).
 git -C "$main" fetch -q origin develop || { echo "STOP: could not fetch develop"; exit 1; }

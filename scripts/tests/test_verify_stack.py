@@ -1919,6 +1919,51 @@ class StackLockTests(unittest.TestCase):
         self.assertFalse(Path(lock).exists(), 'released when the holding shell exits')
 
 
+class BuildCheckBundleTests(unittest.TestCase):
+    """#505: the PR build check stops on a wrong bundle path before it fetches,
+    locks or builds. `git` is stubbed too, so a fetch never leaves the host."""
+
+    GIT_STUB = textwrap.dedent(r'''
+        #!/usr/bin/env python3
+        import json, os, sys
+        with open(os.environ['STUB_LOG'], 'a') as log:
+            log.write(json.dumps(['git', *sys.argv[1:]]) + '\n')
+        if sys.argv[1:3] == ['worktree', 'list']:
+            print('worktree /main-checkout')
+            sys.exit(0)
+        sys.exit(1)
+    ''').lstrip()
+
+    def build_check(self, box, *args):
+        git = box.bin / 'git'
+        git.write_text(self.GIT_STUB)
+        git.chmod(0o755)
+        return box.run(['bash', str(ROOT / '.claude/skills/rag-pr-review/build-check.sh'), *args])
+
+    def test_a_bad_bundle_path_stops_before_anything_runs(self):
+        for name, args in (('no argument', []), ('empty', ['']), ('missing', ['{root}/absent']),
+                           ('merged is a file', ['{root}/bundle'])):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                (box.root / 'bundle').mkdir()
+                (box.root / 'bundle/merged').write_text('')
+                result = self.build_check(box, *(a.format(root=box.root) for a in args))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"\ASTOP: the bundle path .*/merged'\n\Z")
+                self.assertEqual(box.calls(), [])
+                self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists())
+
+    def test_a_bundle_path_with_a_space_passes_the_check(self):
+        box = Sandbox(self)
+        bundle = box.root / 'pr 1'
+        (bundle / 'merged').mkdir(parents=True)
+        result = self.build_check(box, str(bundle))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, 'STOP: could not fetch develop\n')
+        self.assertEqual(box.calls(), [['git', 'worktree', 'list', '--porcelain'],
+                                       ['git', '-C', '/main-checkout', 'fetch', '-q', 'origin', 'develop']])
+
+
 class StackRunTeardownTests(unittest.TestCase):
     """Written by the #153 testing reviewer: `run` always tears the project
     down, after a failing all.sh and after an interrupt, and keeps all.sh's
