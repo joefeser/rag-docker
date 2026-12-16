@@ -4,7 +4,9 @@ import time
 
 import httpx
 
+from config import settings
 from models.schemas import QueryRequest
+from services import anthropic_client
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 
@@ -52,6 +54,15 @@ async def _from_ollama(call):
         raise ServiceUnavailable("Ollama") from exc
 
 
+async def _answer_llm(system: str, user: str, **options) -> str:
+    """The answer model's reply: the local one's, or with ANSWER_LLM_PROVIDER=anthropic
+    the Anthropic API's (#1105). `options` are Ollama's only: every current Claude
+    model refuses a temperature."""
+    if settings.hosted_answers:
+        return await anthropic_client.chat(system, user)
+    return await _from_ollama(ollama.chat(system, user, **options))
+
+
 async def _from_weaviate(call, embedder: str | None = None):
     """Await a Weaviate query; any error from it is ServiceUnavailable."""
     try:
@@ -90,8 +101,8 @@ async def run_query(
     retrieval_mode, top_k, alpha, response_format = (
         config.retrieval_mode, config.top_k, config.alpha, config.response_format)
     with telemetry.span("rag.reformulate"):
-        reformulated = await _from_ollama(
-            ollama.chat(REFORMULATE_SYSTEM, f"Original question: {question}"))
+        reformulated = await _answer_llm(
+            REFORMULATE_SYSTEM, f"Original question: {question}")
         reformulated = reformulated.strip()
 
     t0 = time.monotonic()
@@ -111,12 +122,12 @@ async def run_query(
     with telemetry.span("rag.synthesis"):
         if response_format == "engineer":
             context = _build_context_engineer(chunks)
-            answer = await _from_ollama(ollama.chat(
-                SYNTHESIS_ENGINEER_SYSTEM, f"Context:\n{context}\n\nQuestion: {question}"))
+            answer = await _answer_llm(
+                SYNTHESIS_ENGINEER_SYSTEM, f"Context:\n{context}\n\nQuestion: {question}")
         else:
             context = _build_context_end_user(chunks)
-            answer = await _from_ollama(ollama.chat(
-                SYNTHESIS_END_USER_SYSTEM, f"Context:\n{context}\n\nQuestion: {question}"))
+            answer = await _answer_llm(
+                SYNTHESIS_END_USER_SYSTEM, f"Context:\n{context}\n\nQuestion: {question}")
     llm_ms = int((time.monotonic() - t1) * 1000)
 
     citations = None

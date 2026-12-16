@@ -12,6 +12,7 @@ from config import settings
 from services import audit, metrics
 from services import rag_pipeline
 from services import weaviate_client as wc
+from services.anthropic_client import AnswerModelError
 from utils import api_error, collection_check_unavailable
 
 router = APIRouter(prefix="/query")
@@ -32,6 +33,38 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
                    f"timed out or returned an error, or {embedder} could not embed the "
                    f"question for it. Try again when {service} and {embedder} are available.")
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
+
+
+# A failure of the hosted answer model (#1105): status, code and what went wrong,
+# by AnswerModelError.reason. Never 401 or 403, which mean the caller's own login.
+_HOSTED_FAILURES = {
+    "unavailable": (503, "SERVICE_UNAVAILABLE",
+                    "the Anthropic API could not be reached, timed out or returned an error. "
+                    "Try again when the Anthropic API is available."),
+    "rate_limited": (503, "ANSWER_MODEL_ERROR",
+                     "the Anthropic API's rate limit for this instance's key is reached. Try again later."),
+    "key_refused": (502, "ANSWER_MODEL_ERROR",
+                    "the Anthropic API refused this instance's API key. Its operator has to check the key."),
+    "billing": (502, "ANSWER_MODEL_ERROR",
+                "the Anthropic API reported a billing problem. This instance's operator has to check "
+                "its Anthropic account."),
+    "model_not_found": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API doesn't offer the configured model to this instance's key. "
+                        "Its operator has to check ANTHROPIC_MODEL."),
+    "request_refused": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API refused the request. The API log has its status and request ID."),
+    "declined": (502, "ANSWER_MODEL_ERROR", "the hosted model declined to answer it."),
+    "incomplete": (502, "ANSWER_MODEL_ERROR", "the hosted model's answer was cut off or empty. Try again."),
+}
+
+
+def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
+    """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
+    status, code, message = _HOSTED_FAILURES[exc.reason]
+    detail = {"collection": collection}
+    if exc.reason != "unavailable":
+        detail["reason"] = exc.reason
+    return api_error(status, code, f"The question was not answered: {message}", detail=detail)
 
 
 @router.post("", response_model=QueryResponse)
@@ -66,6 +99,8 @@ async def run_query(body: QueryRequest, request: Request = None):
     except rag_pipeline.ServiceUnavailable as exc:
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
+    except AnswerModelError as exc:
+        return _hosted_failure(body.collection, exc)
 
     await metrics.record(
         collection=body.collection,
