@@ -41,7 +41,13 @@
 # exports folder), apart from the api's own exports folder; the Docker socket.
 # env_file, which compose merges into the environment, is read from `docker
 # compose config --no-env-resolution` and refused; a Compose that can't run
-# that fails the check (#156).
+# that fails the check (#156). Two more ways to load a host file don't show
+# there, so they are checked on disk (#1144): a top-level include in a compose
+# file this script loads is refused, and so is a top-level line there that isn't
+# a plainly written key, which could hide one; a .env in the checkout that
+# resolves outside it is refused. What the caller sets is not checked: shell
+# variables, COMPOSE_ENV_FILES, and a .env in the folder this script runs from
+# when that isn't the checkout.
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -545,8 +551,8 @@ do_guard() {
     rm -f "$config" "$raw"
     fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" <<'GUARDPY'
-import json, os, sys
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" "$COMPOSE_FILE" <<'GUARDPY'
+import json, os, re, sys
 
 checkout, exports, port, path = sys.argv[1:5]
 # default, or lan (#26): LAN mode's proxy serves TLS on container port 443.
@@ -772,6 +778,39 @@ if len(sys.argv) > 8:
             files = [e.get('path') if isinstance(e, dict) else e
                      for e in (entries if isinstance(entries, list) else [entries])]
             problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
+# (m) include (#1144): compose applies it, with its own env_file, before it
+# prints either configuration, so the compose files are read. The host may have
+# no YAML library, so every top-level line must be a plainly written key: a
+# merge key, an escaped name or flow style could bring an include in unseen.
+KEY = re.compile(r'''(?:([\w.-]+)|"([\w.-]+)"|'([\w.-]+)')\s*:(?:\s|$)''', re.ASCII)
+for file in (sys.argv[9].split(':') if len(sys.argv) > 9 else []):
+    top = None
+    for number, line in enumerate(open(file, encoding='utf-8-sig').read().splitlines(), 1):
+        text = line.lstrip(' ')
+        if re.match(r'(---|\.\.\.)\s*(\s#.*)?$', line):
+            top = None  # a new YAML document
+            continue
+        if not text.strip() or text.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(text)
+        top = indent if top is None else top
+        if indent > top:
+            continue
+        key = KEY.match(text)
+        if not key:
+            problems.append(f"(m) compose file {file!r} line {number}: a top-level line that isn't a plainly "
+                            "written key could hide an include; it is not allowed")
+            break
+        if 'include' in key.groups():
+            problems.append(f"(m) compose file {file!r} has a top-level include; include is not allowed")
+            break
+
+# (n) .env (#1144): compose loads the checkout's .env for ${VAR}, so a link to
+# a file outside the checkout would feed a host file in.
+dotenv = os.path.join(checkout, '.env')
+if os.path.lexists(dotenv) and not inside(dotenv, checkout):
+    problems.append(f"(n) the checkout's .env resolves to {real(dotenv)!r}, outside the checkout; it is not allowed")
 
 if problems:
     print('The resolved compose configuration is refused:')

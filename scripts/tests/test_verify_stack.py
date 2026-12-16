@@ -270,7 +270,7 @@ class ConfigGuardTests(unittest.TestCase):
         self.exports.mkdir()
         self.block = guard_block()
 
-    def guard(self, config, port='8081', raw=None):
+    def guard(self, config, port='8081', raw=None, files=None):
         path = self.dir / 'config.json'
         path.write_text(json.dumps(config))
         extra = []
@@ -279,6 +279,9 @@ class ConfigGuardTests(unittest.TestCase):
             unresolved = self.dir / 'config-raw.json'
             unresolved.write_text(json.dumps(raw))
             extra = [str(self.checkout), 'default', '', str(unresolved)]
+            if files is not None:
+                # COMPOSE_FILE, as stack.sh passes it (#1144).
+                extra.append(':'.join(str(f) for f in files))
         return subprocess.run(['python3', '-c', self.block, str(self.checkout), str(self.exports), port, str(path),
                                *extra], capture_output=True, text=True)
 
@@ -295,6 +298,80 @@ class ConfigGuardTests(unittest.TestCase):
                 result = self.guard(config, raw=raw)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("(l) service 'api' loads env_file ['/x/.env']", result.stdout)
+
+    def test_a_top_level_include_is_refused(self):
+        # #1144: compose applies an include, with its own env_file, before it prints
+        # the configuration, so the guard reads the compose files. Compose v5.6.0
+        # applies every spelling here.
+        config = passing_config(self.checkout, self.exports)
+        named, unclear = 'has a top-level include', "isn't a plainly written key"
+        plain = self.dir / 'plain.yml'
+        plain.write_text('services: {}\n')
+        file = self.dir / 'included.yml'
+        for name, text, expect in (
+                ('list', 'include:\n  - path: x.yml\n    env_file: /x/.env\nservices: {}\n', named),
+                ('one line', 'services: {}\ninclude: [x.yml]\n', named),
+                ('space before the colon', 'include : [x.yml]\n', named),
+                ('double quotes', '"include": [x.yml]\n', named),
+                ('single quotes', "'include': [x.yml]\n", named),
+                ('indented document', '# c\n  services: {}\n  include: [x.yml]\n', named),
+                ('second document', 'services: {}\n--- # c\ninclude: [x.yml]\n', named),
+                ('indented second document', 'services: {}\n---\n  include: [x.yml]\n', named),
+                ('byte order mark', '\ufeffinclude: [x.yml]\n', named),
+                ('merge key', 'x-a: &a\n  include: [x.yml]\n<<: *a\n', unclear),
+                ('explicit key', '? include\n: [x.yml]\n', unclear),
+                ('escaped name', '"incl\\u0075de": [x.yml]\n', unclear),
+                ('flow style', '{include: [x.yml]}\n', unclear),
+                ('flow style on the marker', '--- {include: [x.yml]}\n', unclear),
+                ('tag', '!!map\ninclude: [x.yml]\n', unclear)):
+            for files in ([file, plain], [plain, file]):
+                with self.subTest(case=name, first=files[0].name):
+                    file.write_text(text, encoding='utf-8')
+                    result = self.guard(config, raw=config, files=files)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count('(m) '), 1, result.stdout)
+                    self.assertIn(f"(m) compose file '{file}'", result.stdout)
+                    self.assertIn(expect, result.stdout)
+
+    def test_an_include_that_is_not_a_top_level_key_passes(self):
+        # #1144: and so does every compose file of the repository.
+        config = passing_config(self.checkout, self.exports)
+        file = self.dir / 'lookalikes.yml'
+        file.write_text('# include: [x.yml]\n\nx-include: 1\ninclude.d: 1\n"services":\n  # include:\n  include:\n'
+                        '    image: a\n    labels:\n    - include: b\n    command: |\n      include: [x.yml]\n'
+                        '---\n  services:\n    include: {image: b}\n...\n')
+        repository = sorted(ROOT.glob('docker-compose*.yml'))
+        self.assertTrue(repository)
+        result = self.guard(config, raw=config, files=[file, *repository])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_compose_file_that_cannot_be_read_stops_the_check(self):
+        config = passing_config(self.checkout, self.exports)
+        result = self.guard(config, raw=config, files=[self.dir / 'missing.yml'])
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_dotenv_that_resolves_outside_the_checkout_is_refused(self):
+        # #1144: compose loads the checkout's .env, so a link out of it feeds a host file in.
+        config = passing_config(self.checkout, self.exports)
+        dotenv = self.checkout / '.env'
+        (self.dir / 'outside.env').write_text('A=1\n')
+        (self.checkout / 'inside.env').write_text('A=1\n')
+        for name, target, refused in (('outside', self.dir / 'outside.env', True),
+                                      ('relative', '../outside.env', True),
+                                      ('missing outside', self.dir / 'missing.env', True),
+                                      ('inside', 'inside.env', False),
+                                      ('regular file', None, False)):
+            with self.subTest(case=name):
+                if dotenv.is_symlink():
+                    dotenv.unlink()
+                if target is None:
+                    dotenv.write_text('A=1\n')
+                else:
+                    dotenv.symlink_to(target)
+                result = self.guard(config)
+                self.assertEqual(result.returncode, 2 if refused else 0, result.stdout + result.stderr)
+                if refused:
+                    self.assertIn(f"(n) the checkout's .env resolves to '{os.path.realpath(dotenv)}'", result.stdout)
 
     def test_verify_configuration_passes(self):
         result = self.guard(passing_config(self.checkout, self.exports))
@@ -1713,6 +1790,97 @@ class StackDockerCallTests(unittest.TestCase):
                 self.assertEqual(len(refusals), 1, run.stdout)
                 self.assertIn("(l) service 'api' loads env_file", refusals[0])
 
+    def outside_file_checkout(self, box, route):
+        # A scratch checkout whose api gets FROM_HOST from a file outside it (#1144).
+        checkout = box.root / 'checkout'
+        checkout.mkdir()
+        (box.root / 'outside.env').write_text('FROM_HOST=from_outside\n')
+        base = ((ROOT / 'docker-compose.yml').read_text()
+                + '---\nservices:\n  api:\n    environment:\n      FROM_HOST: ${FROM_HOST:-unset}\n')
+        if route == 'include':
+            (checkout / 'base.yml').write_text(base)
+            (checkout / 'docker-compose.yml').write_text(
+                'include:\n  - path: base.yml\n    env_file: ../outside.env\n')
+            return checkout, f"(m) compose file '{checkout}/docker-compose.yml' has a top-level include"
+        (checkout / 'docker-compose.yml').write_text(base)
+        (checkout / '.env').symlink_to(box.root / 'outside.env')
+        return checkout, f"(n) the checkout's .env resolves to '{box.root}/outside.env'"
+
+    def assert_only_refusal(self, box, checkout, expect):
+        result = box.run(['bash', str(STACK), 'up', '--checkout', str(checkout)])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        refusals = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('(')]
+        self.assertEqual(len(refusals), 1, result.stdout)
+        self.assertIn(expect, refusals[0])
+        docker = [c[1:] for c in box.calls() if c[0] == 'docker']
+        self.assertFalse(any('build' in c or 'up' in c for c in docker if c[:1] == ['compose']))
+
+    def test_include_and_outside_dotenv_are_refused_before_build(self):
+        for route in ('include', '.env'):
+            with self.subTest(route=route):
+                box = Sandbox(self)
+                checkout, expect = self.outside_file_checkout(box, route)
+                (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
+                self.assert_only_refusal(box, checkout, expect)
+
+    def test_include_in_a_mode_compose_file_is_refused_before_that_mode_starts(self):
+        # #1144, by the PR's testing reviewer: LAN and query-only mode load another
+        # compose file after the first check, so the second check must read that one.
+        for mode, argv in (('lan', ['up', '--lan']),
+                           ('query-only', ['query-only-mode', '--package', 'ragpkg-a.tar.gz'])):
+            with self.subTest(mode=mode):
+                box = Sandbox(self)
+                checkout = box.root / 'checkout'
+                checkout.mkdir()
+                shutil.copy(ROOT / 'docker-compose.yml', checkout)
+                file = checkout / f'docker-compose.{mode}.yml'
+                file.write_text('include: [other.yml]\n' + (ROOT / file.name).read_text())
+                (box.root / 'config.json').write_text(json.dumps(passing_config(checkout, box.exports)))
+                (box.root / 'config-lan.json').write_text(json.dumps(lan_config(checkout, box.exports)))
+                extra = {'STUB_UP_OK': '1', 'STUB_CURL_CODE': '200'}
+                if mode == 'lan':
+                    extra['STUB_CONFIG_LAN'] = str(box.root / 'config-lan.json')
+                else:
+                    extra.update(RAG_VERIFY_LOCK_HELD='1', RAG_VERIFY_QUERY_ONLY='1')
+                    lock = box.root / 'verify.lock'
+                    lock.mkdir()
+                    (lock / 'pid').write_text(str(os.getpid()))
+                    box.exports.mkdir()
+                    (box.exports / 'ragpkg-a.tar.gz').write_bytes(b'package bytes')
+                result = box.run(['bash', str(STACK), *argv, '--checkout', str(checkout)], **extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                refusals = [line.strip() for line in result.stdout.splitlines() if line.lstrip().startswith('(')]
+                self.assertEqual(refusals, [f"(m) compose file '{file}' has a top-level include; "
+                                            "include is not allowed"])
+                ups = [c for c in box.calls() if c[:2] == ['docker', 'compose'] and 'up' in c]
+                self.assertEqual(len(ups), 1 if mode == 'lan' else 0, 'only LAN mode\'s default start may run')
+
+    def test_real_compose_hides_include_and_dotenv_from_the_configuration(self):
+        # #1144: the real Compose (config only: nothing is built or started) puts the
+        # outside value into the api's environment by both routes, and neither output
+        # names the file it came from. So the guard looks at the files themselves.
+        docker = shutil.which('docker')
+        if not docker:
+            self.skipTest('the Docker CLI is not on PATH')
+        for route in ('include', '.env'):
+            with self.subTest(route=route):
+                box = Sandbox(self)
+                checkout, expect = self.outside_file_checkout(box, route)
+                env = {k: v for k, v in os.environ.items() if k != 'FROM_HOST' and not k.startswith('COMPOSE_')}
+                env.update(RAG_VERIFY_PORT='8081', RAG_EXPORTS_DIR=str(box.exports),
+                           COMPOSE_FILE=f'{checkout}/docker-compose.yml:{ROOT}/docker-compose.verify.yml')
+                for target, flags in (('config.json', []), ('config-raw.json', ['--no-env-resolution'])):
+                    result = subprocess.run([docker, 'compose', '-p', 'rag-verify', 'config', *flags,
+                                             '--format', 'json'],
+                                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (box.root / target).write_text(result.stdout)
+                    api = json.loads(result.stdout)['services']['api']
+                    self.assertEqual(api['environment']['FROM_HOST'], 'from_outside')
+                    self.assertNotIn('outside.env', result.stdout)
+                box.env['STUB_CONFIG_RAW'] = str(box.root / 'config-raw.json')
+                self.assert_only_refusal(box, checkout, expect)
+
     def test_the_guard_leaves_no_scratch_configuration(self):
         # #156, by the PR's testing reviewer: both scratch files hold the resolved
         # environment, so they are removed whether the check passes or stops the run.
@@ -1917,6 +2085,51 @@ class StackLockTests(unittest.TestCase):
         self.assertIn('second=3', result.stdout)
         self.assertIn('no-docker-call', result.stdout)
         self.assertFalse(Path(lock).exists(), 'released when the holding shell exits')
+
+
+class BuildCheckBundleTests(unittest.TestCase):
+    """#505: the PR build check stops on a wrong bundle path before it fetches,
+    locks or builds. `git` is stubbed too, so a fetch never leaves the host."""
+
+    GIT_STUB = textwrap.dedent(r'''
+        #!/usr/bin/env python3
+        import json, os, sys
+        with open(os.environ['STUB_LOG'], 'a') as log:
+            log.write(json.dumps(['git', *sys.argv[1:]]) + '\n')
+        if sys.argv[1:3] == ['worktree', 'list']:
+            print('worktree /main-checkout')
+            sys.exit(0)
+        sys.exit(1)
+    ''').lstrip()
+
+    def build_check(self, box, *args):
+        git = box.bin / 'git'
+        git.write_text(self.GIT_STUB)
+        git.chmod(0o755)
+        return box.run(['bash', str(ROOT / '.claude/skills/rag-pr-review/build-check.sh'), *args])
+
+    def test_a_bad_bundle_path_stops_before_anything_runs(self):
+        for name, args in (('no argument', []), ('empty', ['']), ('missing', ['{root}/absent']),
+                           ('merged is a file', ['{root}/bundle'])):
+            with self.subTest(case=name):
+                box = Sandbox(self)
+                (box.root / 'bundle').mkdir()
+                (box.root / 'bundle/merged').write_text('')
+                result = self.build_check(box, *(a.format(root=box.root) for a in args))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"\ASTOP: the bundle path .*/merged'\n\Z")
+                self.assertEqual(box.calls(), [])
+                self.assertFalse(Path(box.env['RAG_VERIFY_LOCK']).exists())
+
+    def test_a_bundle_path_with_a_space_passes_the_check(self):
+        box = Sandbox(self)
+        bundle = box.root / 'pr 1'
+        (bundle / 'merged').mkdir(parents=True)
+        result = self.build_check(box, str(bundle))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, 'STOP: could not fetch develop\n')
+        self.assertEqual(box.calls(), [['git', 'worktree', 'list', '--porcelain'],
+                                       ['git', '-C', '/main-checkout', 'fetch', '-q', 'origin', 'develop']])
 
 
 class StackRunTeardownTests(unittest.TestCase):

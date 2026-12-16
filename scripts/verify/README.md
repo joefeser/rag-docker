@@ -294,7 +294,14 @@ What makes it separate from the live stack:
   (never its `exports` folder), apart from the api's own exports folder; and
   the Docker socket. `env_file`, which compose merges into the environment,
   is read from `docker compose config --no-env-resolution` and refused; a
-  Compose that can't run that fails the check (#156).
+  Compose that can't run that fails the check (#156). Two more ways to load a
+  host file don't show there, so they are checked on disk (#1144). A top-level
+  `include` in a compose file `stack.sh` loads is refused, and so is a
+  top-level line there that isn't a plainly written key (a merge key, an
+  escaped name, flow style), which could hide one. A `.env` in the checkout
+  that resolves outside it is refused. What the caller sets is not checked:
+  shell variables, `COMPOSE_ENV_FILES`, and a `.env` in the folder `stack.sh`
+  runs from when that isn't the checkout.
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
