@@ -31673,7 +31673,7 @@ against" below).
 | Command | What it does |
 |---|---|
 | `stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama] [suite ...]` | `up`, then that checkout's `all.sh` (only the named suites, if given; `RAG_SKIP_SLOW` and `RAG_ALLOW_RESTART` pass through), then `down`, always, even on failure or Ctrl-C. With `--external-ollama`, no suite names runs `26_external_ollama` only and the one name `all` runs every suite (#954); `all` is refused anywhere else. Exits with `all.sh`'s status, or 2 if the project didn't come up. |
-| `stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--pull` pulls newer base images for the build. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
+| `stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] \| --lan \| --query-only \| --external-ollama]` | Brings the project up and leaves it running, then prints the `export` lines that point `docker compose` and the suites at it. `--telemetry` brings it up in the same telemetry configuration as `run --telemetry` (see "Optional Collector acceptance") and also prints `COMPOSE_PROFILES`, `RAG_VERIFY_HARNESS`, `RAG_VERIFY_CHECKOUT`, `RAG_VERIFY_OTEL_ENABLED` and `RAG_VERIFY_TELEMETRY_PIN`. `--telemetry-pin FILE` supplies a reviewed collector pin (see "Evaluating a collector pin change"). `--external-ollama` also prints `RAG_VERIFY_OLLAMA_PORT`, the native Ollama's port (#954). |
 | `stack.sh down` | Removes the project: its containers, network, volumes, images and exports folder. |
 | `stack.sh query-only-mode --package NAME [--checkout DIR]` | Only for `24_query_only.sh`, under the inherited lock of a `run --query-only` (#670): keeps package NAME aside, removes the project's containers, network and volumes (not its images or the model copy), puts the package back alone in an empty exports folder, and starts the project again from the checkout's `docker-compose.query-only.yml`, after the configuration check and without a build, as a second instance on another machine would be. |
 
@@ -31701,7 +31701,8 @@ What makes it separate from the live stack:
 - **A copy of the models.** The Ollama models are copied once from the live
   `rag-docker_ollama_models` into the volume `rag-verify-ollama-models` (about
   2.5 GB). Every `up` checks the copy against the live store by sha256 and
-  repairs any difference. The live volume is mounted read-only, in a throwaway
+  repairs any difference. Symlinks in the copy are deleted first, never
+  followed (#156). The live volume is mounted read-only, in a throwaway
   container with no network, and only for that copy. The copy is kept by
   `down`, so later runs don't copy again. With no live model volume, the copy
   is skipped and the verify project's Ollama pulls the models into it, which
@@ -31718,8 +31719,9 @@ What makes it separate from the live stack:
   copy; anything but the proxy published, on loopback at the verify port; a
   mount other than a volume or a read-only bind from inside the checkout
   (never its `exports` folder), apart from the api's own exports folder; and
-  the Docker socket. It can't see `env_file`, which compose merges into the
-  environment.
+  the Docker socket. `env_file`, which compose merges into the environment,
+  is read from `docker compose config --no-env-resolution` and refused; a
+  Compose that can't run that fails the check (#156).
 - **Start-up.** `up` tears down anything left from an earlier run first, then
   builds, then starts with `up --wait` (15 minutes), and tries once more if that
   fails (Weaviate can be slow to report healthy, #130). If it still fails, it
@@ -31804,14 +31806,19 @@ reason. By default `run` names them in a warning, with the command to stop one
 (`docker compose -p <name> stop`), and goes on: on the maintainer's Mac the
 live `rag-docker` stack runs beside the verify project. With
 `RAG_VERIFY_REFUSE_OTHER_PROJECTS=1` it refuses instead, exit 2, before
-anything is built or removed; with any value other than `0` or `1`, `run`
-exits 2 like a bad argument. A project whose checkout has moved or can't be read, or a
-failed `docker ps`, means nothing is seen. `up` doesn't check.
+anything is built or removed; with any value other than unset, empty, `0` or
+`1`, `run` exits 2 like a bad argument. A project whose checkout has moved or
+can't be read, or a failed `docker ps`, means nothing is seen. `up` doesn't
+check.
 
 **What it doesn't protect against.** The suites, and anything else a checkout
 runs on the host, have full access to Docker. The verify project keeps
 verification away from the live stack by accident, not from hostile code:
-reviewing what a branch runs is the security review's job.
+reviewing what a branch runs is the security review's job. The verify
+containers can also reach the host's ports through `host.docker.internal`,
+the live stack's 8080 included. That is an accepted residual risk (#156):
+the suites already have full access to Docker, and external-Ollama mode
+needs that path to reach the host's Ollama.
 
 ### The live stack is refused
 
@@ -33552,7 +33559,7 @@ exit "$overall"
 # live stack (#152).
 #
 #   bash scripts/verify/stack.sh run [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama] [suite ...]
-#   bash scripts/verify/stack.sh up [--checkout DIR] [--pull] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
+#   bash scripts/verify/stack.sh up [--checkout DIR] [--telemetry [--telemetry-pin FILE] | --lan | --query-only | --external-ollama]
 #   bash scripts/verify/stack.sh down
 #
 # `run` brings the verify project up, runs that checkout's all.sh against it
@@ -33564,6 +33571,7 @@ exit "$overall"
 # helpers stop the orphaned suite (see lock.sh). `up` leaves the project running and prints the
 # environment that points docker compose and the suites at it; `down` removes
 # it. --checkout picks the checkout to build and test (default: this one).
+# `run` also warns when other rag-docker compose projects are running, or refuses with RAG_VERIFY_REFUSE_OTHER_PROJECTS=1 (#608).
 #
 # The verify project is compose project `rag-verify` on port RAG_VERIFY_PORT
 # (default 8081; 8080 is refused), with its own empty volumes, its own image
@@ -33586,7 +33594,9 @@ exit "$overall"
 # any published port but the proxy on loopback at the verify port; a mount
 # other than a volume or a read-only bind from inside the checkout (never its
 # exports folder), apart from the api's own exports folder; the Docker socket.
-# It can't see env_file, which compose merges into the environment.
+# env_file, which compose merges into the environment, is read from `docker
+# compose config --no-env-resolution` and refused; a Compose that can't run
+# that fails the check (#156).
 #
 # --lan (#26) runs the verify project in LAN mode. It comes up in its default
 # configuration first, where the first Engineer (vfy-engineer) is created, as
@@ -33644,6 +33654,10 @@ exit "$overall"
 # What this does not do: the suites, and anything else the checkout runs on the
 # host, still have full access to Docker. It keeps verification away from the
 # live stack by accident, not from hostile code; that is the security review's.
+# The verify containers can also reach the host's ports through
+# host.docker.internal, the live stack's 8080 included: an accepted residual
+# risk (#156), since the suites already have full access to Docker and
+# external-Ollama mode needs that path.
 set -uo pipefail
 
 PROJECT=rag-verify
@@ -33695,7 +33709,6 @@ if [ "$CMD" = query-only-mode ]; then
   [ "${RAG_VERIFY_QUERY_ONLY:-}" = 1 ] || fail "query-only-mode runs only in a stack.sh run --query-only"
 fi
 CHECKOUT="$HARNESS"
-PULL=""
 TELEMETRY=0
 LAN=0
 QUERY_ONLY=0
@@ -33731,9 +33744,6 @@ while [ "$#" -gt 0 ]; do
     --disabled)
       [ "$CMD" = telemetry-mode ] || usage
       OTEL_ENABLED=false; shift ;;
-    --pull)
-      [ "$CMD" = up ] || usage
-      PULL=1; shift ;;
     -*) usage ;;
     *)
       [ "$CMD" = run ] || usage
@@ -34022,9 +34032,12 @@ IMAGEPY
 
 # Runs in the throwaway container: /live is the live store (read-only), /copy
 # the verify copy. Every file is compared by sha256 and copied when missing or
-# different; files the live store doesn't have are removed.
+# different; files the live store doesn't have are removed. Symlinks in the
+# copy are deleted first, never followed (#156).
 SYNC='set -euo pipefail
 copied=0; repaired=0; removed=0
+# Symlinks in the copy go first, so none can divert a copy (#156).
+while IFS= read -r -d "" l; do rm -f "$l"; removed=$((removed + 1)); done < <(find /copy -type l -print0)
 cd /live
 while IFS= read -r -d "" f; do
   f="${f#./}"
@@ -34074,13 +34087,20 @@ do_seed() {
 
 # ── the guard on the resolved configuration ──────────────────────────────────
 do_guard() {
-  local config rc
+  local config raw rc
   config=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || fail "could not create a scratch file."
+  raw=$(mktemp "$SCRATCH/rag-verify-config.XXXXXX") || { rm -f "$config"; fail "could not create a scratch file."; }
   if ! docker compose -p "$PROJECT" config --format json > "$config"; then
-    rm -f "$config"
+    rm -f "$config" "$raw"
     fail "docker compose config failed for $CHECKOUT."
   fi
-  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" <<'GUARDPY'
+  # env_file is merged into environment above, so it is read without that (#156).
+  # A Compose that can't do this fails the check: nothing is built or started.
+  if ! docker compose -p "$PROJECT" config --no-env-resolution --format json > "$raw"; then
+    rm -f "$config" "$raw"
+    fail "docker compose config --no-env-resolution failed for $CHECKOUT, so the env_file check can't run (this Docker Compose may not support it); nothing was built or started."
+  fi
+  python3 - "$CHECKOUT" "$EXPORTS" "$PORT" "$config" "$HARNESS" "$GUARD_MODE" "$PIN" "$raw" <<'GUARDPY'
 import json, os, sys
 
 checkout, exports, port, path = sys.argv[1:5]
@@ -34297,6 +34317,17 @@ if not (len(mounts) == 1 and mounts[0].get('type') == 'bind' and real(mounts[0].
     problems.append(f"(f) the api's /app/exports must be bound from {exports}, not "
                     f"{[m.get('source') for m in mounts] or 'nothing'}")
 
+# (l) env_file (#156): the resolved configuration has it merged into
+# environment, so it is read from the one without env resolution, and refused.
+if len(sys.argv) > 8:
+    unresolved = json.load(open(sys.argv[8]))
+    for svc, service in ((unresolved.get('services') or {}).items()):
+        if isinstance(service, dict) and 'env_file' in service:
+            entries = service['env_file']
+            files = [e.get('path') if isinstance(e, dict) else e
+                     for e in (entries if isinstance(entries, list) else [entries])]
+            problems.append(f"(l) service {svc!r} loads env_file {files!r}; env_file is not allowed")
+
 if problems:
     print('The resolved compose configuration is refused:')
     for problem in problems:
@@ -34304,7 +34335,7 @@ if problems:
     sys.exit(2)
 GUARDPY
   rc=$?
-  rm -f "$config"
+  rm -f "$config" "$raw"
   [ "$rc" -eq 0 ] || fail "the verify project's configuration is refused (see above); nothing was built or started."
 }
 
@@ -34433,7 +34464,7 @@ do_up() {
   do_seed
   do_guard
   printf 'building the verify project from %s...\n' "$CHECKOUT"
-  docker compose -p "$PROJECT" build ${PULL:+--pull} || fail "the build failed."
+  docker compose -p "$PROJECT" build || fail "the build failed."
   if ! docker compose -p "$PROJECT" up -d --wait --wait-timeout 900; then
     # Weaviate can be slow to report healthy (#130): one more try.
     printf 'the first start failed; trying once more...\n'

@@ -15,7 +15,7 @@ git -C "$main" diff --quiet origin/develop -- scripts/verify/stack.sh scripts/ve
 . "$main/scripts/verify/lock.sh"
 smoke() { for i in $(seq 1 60); do c=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$1"); [ "$c" = 200 ] && { echo "200 after ${i}s"; return 0; }; sleep 1; done; echo "$c: no 200 in 60 s"; return 1; }
 rc=0
-if bash "$main/scripts/verify/stack.sh" up --checkout "$bundle/merged" --pull; then
+if bash "$main/scripts/verify/stack.sh" up --checkout "$bundle/merged"; then
   smoke http://localhost:8081/api/health || rc=1
   smoke http://localhost:8081/ || rc=1
   curl -s http://localhost:8081/api/health | python3 -c 'import json,sys; print(json.load(sys.stdin))' || rc=1
