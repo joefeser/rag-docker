@@ -139,7 +139,7 @@ Endpoint by endpoint (paths under `/api`):
 | nothing | `GET /health`, `GET /auth/status`, `POST /auth/login`, `POST /auth/login/mfa` |
 | any logged-in user | `GET /auth/me`, `POST /auth/logout`, `POST /auth/password`; their own two-step verification (`GET /auth/mfa`, `POST /auth/mfa/enroll`, `/enroll/confirm`, `/recovery-codes`, `/disable`) |
 | End User | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
-| Developer | creating a collection; ingest (upload, job status, settings); document preparation (`POST /prepare/upload`; `GET /prepare/documents`; `GET` and `DELETE /prepare/documents/{document_id}`; `GET /prepare/documents/{document_id}/raw`; `GET` and `DELETE /prepare/documents/{document_id}/prepared`; `POST` and `GET /prepare/jobs`; `GET /prepare/job/{job_id}`; `POST /prepare/job/{job_id}/cancel`; `POST /prepare/import`); saving retrieval settings; gold standard (generate, sessions, pairs, regenerate, save, download); export, import, their job status, `GET /packages`, downloading a package (`GET /packages/{filename}`), `GET /help/transfer`; `GET /tune/{collection}`; the full health report, `GET /health/details` |
+| Developer | creating a collection; ingest (upload, job status, settings); document preparation (`POST /prepare/upload`; `GET /prepare/documents`; `GET` and `DELETE /prepare/documents/{document_id}`; `GET /prepare/documents/{document_id}/raw`; `GET` and `DELETE /prepare/documents/{document_id}/prepared`; `POST` and `GET /prepare/jobs`; `GET /prepare/job/{job_id}`; `POST /prepare/job/{job_id}/cancel`; `POST /prepare/import`); saving retrieval settings; a collection's answer settings (`GET /answer/config/{collection}`, `POST /answer/config`); gold standard (generate, sessions, pairs, regenerate, save, download); export, import, their job status, `GET /packages`, downloading a package (`GET /packages/{filename}`), `GET /help/transfer`; `GET /tune/{collection}`; the full health report, `GET /health/details` |
 | AI Engineer | `DELETE /collections/{name}`; `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/job/{id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; the API docs (`/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`); account management (`GET` and `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `/role`, `/disable`, `/enable`, `/reset-mfa`; `POST /auth/mfa/policy`); service keys (`GET` and `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `/disable`, `/enable`, `/keys`, `/keys/{key_id}/revoke`); the audit log (`GET /audit`, `GET /audit.csv`), in a browser session only; who may use a collection (`GET` and `PUT /collections/{name}/access`), in a browser session only; groups (`GET` and `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`), in a browser session only |
 
 Without a session the API answers `401 AUTH_REQUIRED`; with a role that is too
@@ -323,8 +323,8 @@ recorded too.
 **What is recorded.** Logins (successful, failed and throttled; repeated
 failures for one username from one address within a minute are one record and
 then one more with their count), logouts and
-password changes; queries; creating and deleting collections; saving ingest
-and retrieval settings; ingest, export, import and tuning jobs, once when
+password changes; queries; creating and deleting collections; saving ingest,
+retrieval and answer settings (never the text of the answer settings); ingest, export, import and tuning jobs, once when
 started and once when they end (succeeded, failed or interrupted by a
 restart); saving and downloading gold-standard files; downloading an export
 package (`package.download`, with `completed` true or false; a header check,
@@ -614,7 +614,7 @@ docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose
 **What it refuses.** With `RAG_QUERY_ONLY=true` the API answers `403 QUERY_ONLY`
 to every route that creates, changes or deletes a collection or its data:
 creating and deleting collections, ingest, document preparation, saving the
-chunking and retrieval settings, gold standard generation, edits and saves,
+chunking, retrieval and answer settings, gold standard generation, edits and saves,
 re-chunking, re-embedding and re-indexing, and importing a package through the
 API. Whoever may not use a route at all is still refused as before (`401`,
 `FORBIDDEN`). The UI shows a **Query-only** tag and hides the Import, Prepare,
@@ -986,6 +986,44 @@ Navigate to **Q&A**, select a collection, type your question, and press **Ask** 
 ### 5. Generate gold standard data
 
 Navigate to **Tune → Gold Standard**, choose a collection and sample size, and click **Generate Pairs**. The platform samples chunks and uses the build LLM (`BUILD_LLM_MODEL`) to generate question/answer pairs. The page shows how the generation ended, including pairs that failed and why. Review each pair (approve, edit, reject, or regenerate), then export to a RAGAS-compatible JSON file.
+
+### Rules for a collection's answers
+
+A collection can have its own answer settings: house rules, what it may be asked about, set replies, topics to hand to a person, and a temperature. They apply to every answer from that collection, whoever asks, and to no other collection. Without them a collection answers as it always has. There is no page for them yet; a Developer or AI Engineer who may use the collection saves them through the API ([log in first](#calling-the-api-from-the-command-line)):
+
+```bash
+curl -b ~/.rag-session -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/answer/config \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "collection": "Policies",
+    "rules": "Answer in at most five sentences.\nName the policy the answer comes from.",
+    "scope": "Our office policies",
+    "out_of_scope_reply": "I can only answer questions about our office policies.",
+    "no_answer_reply": "I could not find that in the policies. Please ask the office manager.",
+    "handoff_topics": ["complaints", "pay"],
+    "handoff_reply": "Please talk to the office manager about this.",
+    "temperature": 0
+  }'
+
+# read them back
+curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
+```
+
+| Setting | What it does | Limit |
+|---|---|---|
+| `rules` | added to the built-in instructions, for tone, length or format | 2000 characters |
+| `scope`, `out_of_scope_reply` | what may be answered, and the reply to anything else. The reply needs a scope | 500 characters each |
+| `no_answer_reply` | the reply when the documents don't hold the answer | 500 characters |
+| `handoff_topics`, `handoff_reply` | topics not to answer, and the reply to them. Each needs the other | 10 topics of 100 characters; 500 characters |
+| `temperature` | how much answers may vary; leave it out for the model's own | 0 to 0.2 |
+
+Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
+
+- **The model follows them, not the code.** They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
+- **No secrets in them.** An answer can repeat any of the text to whoever asks.
+- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)).
+- **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
+- **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
 
 ## Health check
 
@@ -1627,7 +1665,7 @@ Six named Docker volumes persist data across restarts:
 |---|---|
 | `weaviate_data` | Vector index and all ingested chunks |
 | `ollama_models` | Downloaded model weights |
-| `ingest_uploads` | Ingest configs, gold standard sessions, exported gold-standard JSON files (`goldstandard_exports/`), metrics ring buffer (`metrics.jsonl`, bounded to 1,000 lines), the audit log (`audit/`, #29) |
+| `ingest_uploads` | Ingest, retrieval and answer settings, gold standard sessions, exported gold-standard JSON files (`goldstandard_exports/`), metrics ring buffer (`metrics.jsonl`, bounded to 1,000 lines), the audit log (`audit/`, #29) |
 | `rag_sources` | Original uploaded documents, content-addressed per collection. Grows with your corpus |
 | `rag_preparation` | The preparation area (#638): raw documents uploaded on **Data → Prepare** and their prepared parts, until deleted. At most `MAX_PREPARATION_BYTES`. Not part of collection export packages |
 | `auth_data` | Accounts, password hashes, sessions and the login throttle (`auth.db`, SQLite, #25); two-step verification (#607): sealed TOTP secrets, recovery-code hashes and the switch in `auth.db`, and the sealing key `mfa.key` |
@@ -1708,7 +1746,7 @@ If the backup has a `lan_certs` archive (LAN mode), add it and its key the same 
 | Left out | What is missing |
 |---|---|
 | `weaviate_data` | The search index and all ingested chunks |
-| `ingest_uploads` | Ingest configs, gold standard sessions, metrics and the audit log |
+| `ingest_uploads` | Ingest, retrieval and answer settings, gold standard sessions, metrics and the audit log |
 | `rag_sources` | The original documents you uploaded |
 | `rag_preparation` | Documents uploaded on **Data → Prepare** and their prepared parts |
 | `auth_data` | Accounts, passwords, sessions and two-step verification |
@@ -2020,9 +2058,11 @@ this way; export the collection again.
 Evaluation-session metadata is also validated before importing models or
 changing a collection. Invalid session JSON, identities or schemas fail the
 import with `PACKAGE_CORRUPT`, naming the sidecar; they are not silently skipped.
-The package's retrieval and chunking settings are checked at the same point:
+The package's retrieval, chunking and answer settings are checked at the same point:
 settings the API wouldn't save fail the import with `PACKAGE_CORRUPT`, naming
-`retrieval_config.json` or `ingest_config.json`. Chunk sizes saved before the
+`retrieval_config.json`, `ingest_config.json` or `answer_config.json`. A rag-docker
+version from before answer settings imports such a package and ignores them, so
+the collection answers there without its rules. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
 
 ### Carrying the models too

@@ -269,7 +269,7 @@ class RefusalTests(AccessTestCase):
         self.assertEqual(item["details"]["code"], "COLLECTION_NOT_FOUND")
 
     def test_settings_routes(self):
-        for path in (f"/retrieval/config/{SECRET}", f"/ingest/config/{SECRET}"):
+        for path in (f"/retrieval/config/{SECRET}", f"/ingest/config/{SECRET}", f"/answer/config/{SECRET}"):
             with self.subTest(path=path):
                 who = "user" if path.startswith("/retrieval") else "dev2"
                 self.refused(self.client.get(path, headers=self.as_(who)))
@@ -279,6 +279,7 @@ class RefusalTests(AccessTestCase):
                                  (who, SECRET, 404, "refused"))
                 self.assertEqual(item["details"]["route"], "GET " + path.replace(SECRET, "{collection}"))
         saves = (("/retrieval/config", {"collection": SECRET, "top_k": 4}),
+                 ("/answer/config", {"collection": SECRET, "rules": "Be brief."}),
                  ("/ingest/config", {"collection": SECRET, "chunking_strategy": "fixed", "chunk_size": 300,
                                      "chunk_overlap": 0, "min_chunk_size": 50}))
         for path, body in saves:
@@ -289,6 +290,10 @@ class RefusalTests(AccessTestCase):
     def test_settings_routes_answer_404_for_a_missing_collection(self):
         self.refused(self.client.get("/retrieval/config/Nowhere", headers=self.as_("eng")))
         self.refused(self.client.get("/ingest/config/Nowhere", headers=self.as_("eng")))
+        self.refused(self.client.get("/answer/config/Nowhere", headers=self.as_("eng")))
+        self.refused(self.client.post("/answer/config", json={"collection": "Nowhere", "rules": "Be brief."},
+                                      headers=self.as_("eng")))
+        self.assertFalse((self.root / "uploads" / "answer_configs").exists())
         self.refused(self.client.post("/retrieval/config", json={"collection": "Nowhere", "top_k": 4},
                                       headers=self.as_("eng")))
         self.refused(self.client.post("/ingest/config", json={"collection": "Nowhere", "chunking_strategy": "fixed",

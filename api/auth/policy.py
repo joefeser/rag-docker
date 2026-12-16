@@ -46,6 +46,10 @@ ACCESS: dict[tuple[str, str], str] = {
     ("GET", "/ingest/config/{collection}"): DEVELOPER,
     ("POST", "/ingest/config"): DEVELOPER,
     ("POST", "/retrieval/config"): DEVELOPER,
+    # Answer settings (#1106): reading them is a Developer's too, since they hold
+    # the rules as written.
+    ("GET", "/answer/config/{collection}"): DEVELOPER,
+    ("POST", "/answer/config"): DEVELOPER,
     ("POST", "/goldstandard/generate"): DEVELOPER,
     ("GET", "/goldstandard/session/{session_id}"): DEVELOPER,
     ("GET", "/goldstandard/sessions"): DEVELOPER,       # the caller's generations only (#617)
@@ -155,6 +159,7 @@ QUERY_ONLY_REFUSED = frozenset({
     ("POST", "/ingest/upload"),
     ("POST", "/ingest/config"),
     ("POST", "/retrieval/config"),
+    ("POST", "/answer/config"),
     ("POST", "/goldstandard/generate"),
     ("POST", "/goldstandard/regenerate"),
     ("PATCH", "/goldstandard/session/{session_id}/pair/{pair_id}"),
