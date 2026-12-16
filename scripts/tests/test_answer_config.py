@@ -455,6 +455,23 @@ class DamagedFileTests(RouteCase):
                 self.assertEqual(self.save(rules="repaired").status_code, 201)
                 self.assertEqual(self.question().status_code, 200)
 
+    def test_a_file_that_cant_be_read_is_not_nothing_saved(self):
+        self.put("Corpus", rules=MARK)
+        real = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path == self.path("Corpus"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        Ollama.bodies = []
+        with patch.object(Path, "read_text", read_text), self.assertLogs("services.answer_config", "WARNING") as logs:
+            self.code(self.question(), 409, "ANSWER_SETTINGS_INVALID")
+            self.code(self.call("GET", "/answer/config/Corpus"), 409, "ANSWER_SETTINGS_INVALID")
+        self.assertEqual(Ollama.bodies, [])
+        self.assertIn("PermissionError", "".join(logs.output))
+        self.assertEqual(self.question().status_code, 200)
+
     def test_a_link_or_folder_is_refused_not_followed(self):
         self.path("Corpus").parent.mkdir()
         outside = self.root / "outside.json"

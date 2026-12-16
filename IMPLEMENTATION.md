@@ -63582,6 +63582,29 @@ check "test_settings_validation.py registered regression checks" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
+section "Damaged answer settings on the running API (#1106)"
+ANSWERS="${PREFIX}Answers"
+# Also release the verify lock: this trap replaces the one lock.sh set.
+trap 'drop_collection "$ANSWERS"; _rag_lock_release 2>/dev/null || true' EXIT
+make_collection "$ANSWERS"
+# Bodies in variables: bash 3.2 brace-expands one written inside "$(...)".
+SAVE="{\"collection\":\"$ANSWERS\",\"rules\":\"Be brief.\"}"
+ASK="{\"collection\":\"$ANSWERS\",\"question\":\"inert\"}"
+answer_file() {  # answer_file <python statement on p, the saved file>
+  (cd ../.. && docker compose exec -T api python -c "from services import answer_config; p = answer_config._path('$ANSWERS'); $1")
+}
+answer_error() { python3 -c 'import json,sys; print(json.load(sys.stdin)["error"]["code"])' 2>/dev/null; }
+check_eq "answer settings are saved" "$(api_post_code /answer/config "$SAVE")" 201
+answer_file "assert p.is_file(); p.write_text('{')"
+check "the saved file is damaged" $?
+check_eq "a question is refused, not answered without the rules" \
+  "$(api_post /query "$ASK" | answer_error)" ANSWER_SETTINGS_INVALID
+check_eq "reading the damaged settings is refused" "$(api_code "$API/answer/config/$ANSWERS")" 409
+check_eq "saving them again repairs them" "$(api_post_code /answer/config "$SAVE")" 201
+check_eq "the repaired settings are read back" "$(api_get "/answer/config/$ANSWERS" | jfield "['rules']")" "Be brief."
+drop_collection "$ANSWERS"
+answer_file "assert not p.exists()"
+check "deleting the collection removes its answer settings" $?
 section "Settings validation before work"
 RAG_API="$API" python3 ./settings_validation.py
 check "live settings validation and owned-fixture cleanup" $?
@@ -63714,13 +63737,37 @@ try:
     # #141: concurrent saves through the live routes. Every save must be
     # acknowledged, and the persisted value must be one acknowledged response,
     # complete and unmixed (no request publishes another request's temp file).
+    # A collection's answer settings (#1106): defaults, round trip, a refused save
+    # that changes nothing, and a save that replaces the whole set.
+    answers = '/answer/config/' + collection
+    status, default = request(answers)
+    assert status == 200 and default['is_default'] is True and default['rules'] is None, default
+    expect('/answer/config', {'collection': collection, 'rules': 'Be brief.', 'handoff_topics': ['billing'],
+                              'handoff_reply': 'Please write to the office.', 'temperature': 0.2}, 201)
+    status, saved_answers = request(answers)
+    assert status == 200 and saved_answers['is_default'] is False, saved_answers
+    assert saved_answers['rules'] == 'Be brief.' and saved_answers['temperature'] == 0.2, saved_answers
+    for bad in ({'temperature': 0.21}, {'temperature': -0.1}, {'rules': 'x' * 2001},
+                {'handoff_topics': ['billing']}):
+        expect('/answer/config', {'collection': collection, **bad}, 422)
+    assert request(answers)[1] == saved_answers
+    expect('/answer/config', {'collection': collection, 'scope': 'Opening hours',
+                              'out_of_scope_reply': 'Please call us.'}, 201)
+    status, replaced = request(answers)
+    assert status == 200 and replaced['rules'] is None and replaced['handoff_topics'] == [], replaced
+    assert replaced['temperature'] is None and replaced['scope'] == 'Opening hours', replaced
+    print('PASS answer settings round trip, refuse invalid values and replace the whole set', flush=True)
+
     from concurrent.futures import ThreadPoolExecutor
     rounds, width = 15, 12
     for route, make in (('/ingest/config', lambda r, i: {'collection': collection, 'chunking_strategy': 'fixed',
                                                          'chunk_size': 100 + 20 * r + i, 'min_chunk_size': i}),
                         ('/retrieval/config', lambda r, i: {'collection': collection, 'retrieval_mode': 'hybrid',
                                                             'top_k': i + 1, 'alpha': r / 20, 'ef': 16 + 16 * i,
-                                                            'response_format': 'engineer'})):
+                                                            'response_format': 'engineer'}),
+                        ('/answer/config', lambda r, i: {'collection': collection, 'rules': f'Rule {r}-{i}. ' * (i + 1),
+                                                         'scope': f'Scope {r}-{i}',
+                                                         'out_of_scope_reply': f'Reply {r}-{i}'})):
         for r in range(rounds):
             bodies = [make(r, i) for i in range(width)]
             with ThreadPoolExecutor(max_workers=width) as pool:
@@ -63731,7 +63778,7 @@ try:
             status, persisted = request(route + '/' + collection)
             assert status == 200, persisted
             assert persisted in acknowledged, (route, r, persisted)
-    print('PASS concurrent saves are all acknowledged and publish one complete acknowledged value (ingest and retrieval)', flush=True)
+    print('PASS concurrent saves are all acknowledged and publish one complete acknowledged value (ingest, retrieval and answers)', flush=True)
 finally:
     if created:
         status, result = request('/collections/' + collection + '?confirm=true', method='DELETE')
