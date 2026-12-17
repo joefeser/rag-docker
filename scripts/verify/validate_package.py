@@ -129,19 +129,28 @@ with tempfile.TemporaryDirectory() as td:
           f"{len(lines)} lines vs {manifest['collection']['chunk_count']}")
     EIGHT = {"content","source_file","source_type","chunk_index",
              "chunk_strategy","chunk_size","chunk_overlap","created_at"}
+    # Format 2 only: never null, and at least one chunk has one (#1108).
+    CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
+    allowed = CITATION if manifest.get("package_format") == 2 else set()
+    cited = False
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
         if set(rec) != {"id","vector","properties","source_sha256"}:
             probs.append(f"line {i+1}: keys {sorted(rec)}")
-        elif set(rec["properties"]) != EIGHT:
+        elif set(rec["properties"]) - allowed != EIGHT:
             probs.append(f"line {i+1}: properties {sorted(rec['properties'])}")
+        elif nulls := sorted(k for k in allowed if rec["properties"].get(k, 0) is None):
+            probs.append(f"line {i+1}: null {nulls}")
         elif len(rec["vector"]) != manifest["embedding"]["dimensions"]:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
-    check("§4.5 every chunk has the 4 fields, 8 properties and a full vector",
+        cited = cited or bool(allowed & set(rec.get("properties") or ()))
+    check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
+    if allowed:
+        check("§4.5 a format 2 package has a chunk with a citation property", cited)
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())

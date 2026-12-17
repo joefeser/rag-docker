@@ -4943,7 +4943,7 @@ now lives once, in `api/services/ingest_config.py`.
       read answering 503; the Q&A page shows `n/a` for a `null` score.*
 - [ ] A citation gives its document's date, page or time, and a link to it, when known; without them the response is
       what it was, and a collection from an earlier release gets the properties at startup with no chunk changed (#1108).
-      *`test_citation_metadata.py` (39 cases, suite 02) covers the metadata file and its refusals, subtitles, positions
+      *`test_citation_metadata.py` (41 cases, suite 02) covers the metadata file and its refusals, subtitles, positions
       on every strategy, links, the response, re-chunk, package format and the upgrade, with Weaviate replaced by
       fakes. `citation_fields.py` (suite 02) is the check on a real Weaviate; not run yet.*
 - [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an

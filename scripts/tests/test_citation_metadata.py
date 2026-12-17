@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -638,8 +639,14 @@ class SchemaTests(unittest.TestCase):
 
 
 class PackageTests(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parents[1] / "verify" / "validate_package.py"
+    EIGHT = {"content": "c", "source_file": "a.txt", "source_type": "text", "chunk_index": 0,
+             "chunk_strategy": "fixed", "chunk_size": 512, "chunk_overlap": 0,
+             "created_at": "2026-12-17T00:00:00Z"}
+
     def build(self, *extra):
-        """The manifest's format and the chunk properties of a package."""
+        """The manifest's format and the chunk properties of a package. Sets
+        `self.checked`, what validate_package.py says about it."""
         stored = [Mock(uuid=uuid.uuid4(), vector=[0.5],
                        properties={"content": f"c{i}", "source_file": "a.txt", **more})
                   for i, more in enumerate(extra)]
@@ -660,6 +667,9 @@ class PackageTests(unittest.TestCase):
             opened.mkdir()
             package, manifest = packager.open_package(Path(folder) / result["filename"], opened)
             rows = [json.loads(line) for line in (package / "chunks.jsonl").read_text().splitlines()]
+            self.checked = subprocess.run(
+                [sys.executable, str(self.SCRIPT), str(Path(folder) / result["filename"])],
+                capture_output=True, text=True, timeout=120)
         return manifest["package_format"], [row["properties"] for row in rows]
 
     def test_format_2_only_when_a_chunk_uses_one(self):
@@ -669,6 +679,40 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(self.build(empty), (1, [base]))
         self.assertEqual(self.build(empty, {**empty, "page": 2}),
                          (2, [base, {"content": "c1", "source_file": "a.txt", "page": 2}]))
+
+    def test_validate_package_accepts_both_formats(self):
+        for fmt, more in ((1, {}), (2, {"page": 2, "source_url": URL})):
+            with self.subTest(package_format=fmt):
+                self.assertEqual(self.build(self.EIGHT, {**self.EIGHT, **more})[0], fmt)
+                self.assertEqual(self.checked.returncode, 0, self.checked.stdout + self.checked.stderr)
+
+    def test_validate_package_refuses_a_wrong_record(self):
+        record = "FAIL  §4.5 every chunk has the 4 fields, its properties and a full vector"
+        cited = "FAIL  §4.5 a format 2 package has a chunk with a citation property"
+        page = {**self.EIGHT, "page": 2}
+        short = {k: v for k, v in page.items() if k != "source_type"}
+        read = packager.read_chunks
+
+        def with_null(*args, **kwargs):
+            for row in read(*args, **kwargs):
+                row["properties"].setdefault("source_url", None)
+                yield row
+
+        self.build(page, {**self.EIGHT, "other": 1})
+        self.assertIn(record, self.checked.stdout)
+        self.build(short)
+        self.assertIn(record, self.checked.stdout)
+        with patch.object(packager, "read_chunks", with_null):
+            self.build(page)
+        self.assertIn(record, self.checked.stdout)
+        # The format and the records disagree: 1 with a page, 2 without one. The
+        # packager is given other field names so that it writes the wrong format.
+        for wrong, fields, chunk, line in ((1, (), page, record),
+                                           (2, ("content",), self.EIGHT, cited)):
+            with self.subTest(package_format=wrong), \
+                    patch.object(wc, "CITATION_FIELDS", fields):
+                self.assertEqual(self.build(chunk)[0], wrong)
+                self.assertIn(line, self.checked.stdout)
 
 
 if __name__ == "__main__":
