@@ -5791,10 +5791,13 @@ bash install-offline.sh
    absent, naming which, so a source-only package fails clearly.
 2. With `--telemetry`, refuse a missing `offline/collector.tar` or
    `offline/collector.json` before running Docker commands. Require Python 3.11
-   or newer for this optional path and
-   validate the collector's platform identity and every layer hash against the
-   tracked pin before loading a reconstructed archive with a locally generated
-   tag. Confirm the loaded image ID against the same pin.
+   or newer for this optional path before Docker commands. After `docker info`
+   confirms Docker is running, verify the target architecture, archive checksum
+   and metadata; validate the Collector's config identity and every layer hash
+   against the tracked pin before loading a reconstructed archive with a locally
+   generated tag. After load, re-save the exact image reference Compose will use
+   and verify its config and layers against that pin; use its immutable image ID
+   only after that content verification.
 3. `docker load -i offline/images.tar.gz`.
 4. Restore the weights via `docker compose run`, which resolves the project's
    `ollama_models` volume without needing the project name, and uses the ollama

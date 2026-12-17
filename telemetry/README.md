@@ -115,16 +115,18 @@ bash install-offline.sh --telemetry
 
 This adds `offline/collector.tar` and an integrity/platform manifest. A bundle
 contains the packaging host's loaded platform image, not both architectures.
-The installer checks the Python version, archive and integrity/platform manifest
-before Docker commands, then fails locally on an unsupported or mismatched
-architecture. It verifies config identity against the tracked pinned allow-list and every layer
-against that config before loading a reconstructed archive with a locally
-generated tag. Archive-provided tags/indexes cannot select another image. It
-confirms the loaded image ID against the same pin and starts with that immutable
-ID and `--pull never --no-build`; registry digest aliases need not survive
-Docker save/load. Metadata checksums alone are not authenticity proofs: obtain
-the whole source/bundle from a trusted publisher. Runtime secret files and
-ignored planning documents are excluded.
+Before Docker commands, the installer checks only that the required bundle files
+exist and, for telemetry, that host Python is 3.11 or newer. After `docker info`
+confirms Docker is running, it checks the target architecture, archive checksum
+and metadata, then verifies the Collector config identity and every layer against
+the tracked pin before loading a reconstructed archive with a locally generated
+tag. Archive-provided tags/indexes cannot select another image. After loading,
+it re-saves the exact image Compose will use and verifies that image's config and
+layers against the pin; it then starts with the verified immutable image ID and
+`--pull never --no-build`. Registry digest aliases need not survive Docker
+save/load. Metadata checksums alone are not authenticity proofs: obtain the
+whole source/bundle from a trusted publisher. Runtime secret files and ignored
+planning documents are excluded.
 
 ## Acceptance and limits
 

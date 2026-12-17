@@ -33262,6 +33262,13 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_llm_split.py` | host-only, standard library: `llm_split.py` with stand-ins for `httpx`, `config`, `services` and `time.sleep`: the model pull tried again on a 5xx (3 attempts, waits of 5 s and 10 s) and not on a 4xx or a request error, a failed pull reported as `setup_error` with no task run; and suite 23 turning that into one failed check and no other (#922), registered by suite 23 |
 | `24_query_only.sh` | §2.6 and §10.11 — query-only mode (#670): the overlay resolved without starting it; registers `../tests/test_query_only.py`; the start-up refusal of a non-boolean `RAG_QUERY_ONLY`; the loader's refusal on a full instance; with `stack.sh run --query-only`, build and export, `stack.sh query-only-mode`, then the load, the refusals, access and Q&A on the query-only instance, and a key package loaded with its key file on standard input and refused `KEY_FILE_REQUIRED` without it (#676) |
 | `26_external_ollama.sh` | §2.7 and §10.12 — external-Ollama mode (#673): registers `../tests/test_external_ollama.py` and `../tests/test_check_external_ollama.py`; with `stack.sh run --external-ollama`, no ollama service, the relay's allow-list (#972), `python -m ollama_check`, `/health/details`, ingest through the host's Ollama, the refused export with models, an import back, a reindex and, outside `RAG_SKIP_SLOW`, hnsw and semantic questions |
+| `27_telemetry.sh` | optional Collector acceptance (#285, #517): default-disabled check and guarded enabled traces, metrics, logs and outage acceptance; run with `stack.sh run --telemetry` |
+| `telemetry_e2e.py` | full optional telemetry acceptance: pinned Collector startup, OTLP traces/metrics/logs, and outage/recovery behavior; invoked by `27_telemetry.sh` |
+| `telemetry_guard.py` | host-side policy checks for the resolved telemetry Compose overlay, pin, mounts, resource bounds and network isolation |
+| `collector_offline.py` | offline Collector packaging/install helper: narrows multi-platform saves to the inspected architecture, verifies pinned config/layers, and reconstructs a clean Docker archive |
+| `../tests/test_collector.py` | offline archive corruption and identity, installer preflight, Compose overlay/guard, Packager, and pinned operator-config validation regressions; registered by `01_infrastructure.sh` |
+| `../tests/test_telemetry_capture.py` | API-image capture receiver checks for OTLP evidence, resource identity and state transitions; registered by `01_infrastructure.sh` |
+| `../tests/test_telemetry_implementation.py` | embedded telemetry implementation copies match their source files; registered by `01_infrastructure.sh` |
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
@@ -33921,7 +33928,7 @@ collector deployment acceptance remains #285.
 bash scripts/verify/stack.sh run
 bash scripts/verify/stack.sh run --telemetry
 # Targeted enabled acceptance, after the same guarded disposable startup:
-bash scripts/verify/stack.sh run --telemetry 15
+bash scripts/verify/stack.sh run --telemetry 27
 ```
 
 Run these serially. The default run's registered `27_telemetry` suite verifies
@@ -33975,7 +33982,7 @@ the evaluator supplies a reviewed pin with `--telemetry-pin FILE`, together with
 `--telemetry`, on `run` or `up`:
 
 ```sh
-bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 15
+bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-pin.json --checkout <bundle>/merged 27
 ```
 
 - The harness makes no registry lookup. Before the run, the evaluator checks the
@@ -33992,7 +33999,7 @@ bash scripts/verify/stack.sh run --telemetry --telemetry-pin <bundle>/telemetry-
   pin's repository, so only the tag and digest can change. Anything else (an
   unreadable file, another form, another repository) is refused by the guard,
   and nothing is built.
-- The same pin applies to suite 15's `telemetry-mode` calls, which inherit it
+- The same pin applies to suite 27's `telemetry-mode` calls, which inherit it
   as `RAG_VERIFY_TELEMETRY_PIN`. `up` and `run` set that variable only from
   the option; an ambient value is ignored. `telemetry-mode` checks the inherited
   pin the same way as `--telemetry-pin`, before any Docker command.
@@ -51469,7 +51476,7 @@ check "OTel operational metrics and sanitized correlated logs" $?
 check "OTel capture evidence, identity and transition regressions" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo/scripts/tests "$(docker compose images -q api)" python -m unittest test_collector.Offline test_collector.Installer)
 check "OTel offline identity and installer regressions" $?
-python3 "$REPO_ROOT/scripts/tests/test_collector.py" Compose Packager
+python3 "$REPO_ROOT/scripts/tests/test_collector.py" Compose Packager OperatorConfigs
 check "OTel Compose isolation, verification configuration and package regressions" $?
 python3 "$REPO_ROOT/scripts/tests/test_service_inventory.py"
 check "exact default/telemetry infrastructure inventory policy" $?
@@ -77407,7 +77414,11 @@ def main():
         # Only the saved config/layer bytes establish the trusted identity.
         with tempfile.TemporaryDirectory() as stage:
             saved = Path(stage) / 'saved.tar'
-            subprocess.run(['docker', 'image', 'save', '-o', str(saved), PIN['image']], check=True)
+            # The pinned reference is a multi-platform index. Save only the
+            # platform we inspected so containerd stores cannot add sibling
+            # manifests that sanitize() correctly refuses.
+            subprocess.run(['docker', 'image', 'save', '--platform', f'linux/{arch}',
+                            '-o', str(saved), PIN['image']], check=True)
             sanitize(saved, target, arch)
         with target.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -77584,6 +77595,7 @@ class Offline(unittest.TestCase):
                     archive(self.input, self.config, layer)
                     def save(command, **kwargs):
                         self.assertEqual(command[-1], self.module.PIN['image'])
+                        self.assertEqual(command[command.index('--platform')+1], 'linux/arm64')
                         shutil.copy(self.input, command[command.index('-o')+1])
                     metadata = Path(self.temp.name)/'collector.json'
                     metadata.unlink(missing_ok=True)
@@ -77605,6 +77617,13 @@ class Offline(unittest.TestCase):
         with patch.object(self.module, 'LIMIT', 20000):
             with self.assertRaisesRegex(ValueError, 'expanded collector layers'):
                 self.module.sanitize(self.input, self.output, 'arm64')
+        self.assertFalse(self.output.exists())
+
+    def test_corrupt_compressed_layer_refused_before_output(self):
+        # A truncated containerd-style gzip layer fails closed.
+        archive(self.input, self.config, gzip.compress(b'synthetic layer')[:-6])
+        with self.assertRaisesRegex(ValueError, 'invalid compressed collector layer'):
+            self.module.sanitize(self.input, self.output, 'arm64')
         self.assertFalse(self.output.exists())
 
     def test_prepare_metadata_shapes(self):
@@ -77677,14 +77696,15 @@ with open(os.environ['TEST_LOG'],'a') as f: f.write(json.dumps(['sleep']+sys.arg
                        'TEST_COUNT':{'default':'5', 'telemetry-timeout':'5', 'slow-start':'4,5,6'}.get(mode, '6')}
                 run = subprocess.run(['bash', str(root/'install-offline.sh'), *([] if mode=='default' else ['--telemetry'])],
                                      env=env, text=True, capture_output=True)
+                if mode == 'missing':
+                    self.assertNotEqual(run.returncode,0)
+                    self.assertFalse((root/'calls').exists())
+                    self.assertIn('offline/collector.tar missing',run.stderr+run.stdout)
+                    continue
                 calls = [json.loads(x) for x in (root/'calls').read_text().splitlines()]
                 if mode == 'wrong-loaded':
                     self.assertNotEqual(run.returncode,0)
                     self.assertFalse(any(x[:1]==['compose'] for x in calls))
-                    continue
-                if mode == 'missing':
-                    self.assertNotEqual(run.returncode,0)
-                    self.assertFalse(any(x[0]=='load' or x[:2]==['compose','up'] for x in calls))
                     continue
                 polls = calls.count(['compose','ps','--services','--filter','status=running'])
                 if mode == 'telemetry-timeout':
@@ -77858,6 +77878,65 @@ class Compose(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 config = copy.deepcopy(self.config); mutate(config)
                 self.assertNotEqual(self.run_guard(config).returncode, 0)
+
+    def test_operator_profile_publishes_nothing_and_stays_off_app_health_chain(self):
+        # The operator overlay keeps the collector pinned, bounded, unpublished
+        # and outside the default application dependency chain.
+        base = ['docker', 'compose', '-p', 'rag-otel-operator-config', '-f', str(ROOT/'docker-compose.yml'),
+                '-f', str(ROOT/'docker-compose.telemetry.yml'), 'config', '--format', 'json']
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('COMPOSE_', 'RAG_OTEL_'))}
+        enabled = json.loads(subprocess.check_output(base, env={**env, 'COMPOSE_PROFILES': 'telemetry'}))
+        collector = enabled['services']['otel-collector']
+        pin = json.loads((ROOT/'telemetry/image.json').read_text())['image']
+        self.assertEqual(collector['image'], pin)
+        self.assertRegex(pin, r'@sha256:[0-9a-f]{64}$')
+        self.assertFalse(collector.get('ports'))
+        self.assertFalse(collector.get('depends_on'))
+        self.assertEqual(str(collector['mem_limit']), '268435456')
+        self.assertEqual(collector['cpus'], 0.5)
+        self.assertIs(collector['read_only'], True)
+        mount = next(v for v in collector['volumes'] if v['type'] == 'bind')
+        self.assertEqual(mount['source'], str(ROOT/'telemetry/collector.yaml'))
+        self.assertIs(mount.get('read_only'), True)
+        for name, service in enabled['services'].items():
+            if name != 'otel-collector':
+                self.assertNotIn('otel-collector', service.get('depends_on') or {}, name)
+        published = [(name, p) for name, service in enabled['services'].items() for p in service.get('ports', [])]
+        self.assertEqual([name for name, _ in published], ['proxy'], published)
+        self.assertEqual(enabled['services']['api']['environment']['RAG_OTEL_ENDPOINT'], 'http://otel-collector:4318')
+        plain = json.loads(subprocess.check_output(base, env=env))
+        self.assertNotIn('otel-collector', plain['services'])
+
+
+class OperatorConfigs(unittest.TestCase):
+    # Validate operator configs with the current pinned Collector image and no network.
+    @classmethod
+    def setUpClass(cls):
+        cls.image = json.loads((ROOT/'telemetry/image.json').read_text())['image']
+        if subprocess.run(['docker', 'image', 'inspect', cls.image], capture_output=True).returncode:
+            raise unittest.SkipTest('pinned collector image not present locally')
+
+    def validate(self, folder, name, extra=()):
+        return subprocess.run(['docker', 'run', '--rm', '--network', 'none', *extra,
+                               '-v', f'{folder}:/cfg:ro', self.image, 'validate', f'--config=/cfg/{name}'],
+                              text=True, capture_output=True)
+
+    def test_operator_configs_load_and_a_bad_key_is_refused(self):
+        result = self.validate(ROOT/'telemetry', 'collector.yaml')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as secrets:
+            Path(secrets, 'otel-headers.yaml').write_text('authorization: "Bearer reviewer-dummy"\n')
+            os.chmod(secrets, 0o755)
+            extra = ('-e', 'RAG_COLLECTOR_DESTINATION=https://destination.invalid:4318', '-v', f'{secrets}:/run/secrets:ro')
+            result = self.validate(ROOT/'telemetry', 'collector-otlp.example.yaml', extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = (ROOT/'telemetry/collector-otlp.example.yaml').read_text()
+            self.assertIn('queue_size: 32', text)
+            Path(secrets, 'bad.yaml').write_text(text.replace('queue_size: 32', 'queue_sizee: 32'))
+            result = subprocess.run(['docker', 'run', '--rm', '--network', 'none', *extra, self.image,
+                                     'validate', '--config=/run/secrets/bad.yaml'], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('queue_sizee', result.stderr + result.stdout)
 
 
 if __name__ == '__main__':
@@ -80464,6 +80543,8 @@ services:
       RAG_OTEL_SHUTDOWN_MS: "${RAG_OTEL_SHUTDOWN_MS:-3000}"
   otel-collector:
     profiles: [telemetry]
+    # Dependabot selects the release; telemetry/image.json is the paired digest and
+    # per-platform config-ID allow-list used by offline validation. Keep both aligned.
     image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334
     command: ["--config=/etc/otelcol/config.yaml"]
     networks: [rag-internal]
