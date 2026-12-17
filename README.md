@@ -1016,14 +1016,91 @@ curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
 | `no_answer_reply` | the reply when the documents don't hold the answer | 500 characters |
 | `handoff_topics`, `handoff_reply` | topics not to answer, and the reply to them. Each needs the other | 10 topics of 100 characters; 500 characters |
 | `temperature` | how much answers may vary; leave it out for the model's own | 0 to 0.2 |
+| `reference_source` | the file that exact texts come from; see [Exact references](#exact-references) | a file name without `.json`, 64 characters |
 
 Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
 
-- **The model follows them, not the code.** They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
+- **The model follows them, not the code** (`reference_source` apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
 - **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)).
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
 - **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
+
+### Exact references
+
+Some questions name a text by its standard reference: "What does Rivers 4:8 mean?", "Example Code § 12-301". A language model can misquote such a text, or make one up. With a **reference source**, code looks the reference up in a file you supply and puts its text, word for word and with the source's name, in front of the answer. No model writes or sees that text. It is off until you set it up, and no text comes with rag-docker.
+
+> **You are responsible for the right to use the text.** Many translations, codes and standards are copyrighted or licensed. Check that your license covers storing the text and showing it to the people who can ask. Everyone who may ask a collection can read its source's texts, one reference at a time, and any Developer can name any source in the folder for a collection they may use.
+
+1. **Write the file.** One JSON file per source, in `references/` next to `docker-compose.yml`, named with lower-case letters, digits, `_` and `-`, for example `references/rivers.json`:
+
+   ```json
+   {
+     "version": 1,
+     "label": "Example River Texts, 2026 edition",
+     "format": "chapter_verse",
+     "names": {"Rivers": ["Riv.", "Rv"], "1 Lakes": ["First Lakes"]},
+     "texts": {
+       "Rivers": {"4:8": "The water finds its own way down."},
+       "1 Lakes": {"1:1": "Still water keeps the sky."}
+     }
+   }
+   ```
+
+   | Field | What it holds |
+   |---|---|
+   | `version` | `1` |
+   | `label` | the source's name as replies show it; one line, at most 200 characters |
+   | `format` | `chapter_verse` (`4:8`) or `section` (`12-301`, `12-301(a)(1)`) |
+   | `names` | each full name with its other spellings (the list can be empty); at most 2000 names of 100 characters |
+   | `texts` | for each of those names, its numbers and their exact texts; a text has at most 20000 characters |
+
+   The file is at most 32 MiB of UTF-8, and a regular file, not a link. An unknown field, or the same key twice, is refused. Leave out spellings that are everyday words ("Is", "Am"): they would match ordinary questions. Add the ones people do use, such as "42 E.C.".
+
+2. **Start with the overlay,** which mounts the folder into the API, read-only. Add the file to the ones you already use, every time you start the stack:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+   ```
+
+3. **Name the source in the collection's [answer settings](#rules-for-a-collections-answers):** `"reference_source": "rivers"`, the file's name without `.json`. A save replaces the whole set, so send the other settings too. A source that can't be used is refused with `409 REFERENCE_SOURCE_INVALID`, and the message says which field or entry is wrong.
+
+A changed file is used from the next question, without a restart. Replace it in one step (write a new file, then rename it), so that no question meets half a file.
+
+**What an answer looks like.** When every reference in the question is found:
+
+```
+Rivers 4:8 (source: Example River Texts, 2026 edition)
+The water finds its own way down.
+
+Answer from the documents:
+
+<the model's answer from the passages>
+```
+
+When one isn't found, or could mean more than one text, the reply says so and no model is asked. The texts that were found are still shown:
+
+```
+"Rivers 9:9" was not found in Example River Texts, 2026 edition.
+Please check the reference and ask again.
+```
+
+**What is recognized**, with any name or spelling in the file, in any case:
+
+| Format | Examples |
+|---|---|
+| `chapter_verse` | `Rivers 4:8`, `Riv. 4.8`, `Rivers 4 verse 8`, `chapter 4, verse 8 of Rivers`, ranges `4:8-10` and `4:8-5:2`, lists `4:8, 10 and 5:1` |
+| `section` | `Example Code 12-301`, `Example Code § 12-301(a)`, `section 12-301 of the Example Code`, ranges with `to` or `through`, lists |
+| both | `verse 4:8` or `§ 12-301` with no name, when the source has only one name |
+
+- **Only exact entries count.** `12-301(a)` isn't found when the file holds only `12-301`, and neither is a range with a verse missing inside it. A text missing at the end of a chapter, or a section missing inside a range of sections, can't be noticed: the file doesn't say it should be there.
+- **Another name is never taken for yours.** `2 Rivers 4:8` or `Upper Rivers 4:8` isn't `Rivers 4:8`. When in doubt the reply is "not found", so a question can be refused that a person would understand.
+- **Not looked up:** a whole chapter or book, a bare `4:8`, times and scores, and "section 5 of our lease". The model answers those from the passages, as without a source.
+- **Limits.** One question can ask for 20 references, 50 texts and 20000 characters.
+- **The model's part is still the model's.** It is told which references are already shown and not to repeat them, but it can quote a text from the passages, and get it wrong. Only the part above "Answer from the documents:" is exact. API clients get that part alone in `reference_text`.
+- **It comes before the collection's other rules.** Scope, set replies and hand-off topics are instructions to the model. A reference is looked up first, whatever they say.
+- **An unusable source stops the answers.** If the file is missing or damaged, every question to that collection gets `409 REFERENCE_SOURCE_INVALID`, never an answer without the lookup. The cause is in the API's log.
+- **Backups and packages.** `scripts/backup.sh` doesn't back up `references/`: keep your own copy. An export carries the source's name, never its text, so copy the file to the other machine and start it with the overlay there too. A version of rag-docker from before this feature ignores the setting.
 
 ## Health check
 
@@ -1188,7 +1265,7 @@ Run these commands in the `rag-docker` folder. Your collections, accounts and do
    git clone --branch main https://github.com/mikesilvers/rag-docker.git rag-docker
    ```
 
-4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/` and `exports/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
+4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/`, `exports/` and `references/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
 5. Continue at [step 2](#2-rebuild-and-restart), in the new folder.
 
 **Edited `docker-compose.yml` yourself?** Then `git switch` or `git pull` can stop with "Your local changes to the following files would be overwritten". See your changes with `git diff docker-compose.yml`, move them to [`docker-compose.override.yml`](#local-settings), then run `git restore docker-compose.yml`, which discards them from `docker-compose.yml`. Later updates then go through.
@@ -1618,6 +1695,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `UPLOAD_DIR` | `/app/uploads` | Container path for uploads and session data |
 | `SOURCES_DIR` | `/app/sources` | Container path of the retained source documents, the `rag_sources` volume |
 | `EXPORTS_DIR` | `/app/exports` | Container path of export packages, the `./exports` bind mount |
+| `REFERENCES_DIR` | `/app/references` | Container path of the reference sources, the `./references` bind mount of `docker-compose.references.yml`. See [Exact references](#exact-references) |
 | `OLLAMA_MODELS_DIR` | `/ollama` | Container path of Ollama's model store, the `ollama_models` volume; used only when a package bundles models |
 | `RECOMMENDED_MEMORY_GB` | `12` | Memory recommendation reported by `/health/details`. Raise it if you allocate more to Docker; no rebuild needed |
 | `MAX_ZIP_EXPANDED_BYTES` | `2147483648` (2 GiB) | The most one upload's ZIPs may expand to in all, gzipped members' output included. Over it the upload is refused with `ARCHIVE_TOO_LARGE` |
@@ -1686,6 +1764,7 @@ To delete all volumes and start fresh, see [Deleting all data](#deleting-all-dat
 - Your own certificate and key in `proxy/certs/`, if you put them there.
 - Your edits to `docker-compose.yml`, or your `docker-compose.override.yml`.
 - `./exports/`, if you want to keep the export packages in it.
+- `./references/`, your [reference sources](#exact-references), if you use them.
 
 ### Making a backup
 
@@ -1815,10 +1894,12 @@ rag-docker/
 │   ├── ollama-relay.conf.template # External-Ollama mode's relay to the host's Ollama (#966)
 │   └── certs/            # Your own LAN mode certificate, if any (ignored by git)
 ├── exports/              # Export packages land here (bind mount)
+├── references/           # Your reference sources (bind mount with the references overlay)
 ├── docker-compose.yml
 ├── docker-compose.lan.yml # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+├── docker-compose.references.yml # Exact references, opt-in (#1107)
 └── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
 ```
 
@@ -2062,7 +2143,9 @@ The package's retrieval, chunking and answer settings are checked at the same po
 settings the API wouldn't save fail the import with `PACKAGE_CORRUPT`, naming
 `retrieval_config.json`, `ingest_config.json` or `answer_config.json`. A rag-docker
 version from before answer settings imports such a package and ignores them, so
-the collection answers there without its rules. Chunk sizes saved before the
+the collection answers there without its rules. A [reference source](#exact-references)
+the settings name isn't in the package and isn't checked: questions are refused until
+its file is on the target too. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
 
 ### Carrying the models too
@@ -2244,7 +2327,7 @@ The zip holds exactly the files git tracks in the current commit (`HEAD`), built
 with `git archive`. Untracked and ignored files never go in (`.env` files,
 `node_modules/`, offline tars, previous archives, `dev-docs/`, the untracked
 parts of `.claude/` such as local settings and worktrees, the contents of
-`ingest-inbox/` and `exports/`), and neither do uncommitted changes, so commit
+`ingest-inbox/`, `exports/` and `references/`), and neither do uncommitted changes, so commit
 first. The project skills tracked under `.claude/skills/` do go in. Run it in a
 git checkout of the project, with `bash package.sh`, not `./package.sh`, so it
 does not depend on its own executable bit.

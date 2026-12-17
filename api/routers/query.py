@@ -79,7 +79,7 @@ async def run_query(body: QueryRequest, request: Request = None):
                              "answered. The API's log says what is wrong with it.")
 
     # A reply without a model call has no latency to count (#1107).
-    if result["answer"] != result["reference_text"]:
+    if result["answer"] != result.get("reference_text"):
         await metrics.record(
             collection=body.collection,
             retrieval_mode=body.retrieval_mode,
