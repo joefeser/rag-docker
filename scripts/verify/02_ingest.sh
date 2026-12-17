@@ -893,6 +893,17 @@ check "files over the per-file limits are split into parts: regressions (#621)" 
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/split_parts.py)
 check "files over the per-file limits are stored as parts in the real Weaviate, replaced whole, all or nothing (#621)" $?
 
+# ── a citation's date, page, time and link (#1108) ───────────────────────────
+# Controlled cases: the metadata file, subtitles, positions for every strategy,
+# links, the response shape, re-chunk, package format, upgrading a collection.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
+check "citation dates, positions and links: regressions (#1108)" $?
+# In the real Weaviate, on a scratch collection made without the five new
+# properties: the queries before and after the upgrade, the upgrade changing no
+# record, an insert with the properties, and a reindex.
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
+check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
+
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
 # the upload, the worker and the job record are the real ones.
