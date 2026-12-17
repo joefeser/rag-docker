@@ -1049,11 +1049,9 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
     def progress(n: int) -> None:
         job["chunks_written"] = n
 
-    def finish(**fields) -> None:
-        # The registration ends before the status turns terminal, so a client
-        # that sees the import finish can delete the collection at once (#40).
-        collection_writes.end_job("import", job_id)
-        job.update(fields)
+    # How the import ended. Published last, once the cleanup is done and the
+    # claims are free (#1161); until then the job reads `running`.
+    outcome: dict = {}
 
     try:
         archive = packager.exports_dir() / Path(filename).name
@@ -1174,31 +1172,30 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                     _log.exception("Could not remove staging collection %r", temp_collection)
                 staged = False
 
-            finish(status="completed", collection=target, original_collection=original,
-                   chunks_written=written, renamed=(target != canonical(original)),
-                   notes=notes)
+            outcome.update(status="completed", collection=target, original_collection=original,
+                           chunks_written=written, renamed=(target != canonical(original)),
+                           notes=notes)
 
     except PackageError as exc:
         telemetry.outcome("error", exc)
-        finish(status="failed", error_code=exc.code, error=exc.message,
-               error_detail=exc.detail)
+        outcome.update(status="failed", error_code=exc.code, error=exc.message,
+                       error_detail=exc.detail)
         if staged and temp_collection:
             # The real build failed after the target was deleted. Keeping the
             # staging collection means the data is recoverable, not lost.
-            job["error"] = (exc.message + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] = (exc.message + f" The imported data is available as "
+                                f"'{temp_collection}'.")
+            outcome["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except Exception as exc:                          # noqa: BLE001
         telemetry.outcome("error", exc)
         _log.exception("Import of %r failed", filename)
-        finish(status="failed", error_code="IMPORT_FAILED",
-               error=f"{type(exc).__name__}: {exc}")
+        outcome.update(status="failed", error_code="IMPORT_FAILED",
+                       error=f"{type(exc).__name__}: {exc}")
         if staged and temp_collection:
-            job["error"] = (job["error"] + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {"recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] += f" The imported data is available as '{temp_collection}'."
+            outcome["error_detail"] = {"recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except asyncio.CancelledError:
         # A cancellation still ends the job (#871), with the code of an
         # unexpected failure. _build removed a partial target; one it could not
@@ -1213,45 +1210,52 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             error += f" The imported data is available as '{temp_collection}'."
             detail.update(recovered_as=temp_collection,
                           sidecar_snapshots=collection_recovery.sidecar_reference(ownership))
-        finish(status="failed", error_code="IMPORT_FAILED", error=error,
-               error_detail=detail or None)
+        outcome.update(status="failed", error_code="IMPORT_FAILED", error=error,
+                       error_detail=detail or None)
         raise
     finally:
-        # A handled failure already removed the partial collection, so the
-        # marker has nothing left to describe. Only a hard kill leaves one
-        # behind, which is the case the startup sweep exists for.
-        if marked and not (job.get("error_detail") or {}).get("cleanup_pending"):
-            try:
-                _mark_finished(marked)
-            except Exception:
-                _log.exception("Could not finish import marker for %r; startup will retry", marked)
-        if new_access and not built and job.get("status") == "failed":
-            # The state this job wrote goes back to what it replaced, unless a
-            # create of the same name wrote its own since (#606), but only once
-            # the collection is known to be gone: a build whose cleanup failed
-            # (cleanup_pending), or a create Weaviate applied but answered with
-            # an error, leaves a partial collection, which keeps the
-            # restriction (#788). A collection it did build keeps its state.
-            if ((job.get("error_detail") or {}).get("cleanup_pending")
-                    or exists_fail_closed(new_access[0])):
-                _log.warning("Import into %r failed but the collection may still exist; "
-                             "its access state stays", new_access[0])
-            else:
+        try:
+            # A handled failure already removed the partial collection, so the
+            # marker has nothing left to describe. Only a hard kill leaves one
+            # behind, which is the case the startup sweep exists for.
+            if marked and not (outcome.get("error_detail") or {}).get("cleanup_pending"):
                 try:
-                    auth_store.put_back(*new_access)
-                except Exception:                         # noqa: BLE001
-                    _log.exception("Could not put back the access state of %r after a failed import",
-                                   new_access[0])
-        if ownership and ownership["state"] == "scratch":
-            try:
-                collection_recovery.discard(ownership, wc.get_client())
-            except Exception:
-                _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
-        shutil.rmtree(work, ignore_errors=True)
-        collection_writes.end_job("import", job_id)
-        with _lock:
-            _active.discard(_package_key(filename))
-        _release_targets(job_id)
+                    _mark_finished(marked)
+                except Exception:
+                    _log.exception("Could not finish import marker for %r; startup will retry", marked)
+            if new_access and not built and outcome.get("status") == "failed":
+                # The state this job wrote goes back to what it replaced, unless a
+                # create of the same name wrote its own since (#606), but only once
+                # the collection is known to be gone: a build whose cleanup failed
+                # (cleanup_pending), or a create Weaviate applied but answered with
+                # an error, leaves a partial collection, which keeps the
+                # restriction (#788). A collection it did build keeps its state.
+                if ((outcome.get("error_detail") or {}).get("cleanup_pending")
+                        or exists_fail_closed(new_access[0])):
+                    _log.warning("Import into %r failed but the collection may still exist; "
+                                 "its access state stays", new_access[0])
+                else:
+                    try:
+                        auth_store.put_back(*new_access)
+                    except Exception:                         # noqa: BLE001
+                        _log.exception("Could not put back the access state of %r after a failed import",
+                                       new_access[0])
+            if ownership and ownership["state"] == "scratch":
+                try:
+                    collection_recovery.discard(ownership, wc.get_client())
+                except Exception:
+                    _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
+            shutil.rmtree(work, ignore_errors=True)
+        finally:
+            # The registration and the claims end before the status turns
+            # terminal, so a client that sees the import finish can delete the
+            # collection (#40) or import the package again (#1161) at once. They
+            # end after the cleanup, so a new import can't race it.
+            collection_writes.end_job("import", job_id)
+            _release_package(_package_key(filename))
+            _release_targets(job_id)
+            if outcome:
+                job.update(outcome)
 
 
 def _worker(job_id: str, filename: str, on_conflict: str, passphrase: str | None = None,
