@@ -22,6 +22,7 @@ VERIFY = ROOT / 'scripts/verify'
 REGISTERED = (
     ('scripts/tests/test_settings_validation.py', '07_settings.sh', True),
     ('scripts/tests/test_answer_config.py', '07_settings.sh', True),
+    ('scripts/tests/test_reference_lookup.py', '07_settings.sh', True),
     ('scripts/tests/test_model_bundle.py', '05_transfer.sh', True),
     ('scripts/verify/model_integrity.py', '05_transfer.sh', False),
     ('scripts/tests/test_chunk_limits.py', '02_ingest.sh', True),

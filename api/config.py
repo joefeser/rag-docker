@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.

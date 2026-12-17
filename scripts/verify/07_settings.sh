@@ -16,6 +16,9 @@ check "test_settings_validation.py registered regression checks" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
+section "Exact text for references in a question, backends mocked (#1107)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_reference_lookup.py)
+check "test_reference_lookup.py registered regression checks" $?
 section "Damaged answer settings on the running API (#1106)"
 ANSWERS="${PREFIX}Answers"
 # Also release the verify lock: this trap replaces the one lock.sh set.

@@ -11,9 +11,10 @@ from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
 from services.answer_config import InvalidAnswerSettings
+from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
 from services import weaviate_client as wc
-from utils import answer_settings_invalid, api_error, collection_check_unavailable
+from utils import answer_settings_invalid, api_error, collection_check_unavailable, reference_source_invalid
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -70,13 +71,21 @@ async def run_query(body: QueryRequest, request: Request = None):
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).
         return answer_settings_invalid(body.collection, "The question was not answered")
+    except InvalidReferenceSource:
+        # Also logged where it was read. Without the source a model would write
+        # the text of a reference itself (#1107).
+        return reference_source_invalid(
+            body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
+                             "answered. The API's log says what is wrong with it.")
 
-    await metrics.record(
-        collection=body.collection,
-        retrieval_mode=body.retrieval_mode,
-        retrieval_ms=result["retrieval_latency_ms"],
-        llm_ms=result["llm_latency_ms"],
-        chunks_retrieved=result["chunks_retrieved"],
-    )
+    # A reply without a model call has no latency to count (#1107).
+    if result["answer"] != result["reference_text"]:
+        await metrics.record(
+            collection=body.collection,
+            retrieval_mode=body.retrieval_mode,
+            retrieval_ms=result["retrieval_latency_ms"],
+            llm_ms=result["llm_latency_ms"],
+            chunks_retrieved=result["chunks_retrieved"],
+        )
 
     return QueryResponse(**result)
