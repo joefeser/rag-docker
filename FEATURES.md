@@ -163,6 +163,11 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Saved retrieval settings per collection:** `GET /api/retrieval/config/{collection}`,
   `POST /api/retrieval/config`. Where: `api/routers/retrieval_config.py`,
   `api/services/retrieval_config.py`.
+- **Saved answer settings per collection:** rules, scope, set replies, hand-off topics and a
+  temperature for that collection's answers, added to the built-in prompt:
+  `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
+  the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
+  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
   service; the cause is logged, not sent. Where: `api/routers/query.py`.
 
@@ -247,14 +252,17 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 
 ## Backup and restore
 
-- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]` stops
-  the stack's containers (never removes them) and writes `<volume>-<timestamp>.tgz.age` plus its
-  `.key` for `weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data` and
-  `lan_certs`; each archive is decrypted and listed once to check it. `ollama_models` isn't backed
-  up. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
+- **Encrypted volume backup:** `scripts/backup.sh [--prefix <name>] [--dir <folder>] [--yes]
+  [--restart]` stops the stack's containers (never removes them) and writes
+  `<volume>-<timestamp>.tgz.age` plus its `.key` for `weaviate_data`, `ingest_uploads`,
+  `rag_sources`, `rag_preparation`, `auth_data` and `lan_certs`; each archive is decrypted and
+  listed once to check it. `ollama_models` isn't backed up. Without `--prefix`, the project is the
+  one Docker Compose names in the checkout. `--restart` starts the stopped services again
+  afterwards; without it, the script prints the command to start the stack with the files it was
+  started with. Where: `scripts/backup.sh`, `scripts/backup-common.sh`.
 - **Restore:** `scripts/restore.sh [--prefix <name>] [--yes] <archive> <key> ...` checks every
-  archive with its key before stopping anything, extracts each into the volume and swaps it in.
-  Where: `scripts/restore.sh`.
+  archive with its key before stopping anything, extracts each into the volume and swaps it in. It
+  finds the project and prints the start command as the backup does. Where: `scripts/restore.sh`.
 
 ## Export and import
 

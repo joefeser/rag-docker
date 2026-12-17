@@ -44,11 +44,12 @@ from services import importer, ollama_client, weaviate_client
 
 ORIGIN = "http://testserver"
 
-# The 19 routes refused in query-only mode (#670, decision Q2), written out
+# The 20 routes refused in query-only mode (#670, decision Q2), written out
 # here rather than read from the policy, so a change to either is a decision.
 REFUSED = {
     ("POST", "/collections"), ("DELETE", "/collections/{name}"),
     ("POST", "/ingest/upload"), ("POST", "/ingest/config"), ("POST", "/retrieval/config"),
+    ("POST", "/answer/config"),
     ("POST", "/goldstandard/generate"), ("POST", "/goldstandard/regenerate"),
     ("PATCH", "/goldstandard/session/{session_id}/pair/{pair_id}"), ("POST", "/goldstandard/save"),
     ("POST", "/import"),
