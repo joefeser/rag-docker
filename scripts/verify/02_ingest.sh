@@ -898,7 +898,7 @@ check "files over the per-file limits are stored as parts in the real Weaviate, 
 # links, the response shape, re-chunk, package format, upgrading a collection.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
 check "citation dates, positions and links: regressions (#1108)" $?
-# In the real Weaviate, on a scratch collection made without the five new
+# In the real Weaviate, on a scratch collection made without the six new
 # properties: the queries before and after the upgrade, the upgrade changing no
 # record, an insert with the properties, and a reindex.
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)

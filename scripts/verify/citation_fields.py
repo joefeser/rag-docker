@@ -24,7 +24,8 @@ failures = []
 
 STANDARD = {p.name for p in wc.STANDARD_PROPERTIES}
 EVERY = {p.name for p in wc.COLLECTION_PROPERTIES}
-FIELDS = {"source_url": "https://example.com/talk", "source_date": "2024-05-01", "page": 3,
+FIELDS = {"source_url": "https://example.com/talk", "source_date": "2024-05-01",
+          "added_at": "2024-05-02T10:00:00Z", "page": 3,
           "start_seconds": 12.5, "end_seconds": 15.0}
 assert set(FIELDS) == set(wc.CITATION_FIELDS), wc.CITATION_FIELDS
 
@@ -111,7 +112,7 @@ try:
 
     added = wc._upgrade_collection_sync(collection)
     check("the upgrade leaves the collection with every property", properties() == EVERY, properties())
-    check("the upgrade adds the five citation properties", set(added) == set(FIELDS), added)
+    check("the upgrade adds the six citation properties", set(added) == set(FIELDS), added)
     check("a second upgrade changes nothing", wc._upgrade_collection_sync(collection) == [])
     check("ids, vectors and properties are unchanged", records() == before)
     retrieval("after the upgrade")

@@ -1136,9 +1136,10 @@ with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wr
 and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
 each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
 refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
 package format; and adding the properties to a collection that lacks them. `citation_fields.py`
-then uses the real Weaviate, on a scratch collection made without the five properties: the three
-queries answer before and after the upgrade, the upgrade adds exactly five properties and changes
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
 no record or vector, an insert with them reads back, and a reindex completes. It also prints,
 without judging it, what Weaviate answers when an insert or a query names a property the
 collection lacks.
@@ -1328,8 +1329,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
-| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
-| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the five citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
