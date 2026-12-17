@@ -1026,6 +1026,7 @@ files of the upload their public URL and their own date, which citations show (�
   how many more. An upload with nothing but metadata files is refused with `NO_SUPPORTED_FILES`.
 - The values are stored with the document's chunks and in the retained source index, so a
   re-chunk keeps them. The latest upload of a name decides: one without an entry clears them.
+- Every upload also stores the date the document was added (§5.1.3). A metadata file can't give it.
 - `POST /prepare/upload` skips metadata files and subtitles, saying so in `skipped`.
 
 **macOS metadata in ZIPs (#378).** A ZIP made with the macOS Finder holds, beside each file, an
@@ -1400,6 +1401,7 @@ without them answers as before:
 | Field | Value |
 |---|---|
 | `source_date` | The document's own date from its metadata file (§3.1.3): `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. Never the upload date |
+| `added_at` | When the document was last uploaded (§5.1.3), `YYYY-MM-DDTHH:MM:SSZ` in UTC. Only in a citation without a `source_date` |
 | `page` | The PDF page the passage starts on, from 1. A `.docx` has no page |
 | `start_seconds`, `end_seconds` | The times the passage covers in a `.srt` or `.vtt` file |
 | `link` | The document's URL, opened at the passage where the site allows it: `#page=N` for a page; for a time, `t=N` on YouTube (`start=N` on an `/embed/` URL) and `#t=N` on a direct audio or video file. Any other URL with a time, and any non-YouTube URL that already has a fragment, is given as it is |
@@ -3288,19 +3290,22 @@ Every collection created through this system uses this fixed property schema:
 | `created_at` | `date` | filterable | ISO 8601 UTC timestamp |
 | `source_url` | `text` | none | The document's public URL (§3.1.3, #1108) |
 | `source_date` | `text` | none | The document's own date: `YYYY`, `YYYY-MM` or `YYYY-MM-DD` (#1108) |
+| `added_at` | `text` | none | The time of the document's latest upload, `YYYY-MM-DDTHH:MM:SSZ` in UTC (§5.1.3, #1108) |
 | `page` | `int` | none | The PDF page the chunk starts on (#1108) |
 | `start_seconds`, `end_seconds` | `number` | none | The times the chunk covers in a subtitle file (#1108) |
 
 BM25 indexing is disabled on all metadata properties (`source_file`, `source_type`, `chunk_strategy`) to prevent them from polluting hybrid search keyword results. Only `content` participates in BM25 and vector search.
 
-The last five are the citation properties (#1108). They are optional, stored only when known, and
+The last six are the citation properties (#1108). They are optional, stored only when known, and
 kept out of embeddings, keyword search and filters. A collection from an earlier release doesn't
 have them: at startup the API adds the missing ones to every collection that has the eight
 standard properties. Only the schema changes; no chunk is rewritten or embedded again. A
 collection that can't be changed is logged and the others go on; its missing properties are added
 when a chunk that needs them is stored. A reindex accepts a collection that lacks some of them,
 and the rebuilt one has them all. A release from before #1108 refuses to reindex a collection
-that has them.
+that has them, and for one with chunks stored since the upgrade (each has `added_at`) it can't
+re-embed from the stored text, or import a package it exported from it itself. All three leave
+existing collections as they were; a re-chunk works there, without these properties.
 
 ### 4.2 Vector Configuration
 
@@ -3426,7 +3431,28 @@ A chunk of a `.pdf` gets the page it starts on, and a chunk of a `.srt` or `.vtt
 covers, with every strategy, in every part of a split file and on a re-chunk. Each chunk is looked
 up in the parsed file, in order, after chunking; its text doesn't change, and one that isn't found
 has no page or time. Chunks stored by an earlier release get theirs from a re-chunk; a document's
-URL and date need a new upload.
+URL, date and added date need a new upload.
+
+### 5.1.3 The date a document was added (#1108)
+
+The server's time when ingest processed the document's latest upload, in UTC and whole seconds:
+always `YYYY-MM-DDTHH:MM:SSZ`. It is the same instant as that upload's `created_at`, kept apart
+because a re-chunk gives its chunks a new `created_at`. It is stored on each chunk as `added_at`,
+and as `added` under the file's name in the retained source index's `origins`
+(`RAG_EXPORT_SPECIFICATIONS.md` §2.1).
+
+- All parts of a split file have the same one. The same content under two names has one for each.
+- A new upload of the name replaces it, also with unchanged content. An upload that fails leaves
+  the earlier version's.
+- A re-chunk, a re-embed, a reindex, and a backup and restore keep it. So does a package, with or
+  without the sources (`RAG_EXPORT_SPECIFICATIONS.md` §4.2): never the time of the import.
+- A document stored before this has none until it is uploaded again. A missing or malformed one is
+  left out, and nothing takes its place: not `created_at`, and not a time in the source index.
+- If an upload is stored but its earlier chunks can't all be removed (the job reports the file as
+  failed), each chunk keeps its own date until the document is uploaded again.
+- If the same content is uploaded again on a release from before #1108 and rag-docker is then
+  upgraded, the index still has the URL and dates of the upload before it, which a re-chunk puts on
+  the chunks. Another upload corrects them.
 
 ### 5.2 Chunking Strategy Specifications
 
@@ -3784,7 +3810,7 @@ Developer also Data and Tune, an Engineer also Admin.
 - Question text input (multi-line, submit via "Ask" button or Ctrl+Enter; plain Enter inserts a newline).
 - Citations toggle (checkbox, off by default, labeled "Show source citations").
 - Answer display area (markdown-rendered).
-- Citation list (shown below answer when toggle is on): source file, chunk index, relevance score (higher is better, 3 decimals; `n/a` when the API returns `null`, #376), excerpt. When known (#1108): "transcript", the document's date, and the page or the time; the file name links to the citation's `link`, in a new tab.
+- Citation list (shown below answer when toggle is on): source file, chunk index, relevance score (higher is better, 3 decimals; `n/a` when the API returns `null`, #376), excerpt. When known (#1108): "transcript", the document's date (or, without one, "added on" and the day it was added, in the reader's time zone), and the page or the time; the file name links to the citation's `link`, in a new tab.
 - Latency display (small, below answer): `Retrieved in Xms · Generated in Xms`.
 - Retrieval mode selector — visible to Engineer and Developer roles only. Hidden for End User. Read-only: it displays the mode saved for the selected collection, which is changed on the Retrieval Config page. The settings are fetched from `GET /retrieval/config/{collection}` whenever the selected collection changes; if nothing is saved for that collection the API returns the defaults (`hnsw`, `top_k: 5`).
 
@@ -4941,10 +4967,11 @@ now lives once, in `api/services/ingest_config.py`.
       collection recreated with another metric is converted by the new one. Controlled tests
       cover a missing distance or hybrid score (`null`), an unknown metric, and a failed metric
       read answering 503; the Q&A page shows `n/a` for a `null` score.*
-- [ ] A citation gives its document's date, page or time, and a link to it, when known; without them the response is
+- [ ] A citation gives its document's date (or else the date it was added), page or time, and a link to it, when known; without them the response is
       what it was, and a collection from an earlier release gets the properties at startup with no chunk changed (#1108).
-      *`test_citation_metadata.py` (41 cases, suite 02) covers the metadata file and its refusals, subtitles, positions
-      on every strategy, links, the response, re-chunk, package format and the upgrade, with Weaviate replaced by
+      *`test_citation_metadata.py` (66 cases, suite 02) covers the metadata file and its refusals, subtitles, positions
+      on every strategy, links, the response, the added date through uploads, failures, re-chunks and packages,
+      package format and the upgrade, with Weaviate replaced by
       fakes. `citation_fields.py` (suite 02) is the check on a real Weaviate; not run yet.*
 - [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an
       `l2-squared` collection each return their own fixture first, with the `semantic` mode's scores.
@@ -5656,7 +5683,7 @@ are ticked once the tests reviewer's full `stack.sh run` on the change passes.
       `test_a_host_model_name_reaches_the_check_unchanged`,
       `test_unreadable_model_settings_stop_before_anything_is_saved`), `test_ci_workflow.py` and
       `test_collector.py` (suites 01 and 05); the stack's own start-up waits on that healthcheck.*
-- [ ] Packages record `answer_llm` and `build_llm` and keep `llm` as the answer model, at `package_format` 1 (2 with a citation property, #1108);
+- [ ] Packages record `answer_llm` and `build_llm` and keep `llm` as the answer model, at `package_format` 1 (2 with a `source_url`, `source_date`, `page`, `start_seconds` or `end_seconds`, #1108);
       `include_models` bundles the answer model, never the build model; import checks and installs only the
       answer model (`RAG_EXPORT_SPECIFICATIONS.md` E42, E43).
       *Evidence: `scripts/tests/test_retrieval_import.py` (suite 05) and `validate_package.py` on a real

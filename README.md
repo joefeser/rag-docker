@@ -960,7 +960,7 @@ Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JS
 }
 ```
 
-Names are relative to the folder the file is in. A citation then shows the date and links to the document, at the PDF page or, on YouTube and direct audio or video files, at the second. If anything in the file is wrong the whole upload is refused (`METADATA_INVALID`) with the reason. Uploading a document again without its entry removes its link and date.
+Names are relative to the folder the file is in. A citation then shows the date and links to the document, at the PDF page or, on YouTube and direct audio or video files, at the second. If anything in the file is wrong the whole upload is refused (`METADATA_INVALID`) with the reason. Uploading a document again without its entry removes its link and date. A document with no date of its own shows "added on" and the day of its latest upload instead.
 
 You don't have to stay on the page while a job runs. The Import, Gold Standard and Transfer pages each show a **Running and recent jobs** list, read from the server whenever the page opens, so coming back to it (after visiting another page, reloading, in another tab or after logging in again) shows the running job's progress, or its result once it has finished. The newest job opens by itself; click another row to switch. The list holds your own jobs that are running or finished in the last 24 hours (at most 20 finished ones); an AI Engineer sees everyone's, with who started each.
 
@@ -1596,17 +1596,26 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
 Update from 1.4.1 with the usual steps in [Updating to a newer
 version](#updating-to-a-newer-version). These are the notes for #1108:
 
-- **Existing collections get five new, empty properties.** The API adds them at
+- **Existing collections get six new, empty properties.** The API adds them at
   its first start. No chunk is rewritten or embedded again, and nothing is
   needed from you. The API log names the collections it changed.
 - **Documents you already have.** Re-chunk a collection to give its PDF passages
   their pages. To give a document its date and link, upload it again with a
-  `rag-metadata.json` ([2. Ingest documents](#2-ingest-documents)).
-- **Packages.** An export whose passages have a date, link, page or time is
-  `package_format` 2, which 1.4.1 and earlier refuse to import. Other exports
-  stay at 1, and this version imports both.
+  `rag-metadata.json` ([2. Ingest documents](#2-ingest-documents)). The date it
+  was added needs only a new upload.
+- **Packages.** An export whose passages have a date of their own, a link, a
+  page or a time is `package_format` 2, which 1.4.1 and earlier refuse to
+  import. Other exports stay at 1, and this version imports both. The date a
+  document was added doesn't change the number: 1.4.1 imports such a package
+  without it.
 - **Going back to 1.4.1.** It can't reindex a collection that has the new
-  properties. To be able to go back fully, take a backup before updating.
+  properties. For a collection with documents uploaded since the update, it also
+  can't re-embed from the stored text, or import a package it exported from it
+  itself; a re-chunk works, without the new properties. To be able to go back fully,
+  take a backup before updating.
+- **After going back and updating again.** A document you uploaded again
+  unchanged on 1.4.1 gets the link and dates of its earlier upload from a
+  re-chunk. Upload it again to correct them.
 
 ## GPU acceleration (optional)
 

@@ -2975,6 +2975,7 @@ class Citation(BaseModel):
     excerpt: str
     # Where the passage comes from (#1108); each is left out when it isn't known.
     source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
     page: Optional[int] = None  # a PDF's, from 1
     start_seconds: Optional[float] = None  # a subtitle file's times
     end_seconds: Optional[float] = None
@@ -3639,8 +3640,8 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
 
 
 def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
-    """Set or remove the URL and date of one of a digest's names (#1108), in the
-    optional `origins`. Returns whether the entry changed."""
+    """Set or remove the URL, date and added date of one of a digest's names
+    (#1108), in the optional `origins`. Returns whether the entry changed."""
     origins = entry.get("origins")
     origins = dict(origins) if isinstance(origins, dict) else {}
     before = origins.pop(filename, None)
@@ -3655,7 +3656,7 @@ def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bo
 
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Its URL and date go too, keep's included: they
+    with no names from the index. Its URL and dates go too, keep's included: they
     are those of its latest upload (#1108). Returns whether the index changed and
     the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
@@ -3756,8 +3757,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
 
-    `origin` is the file's {url, date} from the upload's metadata file (#1108),
-    kept in the index under this filename for a re-chunk.
+    `origin` is the file's {url, date} from the upload's metadata file and its
+    added date (#1108), kept in the index under this filename for a re-chunk.
+    When the digest already has the name, the release is saved with it.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -3794,6 +3796,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
         index = load_index(collection)
         if replace:
             changed, orphans = _release(index, filename, keep=digest)
+            kept = index["documents"].get(digest)
+            if kept and filename in kept["filenames"] and _set_origin(kept, filename, origin):
+                changed = True
             if changed:
                 _save_release(collection, index, filename)
                 _drop_blobs(collection, orphans)
@@ -3899,19 +3904,21 @@ def remove_interrupted_saves() -> None:
 ### api/services/origins.py
 
 ```python
-"""Where a document came from: its public URL and its own date (#1108).
+"""Where a document came from: its public URL, its own date and the date it was
+added (#1108).
 
-Both arrive in a `rag-metadata.json` uploaded beside the documents or inside a
-ZIP, a JSON object of file name to {"url": ..., "date": ...}. They are stored
-with the document's chunks and in the retained source index, and shown with a
-citation, where the URL becomes a link to the exact page or second.
+The first two arrive in a `rag-metadata.json` uploaded beside the documents or
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+the added date, the time of the document's latest upload. They are stored with the
+document's chunks and in the retained source index, and shown with a citation,
+where the URL becomes a link to the exact page or second.
 """
 from __future__ import annotations
 
 import json
 import posixpath
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import SplitResult, urlsplit, urlunsplit
@@ -3922,6 +3929,8 @@ MAX_URL_CHARACTERS = 2048
 _MAX_NAMED = 10
 
 _DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_ADDED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ADDED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 _MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
           ".opus", ".wav", ".flac"}
@@ -3965,14 +3974,30 @@ def check_date(value: Any) -> str:
     return value
 
 
+def added(moment: datetime) -> str:
+    """An upload's time as it is stored: UTC, in whole seconds."""
+    return moment.astimezone(timezone.utc).strftime(_ADDED_FORMAT)
+
+
+def check_added(value: Any) -> str:
+    """The added date, when it is a real time just as `added` writes it; ValueError otherwise."""
+    if not isinstance(value, str) or not _ADDED.fullmatch(value):
+        raise ValueError("the added date is not written YYYY-MM-DDTHH:MM:SSZ")
+    datetime.strptime(value, _ADDED_FORMAT)
+    return value
+
+
+# What a metadata file may give, then everything that is stored.
 _CHECKS = {"url": check_url, "date": check_date}
+_STORED = {**_CHECKS, "added": check_added}
+_PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
 
 
 def clean(value: Any) -> dict[str, str]:
-    """The valid parts of a stored {url, date}. The source index can come from an
-    imported package, so a value that fails is dropped instead of trusted."""
+    """The valid parts of a stored {url, date, added}. The source index can come from
+    an imported package, so a value that fails is dropped instead of trusted."""
     kept = {}
-    for key, check in _CHECKS.items():
+    for key, check in _STORED.items():
         try:
             kept[key] = check(value.get(key) if isinstance(value, dict) else None)
         except ValueError:
@@ -3982,7 +4007,7 @@ def clean(value: Any) -> dict[str, str]:
 
 def properties(origin: dict[str, str] | None) -> dict[str, str]:
     """An origin as the chunk properties that hold it."""
-    return {f"source_{key}": value for key, value in (origin or {}).items()}
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
 
 
 def _quoted(name: str) -> str:
@@ -5251,6 +5276,10 @@ CITATION_PROPERTIES = [
              index_filterable=False, skip_vectorization=True),
     # Text, because it can be a year, a year and month, or a full date.
     Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
              index_filterable=False, skip_vectorization=True),
     Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
     Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
@@ -8637,8 +8666,6 @@ def _process_job_sync(
         for index, path in enumerate(file_paths):
             name = logical[index]
             label = (labels or {}).get(path, name)
-            # Its URL and date, from the upload's metadata file (#1108).
-            origin = (origin_of or {}).get(path)
             # The estimate's per-file progress (#614): an entry once the file's
             # first chunks exist, ended below however the file ends. Until then
             # the file counts as not chunked (#896).
@@ -8652,6 +8679,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -11757,13 +11787,16 @@ def _is_time(value: Any) -> bool:
 
 
 def _citation_origin(chunk: dict) -> dict[str, Any]:
-    """What is known of where a chunk comes from (#1108): its document's date, its
-    page or times, and a link. Stored values can come from an imported package,
-    so one that isn't usable is left out."""
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
     found: dict[str, Any] = {}
-    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date")})
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
     if "date" in stored:
         found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
     page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
     if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
         found["page"] = page
@@ -13293,8 +13326,13 @@ from services import weaviate_client as wc
 _log = logging.getLogger(__name__)
 
 # The highest format this version reads. A package is written as 1 unless a chunk
-# uses a citation property (#1108), so a version from before them can import it.
+# has a source_url, source_date, page, start_seconds or end_seconds (#1108), so a
+# version from before them can import it.
 PACKAGE_FORMAT = 2
+# The chunks' added dates by source_file (#1108). A file of their own, which a
+# version from before them ignores, so they don't change the format.
+ADDED_DATES = "added_dates.json"
+ADDED_DATES_MAX_BYTES = 16 * 1024 * 1024
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -13845,6 +13883,8 @@ def build(
         first_props: dict | None = None
         unresolved = 0
         package_format = 1
+        added_dates: dict[str, str | None] = {}
+        differing: set[str] = set()
 
         def write_chunks(path: Path) -> None:
             nonlocal chunk_count, dimensions, first_props, unresolved, package_format
@@ -13854,6 +13894,10 @@ def build(
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    added_at = record["properties"].pop("added_at", None)
+                    name = record["properties"].get("source_file")
+                    if isinstance(name, str) and added_dates.setdefault(name, added_at) != added_at:
+                        differing.add(name)
                     if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
                         package_format = 2
                     if record["source_sha256"] is None:
@@ -13867,6 +13911,17 @@ def build(
         b.add("chunks.jsonl", write_chunks)
         if progress:
             progress(chunk_count)
+
+        # 1b. the added date of each name whose chunks all have the same one
+        dates = {name: added_at for name, added_at in added_dates.items()
+                 if added_at is not None and name not in differing}
+        if differing:
+            warnings.append(f"{len(differing)} document name(s) have chunks with different added "
+                            "dates, or some without one; the package has no added date for them")
+        if dates and b.add_json(ADDED_DATES, dates).stat().st_size > ADDED_DATES_MAX_BYTES:
+            b.discard([ADDED_DATES])
+            warnings.append(f"the added dates are over {ADDED_DATES_MAX_BYTES:,} bytes; "
+                            "the package was built without them")
 
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
@@ -16701,6 +16756,7 @@ from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
+from services import origins
 from services import packager
 from services import retrieval_config
 from services import sources
@@ -17331,7 +17387,34 @@ def _create_from_package(name: str, pkg: Path, instance: str | None = None) -> N
     )
 
 
+def _added_dates(pkg: Path, manifest: dict) -> tuple[dict[str, str], str | None]:
+    """The package's valid added dates by source_file (#1108), and a note on what
+    couldn't be used. A bad date never refuses the import: its chunks have none."""
+    name = packager.ADDED_DATES
+    if name not in manifest.get("files", {}):
+        return {}, None
+    path = pkg / name
+    if path.stat().st_size > packager.ADDED_DATES_MAX_BYTES:
+        return {}, (f"the package's added dates were left out: {name} is over "
+                    f"{packager.ADDED_DATES_MAX_BYTES:,} bytes")
+    try:
+        stored = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        return {}, f"the package's added dates were left out: {name} is not a JSON object"
+    dates = {}
+    for source_file, value in stored.items():
+        try:
+            dates[source_file] = origins.check_added(value)
+        except ValueError:
+            pass
+    dropped = len(stored) - len(dates)
+    return dates, f"{dropped} added date(s) in {name} are not valid and were left out" if dropped else None
+
+
 def _package_records(pkg: Path, manifest: dict):
+    dates, _ = _added_dates(pkg, manifest)
     expected_dims = (manifest.get("embedding") or {}).get("dimensions")
     for record in packager.iter_chunks_file(pkg):
         try:
@@ -17346,6 +17429,12 @@ def _package_records(pkg: Path, manifest: dict):
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has no valid vector.")
         if expected_dims and len(vector) != expected_dims:
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has the wrong vector width.")
+        # The added date comes from added_dates.json only (#1108).
+        properties = record["properties"]
+        properties.pop("added_at", None)
+        source_file = properties.get("source_file")
+        if isinstance(source_file, str) and source_file in dates:
+            properties["added_at"] = dates[source_file]
         yield record
 
 
@@ -17744,6 +17833,7 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
         _read_answer_config(pkg, original)                          # _build saves them
+        _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -17822,6 +17912,8 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if added_note:
+                notes.append(added_note)
 
             if staged and temp_collection:
                 try:
@@ -21839,6 +21931,7 @@ it won't be listed.
 manifest.json           what this package is; authoritative
 collection.json         schema, stored embedding_model, index type, distance metric, HNSW parameters
 chunks.jsonl            one JSON object per chunk, with its vector
+added_dates.json        when each document was uploaded, for the chunks that have it
 ingest_config.json      chunking settings, if the collection had any saved
 answer_config.json      rules for its answers, if the collection had any saved
 retrieval_config.json   the retrieval settings the collection was tuned with
@@ -27501,7 +27594,7 @@ export interface SaveRetrievalConfigBody {
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
   // Where the passage comes from (#1108); each is absent when it isn't known.
-  source_date?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
 export interface QueryResult {
   answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
@@ -27929,11 +28022,12 @@ function clock(seconds: number): string {
   return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
 }
 
-// The document's date and the passage's page or time, when known (#1108).
+// The document's date, or else the day it was added, and the passage's page or time, when known (#1108).
 function origin(c: Citation): string {
   const parts: string[] = []
   if (c.transcript) parts.push('transcript')
   if (c.source_date) parts.push(c.source_date)
+  else if (c.added_at) parts.push(`added on ${new Date(c.added_at).toLocaleDateString()}`)
   if (c.page !== undefined) parts.push(`page ${c.page}`)
   if (c.start_seconds !== undefined) {
     parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))
@@ -33697,9 +33791,10 @@ with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wr
 and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
 each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
 refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
 package format; and adding the properties to a collection that lacks them. `citation_fields.py`
-then uses the real Weaviate, on a scratch collection made without the five properties: the three
-queries answer before and after the upgrade, the upgrade adds exactly five properties and changes
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
 no record or vector, an insert with them reads back, and a reindex completes. It also prints,
 without judging it, what Weaviate answers when an insert or a query names a property the
 collection lacks.
@@ -33889,8 +33984,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
-| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
-| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the five citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -51910,6 +52005,7 @@ is unlisted, the chunks.jsonl record shape, source content-addressing, and the
 generated README and retrieve.py.
 """
 import ast, hashlib, json, os, re, sys, tarfile, tempfile
+from datetime import datetime
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -51918,6 +52014,14 @@ fails = []
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
     if not ok: fails.append(name)
+
+def is_time(value):
+    """A real time written YYYY-MM-DDTHH:MM:SSZ."""
+    try:
+        return (re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value) is not None
+                and datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") is not None)
+    except (TypeError, ValueError):
+        return False
 
 # E5 — filename (§4.1)
 NAME_RE = re.compile(r"^ragpkg-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([1-9][0-9]*))?\.tar\.gz(?:\.age)?$")
@@ -51994,7 +52098,7 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    # 2 when a chunk uses a citation property, else 1 (#1108).
+    # 2 when a chunk has one of the five in CITATION below, else 1 (#1108).
     check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
@@ -52028,6 +52132,7 @@ with tempfile.TemporaryDirectory() as td:
     CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
     allowed = CITATION if manifest.get("package_format") == 2 else set()
     cited = False
+    names = set()
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
@@ -52041,11 +52146,22 @@ with tempfile.TemporaryDirectory() as td:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
+        names.add((rec.get("properties") or {}).get("source_file"))
         cited = cited or bool(allowed & set(rec.get("properties") or ()))
     check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
     if allowed:
         check("§4.5 a format 2 package has a chunk with a citation property", cited)
+
+    # §4.2 — the added dates, in either format (#1108)
+    if (pkg / "added_dates.json").is_file():
+        dates = json.loads((pkg / "added_dates.json").read_text())
+        check("§4.2 added_dates.json is an object, not empty", isinstance(dates, dict) and bool(dates))
+        dates = dates if isinstance(dates, dict) else {}
+        strange = sorted(set(dates) - names)
+        check("§4.2 every added date names a chunk's source_file", not strange, str(strange[:3]))
+        bad = [name for name, value in dates.items() if not is_time(value)]
+        check("§4.2 every added date is a real time in UTC", not bad, str(bad[:3]))
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())
@@ -53909,7 +54025,7 @@ check "files over the per-file limits are stored as parts in the real Weaviate, 
 # links, the response shape, re-chunk, package format, upgrading a collection.
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
 check "citation dates, positions and links: regressions (#1108)" $?
-# In the real Weaviate, on a scratch collection made without the five new
+# In the real Weaviate, on a scratch collection made without the six new
 # properties: the queries before and after the upgrade, the upgrade changing no
 # record, an insert with the properties, and a reindex.
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)

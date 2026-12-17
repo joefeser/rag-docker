@@ -203,7 +203,8 @@ a warning rather than guessing which document a chunk came from.
 
 ### 6.2 Assembly order
 
-Write `chunks.jsonl`, `collection.json`, the configs, `goldstandard/` and
+Write `chunks.jsonl`, `added_dates.json` (the chunks' added dates, taken out of
+their `properties`, #1108), `collection.json`, the configs, `goldstandard/` and
 `sources/` first; compute each digest as it is written; then write
 `manifest.json` from those digests; then `README.md` and `retrieve.py`, which
 read the manifest. Manifest last is what makes `<id8>` (spec §4.1) derivable.
@@ -355,6 +356,9 @@ with col.batch.dynamic() as batch:
                          uuid=rec["id"],
                          vector=rec["vector"])       # verbatim; see §1
 ```
+
+Before the insert, and the same way when the records are fingerprinted, each
+record's `added_at` is set from `added_dates.json` by its `source_file` (#1108).
 
 Preserving `uuid` keeps gold-standard references valid across the move — which is
 the whole reason sessions are exportable.
