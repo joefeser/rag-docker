@@ -126,6 +126,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention

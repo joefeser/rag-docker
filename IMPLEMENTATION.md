@@ -5017,7 +5017,7 @@ DISTANCE_MAP = {
     "l2-squared": VectorDistances.L2_SQUARED,
 }
 
-COLLECTION_PROPERTIES = [
+STANDARD_PROPERTIES = [
     Property(name="content", data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
     Property(name="source_file", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
     Property(name="source_type", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
@@ -5027,6 +5027,24 @@ COLLECTION_PROPERTIES = [
     Property(name="chunk_overlap", data_type=DataType.INT, index_filterable=True),
     Property(name="created_at", data_type=DataType.DATE, index_filterable=True),
 ]
+
+# Where a passage comes from, for its citation (#1108). Optional: a value that
+# isn't known is left out. Kept out of embeddings, keyword search and filters.
+CITATION_PROPERTIES = [
+    Property(name="source_url", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # Text, because it can be a year, a year and month, or a full date.
+    Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
+    Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+    Property(name="end_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+]
+CITATION_FIELDS = tuple(p.name for p in CITATION_PROPERTIES)
+
+COLLECTION_PROPERTIES = STANDARD_PROPERTIES + CITATION_PROPERTIES
 
 
 def get_client() -> weaviate.WeaviateClient:
@@ -5334,9 +5352,12 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
     # Property names/types and skip/name flags also determine provider input.
     # Refuse unknown module options and custom properties instead of copying
     # old vectors into the fixed schema with different future insert rules.
+    # A collection from before the citation properties may lack them (#1108).
     expected_properties = {p.name: p._to_dict() for p in COLLECTION_PROPERTIES}
     properties = list(getattr(cfg, "properties", None) or [])
-    compatible = compatible and len(properties) == len(expected_properties) and {p.name for p in properties} == set(expected_properties)
+    names = {p.name for p in properties}
+    compatible = (compatible and len(properties) == len(names)
+                  and {p.name for p in STANDARD_PROPERTIES} <= names <= set(expected_properties))
     for prop in properties:
         expected = expected_properties.get(prop.name)
         rules = getattr(prop, "vectorizer_config", None)
@@ -5354,6 +5375,38 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
                          "re-embed with the configured model first")
 
 
+def _add_citation_properties(coll) -> list[str]:
+    """Add the citation properties a standard collection lacks (#1108), and return
+    their names. Only the schema changes: no object is written or re-embedded. A
+    collection without all the standard properties isn't ours and is left alone."""
+    cfg = telemetry.call("weaviate.config", coll.config.get)
+    present = {p.name for p in getattr(cfg, "properties", None) or []}
+    if not {p.name for p in STANDARD_PROPERTIES} <= present:
+        return []
+    missing = [p for p in CITATION_PROPERTIES if p.name not in present]
+    for prop in missing:
+        telemetry.call("weaviate.config", coll.config.add_property, prop)
+    return [p.name for p in missing]
+
+
+@collection_writes.serialized("name")
+def _upgrade_collection_sync(name: str) -> list[str]:
+    return _add_citation_properties(get_client().collections.get(name))
+
+
+def upgrade_collections() -> list[str]:
+    """Give every existing collection the citation properties (#1108); the names
+    of those changed. One that fails is logged and gets them when a passage that
+    needs them is stored."""
+    upgraded = []
+    for name in sorted(telemetry.call("weaviate.list", get_client().collections.list_all, simple=True)):
+        try:
+            if _upgrade_collection_sync(name):
+                upgraded.append(name)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to collection %r", name)
+    return upgraded
+
 
 # Just after a collection is created under a name that was dropped moments
 # earlier, Weaviate can reject writes until the new index is loaded.
@@ -5367,6 +5420,9 @@ _INSERT_RETRY_DELAY = 1.0
 def _insert_chunks_sync(collection_name: str, chunks: list[dict]) -> None:
     client = get_client()
     coll = client.collections.get(collection_name)
+    if any(chunk.get(field) is not None for chunk in chunks for field in CITATION_FIELDS):
+        # Added here too in case the startup upgrade didn't reach this one (#1108).
+        _add_citation_properties(coll)
     for attempt in range(1, _INSERT_ATTEMPTS + 1):
         try:
             # The writer verifies persisted records and removes only UUIDs
@@ -25859,6 +25915,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention
@@ -64416,7 +64481,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(self.backend.data['OwnedReindex'],self.original);self.stale.assert_not_called()
     def test_vectorizer_validation_checks_model_endpoint_type_and_named_vectors(self):
         from config import settings
-        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
+        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
@@ -64430,11 +64495,19 @@ class ReindexTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
     def test_vectorizer_refuses_extra_module_options_and_changed_property_inputs(self):
         from config import settings
-        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
+        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
         cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=props)
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
+            # A collection from before the citation properties reindexes; one
+            # without a standard property, or with a repeated one, doesn't (#1108).
+            for kept,accepted in [(props[:8],True),(props[:10],True),(props[1:],False),(props+props[-1:],False)]:
+                cfg.properties=kept
+                if accepted:validate_vectorizer('Owned')
+                else:
+                    with self.assertRaises(ValueError):validate_vectorizer('Owned')
+            cfg.properties=props
             cfg.vectorizer_config.model['source_properties']=['content']
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
             cfg.vectorizer_config.model.pop('source_properties')
@@ -64737,7 +64810,7 @@ print('PASS independent API lifespan restores recovery, exact records and histor
 async def additional_vectorizer_and_import_checks(api,client,name,temp,created,jobs,check):
     custom=name+'Custom'
     def create_custom():
-        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content')) for p in wc.COLLECTION_PROPERTIES]
+        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content' or p._to_dict()['skip_vectorization'])) for p in wc.COLLECTION_PROPERTIES]
         client.collections.create(name=custom,vectorizer_config=wc.Configure.Vectorizer.text2vec_ollama(api_endpoint='http://127.0.0.1:1',model=settings.embed_model,vectorize_collection_name=False),properties=properties)
         created.append(custom)
         client.collections.get(custom).data.insert(properties={'content':'Owned custom vectorizer input'},vector=[.125]*768)
