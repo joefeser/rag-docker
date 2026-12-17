@@ -1,13 +1,16 @@
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
 from models.schemas import QueryRequest
 from services import answer_config
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -109,6 +112,34 @@ def _answer_system(base: str, config: dict | None) -> str:
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
 
 
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, its
+    page or times, and a link. Stored values can come from an imported package,
+    so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
 @telemetry.traced("rag.query")
 async def run_query(
     question: str,
@@ -169,6 +200,7 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]

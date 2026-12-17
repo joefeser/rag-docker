@@ -2973,6 +2973,13 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):
@@ -5855,6 +5862,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -5865,16 +5888,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5894,16 +5911,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5923,17 +5934,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 
@@ -11635,13 +11640,16 @@ async def collection_exists(collection: str) -> bool:
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
 from models.schemas import QueryRequest
 from services import answer_config
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -11743,6 +11751,34 @@ def _answer_system(base: str, config: dict | None) -> str:
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
 
 
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, its
+    page or times, and a link. Stored values can come from an imported package,
+    so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
 @telemetry.traced("rag.query")
 async def run_query(
     question: str,
@@ -11803,6 +11839,7 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]
@@ -20554,7 +20591,8 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
 
 
-@router.post("", response_model=QueryResponse)
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
@@ -27462,6 +27500,8 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
 export interface QueryResult {
   answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
@@ -27883,6 +27923,24 @@ export default function NavBar() {
 ```typescript
 import { Citation } from '../api/client'
 
+function clock(seconds: number): string {
+  const s = Math.floor(seconds)
+  const mmss = `${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
+}
+
+// The document's date and the passage's page or time, when known (#1108).
+function origin(c: Citation): string {
+  const parts: string[] = []
+  if (c.transcript) parts.push('transcript')
+  if (c.source_date) parts.push(c.source_date)
+  if (c.page !== undefined) parts.push(`page ${c.page}`)
+  if (c.start_seconds !== undefined) {
+    parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))
+  }
+  return parts.join(' · ')
+}
+
 export default function CitationsPanel({ citations }: { citations: Citation[] }) {
   return (
     <div className="mt-4 border-t pt-4">
@@ -27891,9 +27949,14 @@ export default function CitationsPanel({ citations }: { citations: Citation[] })
         {citations.map((c, i) => (
           <div key={i} className="text-xs bg-gray-50 border rounded p-2">
             <div className="flex justify-between mb-1">
-              <span className="font-medium">{c.source_file}</span>
+              <span className="font-medium">
+                {c.link
+                  ? <a href={c.link} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{c.source_file}</a>
+                  : c.source_file}
+              </span>
               <span className="text-gray-500">chunk {c.chunk_index} · score {c.score === null ? 'n/a' : c.score.toFixed(3)}</span>
             </div>
+            {origin(c) && <p className="text-gray-500 mb-1">{origin(c)}</p>}
             <p className="text-gray-700 italic">{c.excerpt}</p>
           </div>
         ))}
@@ -28838,8 +28901,8 @@ export default function ImportPage() {
         onClick={() => document.getElementById('file-input')?.click()}
       >
         <p className="text-gray-500">Drop files here or click to browse</p>
-        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
-        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip"
+        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
+        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip"
           onChange={e => setFiles(prev => [...prev, ...Array.from(e.target.files || [])])} />
       </div>
       {/* A static file of the UI build (ui/public), so it is in every install,

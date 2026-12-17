@@ -659,6 +659,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -669,16 +685,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -698,16 +708,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -727,17 +731,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 

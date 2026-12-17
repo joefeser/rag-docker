@@ -35,7 +35,8 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
 
 
-@router.post("", response_model=QueryResponse)
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
