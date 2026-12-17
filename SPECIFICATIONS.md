@@ -5691,7 +5691,7 @@ v0.40.18) pass, and the CI job `external-ollama` passes on the PR.
 | Hardware | Apple Silicon (arm64) | All images resolve arm64 natively; torch is installed from the CPU index, which publishes linux/aarch64 wheels |
 | Docker Desktop | installed and running, Engine 28.0.0+ | The only host dependency. No Python, Node or compiler is required |
 | **Docker memory** | **12 GB, plus 2 GB swap** | llama3.1:8b is ~6 GB resident. At 10 GB, full verification runs still hit Ollama timeouts under memory pressure; below that the model is evicted and reloaded between calls and generation times out with `httpx.ReadTimeout`. Swap absorbs short spikes. Leave macOS at least 4 GB: on a 16 GB Mac, 12 GB is the practical ceiling |
-| Docker disk | 20 GB minimum, 32 GB recommended, plus the size of your document corpus | ~6.5 GB images + ~5.2 GB model weights + build cache |
+| Docker disk | 20 GB minimum, 32 GB recommended, plus the size of your document corpus | ~9.5 GB images + ~5.2 GB model weights + build cache, plus up to 20 GiB for the preparation area if you use it |
 | Free host port | 8080 | `proxy` publishes `127.0.0.1:8080:80` |
 
 Memory and swap are set in **Docker Desktop → Settings → Resources**, not in

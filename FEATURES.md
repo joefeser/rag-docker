@@ -346,7 +346,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 ### Platforms and hardware
 
 - **Documented for Docker Desktop on macOS (Apple Silicon).** CI runs the verify suites on x86-64
-  Linux, but Windows and x86 Linux aren't supported deployment targets yet
+  Linux, but Windows, Intel Macs and x86 Linux aren't supported deployment targets yet
   ([#37](https://github.com/mikesilvers/rag-docker/issues/37)).
   The offline bundle holds the images of the machine that built it; nothing checks that the target
   has the same CPU architecture.
