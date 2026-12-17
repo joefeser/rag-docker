@@ -1500,8 +1500,9 @@ class Settings(BaseSettings):
     build_llm_model: str = ""
     answer_llm_model: str = ""
     # Who answers questions (#1105): `ollama`, the local answer model above, or
-    # `anthropic`, a hosted Claude model. With `anthropic`, questions and the
-    # retrieved passages leave this host. The three settings below are used, and
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format) and the collection's answer instructions leave this host. The three settings below are used, and
     # checked, only then. The key comes from exactly one of the last two and is
     # read once, at start; code reads `hosted_answers` below, never the provider.
     answer_llm_provider: str = "ollama"
@@ -6009,8 +6010,9 @@ async def check_health(with_version: bool = True) -> dict:
 """The optional hosted answer model (#1105): Claude through the Anthropic API.
 
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
-(its rewrite and its answer). The question and the passages retrieved for it
-leave this host; embeddings and every other model call stay with Ollama.
+(its rewrite and its answer). Each question, the passages retrieved for it
+(with their source file names in the engineer format) and the collection's
+answer instructions (#1106) leave this host; embeddings and every other model call stay with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.

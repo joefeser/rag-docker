@@ -1,8 +1,9 @@
 """The optional hosted answer model (#1105): Claude through the Anthropic API.
 
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
-(its rewrite and its answer). The question and the passages retrieved for it
-leave this host; embeddings and every other model call stay with Ollama.
+(its rewrite and its answer). Each question, the passages retrieved for it
+(with their source file names in the engineer format) and the collection's
+answer instructions (#1106) leave this host; embeddings and every other model call stay with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.

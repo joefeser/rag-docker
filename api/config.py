@@ -36,8 +36,9 @@ class Settings(BaseSettings):
     build_llm_model: str = ""
     answer_llm_model: str = ""
     # Who answers questions (#1105): `ollama`, the local answer model above, or
-    # `anthropic`, a hosted Claude model. With `anthropic`, questions and the
-    # retrieved passages leave this host. The three settings below are used, and
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format) and the collection's answer instructions leave this host. The three settings below are used, and
     # checked, only then. The key comes from exactly one of the last two and is
     # read once, at start; code reads `hosted_answers` below, never the provider.
     answer_llm_provider: str = "ollama"
