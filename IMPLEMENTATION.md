@@ -3631,13 +3631,31 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
+def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
+    """Set or remove the URL and date of one of a digest's names (#1108), in the
+    optional `origins`. Returns whether the entry changed."""
+    origins = entry.get("origins")
+    origins = dict(origins) if isinstance(origins, dict) else {}
+    before = origins.pop(filename, None)
+    if origin:
+        origins[filename] = dict(origin)
+    if origins:
+        entry["origins"] = origins
+    else:
+        entry.pop("origins", None)
+    return before != (origin or None)
+
+
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Returns whether the index changed and the
-    dropped digests, whose blobs are deleted only after the index is saved."""
+    with no names from the index. Its URL and date go too, keep's included: they
+    are those of its latest upload (#1108). Returns whether the index changed and
+    the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
     orphans: list[str] = []
     for other, entry in list(index["documents"].items()):
+        if _set_origin(entry, filename, None):
+            changed = True
         if other != keep and filename in entry["filenames"]:
             changed = True
             entry["filenames"] = [n for n in entry["filenames"] if n != filename]
@@ -3715,7 +3733,8 @@ def _publish_file(path: Path, source: Path, digest: str) -> None:
 
 @telemetry.traced("rag.retain")
 def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
-          media_type: str | None = None, *, replace: bool = False) -> str:
+          media_type: str | None = None, *, replace: bool = False,
+          origin: dict[str, str] | None = None) -> str:
     """Retain one accepted upload. Returns its sha256.
 
     `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
@@ -3729,6 +3748,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     failed final save still leaves the name released: it never keeps claiming
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
+
+    `origin` is the file's {url, date} from the upload's metadata file (#1108),
+    kept in the index under this filename for a re-chunk.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -3792,6 +3814,8 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
             if filename not in entry["filenames"]:
                 entry["filenames"].append(filename)
             entry["last_seen"] = now
+        if origin:
+            _set_origin(index["documents"][digest], filename, origin)
         _save_index(collection, index)
     return digest
 
@@ -3863,6 +3887,191 @@ def remove_interrupted_saves() -> None:
                     leftover.unlink()
                 except OSError:
                     log.exception("Could not remove interrupted source write %s", leftover)
+```
+
+### api/services/origins.py
+
+```python
+"""Where a document came from: its public URL and its own date (#1108).
+
+Both arrive in a `rag-metadata.json` uploaded beside the documents or inside a
+ZIP, a JSON object of file name to {"url": ..., "date": ...}. They are stored
+with the document's chunks and in the retained source index, and shown with a
+citation, where the URL becomes a link to the exact page or second.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from datetime import date
+from pathlib import PurePosixPath
+from typing import Any, Iterable
+from urllib.parse import SplitResult, urlsplit, urlunsplit
+
+FILE_NAME = "rag-metadata.json"
+MAX_METADATA_BYTES = 5_000_000
+MAX_URL_CHARACTERS = 2048
+_MAX_NAMED = 10
+
+_DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
+          ".opus", ".wav", ".flac"}
+
+
+def is_metadata_file(name: str) -> bool:
+    return PurePosixPath(name).name.lower() == FILE_NAME
+
+
+def check_url(value: Any) -> str:
+    """The URL, when it is one a citation may link to; ValueError with the reason."""
+    if not isinstance(value, str):
+        raise ValueError("the url is not text")
+    if len(value) > MAX_URL_CHARACTERS:
+        raise ValueError(f"the url is over {MAX_URL_CHARACTERS:,} characters")
+    # isprintable() is false for control characters, lone surrogates and every
+    # separator but the plain space.
+    if not value.isprintable() or " " in value or "\\" in value:
+        raise ValueError("the url has a space, a control character or a backslash")
+    try:
+        parts = urlsplit(value)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("the url is not valid") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("the url must start with http:// or https:// and name a host")
+    if "@" in parts.netloc:
+        raise ValueError("the url has a user name or password")
+    return value
+
+
+def check_date(value: Any) -> str:
+    """The date, when it is a real YYYY, YYYY-MM or YYYY-MM-DD; ValueError otherwise."""
+    match = _DATE.fullmatch(value) if isinstance(value, str) else None
+    try:
+        if match is None:
+            raise ValueError
+        date(int(match[1]), int(match[2] or 1), int(match[3] or 1))
+    except ValueError:
+        raise ValueError("the date is not a real date written YYYY, YYYY-MM or YYYY-MM-DD") from None
+    return value
+
+
+_CHECKS = {"url": check_url, "date": check_date}
+
+
+def clean(value: Any) -> dict[str, str]:
+    """The valid parts of a stored {url, date}. The source index can come from an
+    imported package, so a value that fails is dropped instead of trusted."""
+    kept = {}
+    for key, check in _CHECKS.items():
+        try:
+            kept[key] = check(value.get(key) if isinstance(value, dict) else None)
+        except ValueError:
+            pass
+    return kept
+
+
+def properties(origin: dict[str, str] | None) -> dict[str, str]:
+    """An origin as the chunk properties that hold it."""
+    return {f"source_{key}": value for key, value in (origin or {}).items()}
+
+
+def _quoted(name: str) -> str:
+    # repr: a name can hold a newline, or a character that can't be encoded.
+    return repr(name if len(name) <= 200 else name[:200] + "...")
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"{_quoted(key)} is in it twice")
+        found[key] = value
+    return found
+
+
+def parse(data: bytes, folder: str = "") -> dict[str, dict[str, str]]:
+    """A metadata file's entries, by the logical name of the file each is for.
+    Names are relative to `folder`, the one the metadata file is in. ValueError
+    names the entry that is wrong."""
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError(f"it is over {MAX_METADATA_BYTES // 1_000_000} MB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("it is not UTF-8 text") from None
+    try:
+        content = json.loads(text, object_pairs_hook=_no_repeats)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"it is not valid JSON ({exc.msg}, line {exc.lineno})") from None
+    except RecursionError:
+        raise ValueError("it is not valid JSON (nested too deeply)") from None
+    if not isinstance(content, dict):
+        raise ValueError("it must be a JSON object of file names")
+
+    found: dict[str, dict[str, str]] = {}
+    for name, value in content.items():
+        path = posixpath.normpath(name) if name else "."
+        if path in (".", "..") or path.startswith(("/", "../")):
+            raise ValueError(f"{_quoted(name)} doesn't name a file in its folder")
+        logical = posixpath.join(folder, path)
+        if logical in found:
+            raise ValueError(f"{_quoted(name)} is in it twice")
+        if not isinstance(value, dict) or not value or not set(value) <= set(_CHECKS):
+            raise ValueError(f'{_quoted(name)} must have "url", "date" or both, and nothing else')
+        try:
+            found[logical] = {key: _CHECKS[key](value[key]) for key in value}
+        except ValueError as exc:
+            raise ValueError(f"{_quoted(name)}: {exc}") from None
+    return found
+
+
+class Collector:
+    """The metadata files of one upload."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, str]] = {}
+
+    def add(self, data: bytes, folder: str = "") -> None:
+        for name, value in parse(data, folder).items():
+            if self.entries.setdefault(name, value) != value:
+                raise ValueError(f"{_quoted(name)} has different values in another {FILE_NAME}")
+
+    def unmatched(self, names: Iterable[str]) -> list[str]:
+        """Lines for the job's `skipped`: entries that name no uploaded document."""
+        missing = sorted(set(self.entries) - set(names))
+        lines = [f"{_quoted(name)} (named in {FILE_NAME}, but not among the uploaded documents)"
+                 for name in missing[:_MAX_NAMED]]
+        if len(missing) > _MAX_NAMED:
+            lines.append(f"{len(missing) - _MAX_NAMED:,} more names in {FILE_NAME} "
+                         "(not among the uploaded documents)")
+        return lines
+
+
+def link(url: Any, page: int | None = None, start: float | None = None) -> str | None:
+    """The stored URL, opened at the page or second where the site supports it."""
+    try:
+        parts = urlsplit(check_url(url))
+    except ValueError:
+        return None
+    if start is not None:
+        host = parts.hostname or ""
+        if any(host == site or host.endswith("." + site) for site in _YOUTUBE):
+            return _youtube(parts, int(start))
+        if PurePosixPath(parts.path).suffix.lower() in _MEDIA and not parts.fragment:
+            return urlunsplit(parts._replace(fragment=f"t={int(start)}"))
+    elif page is not None and not parts.fragment:
+        return urlunsplit(parts._replace(fragment=f"page={page}"))
+    return url
+
+
+def _youtube(parts: SplitResult, seconds: int) -> str:
+    # The other parameters stay exactly as they were written.
+    query = [p for p in parts.query.split("&") if p and p.split("=")[0] not in ("t", "start")]
+    query.append(f"{'start' if parts.path.startswith('/embed/') else 't'}={seconds}")
+    return urlunsplit(parts._replace(query="&".join(query)))
 ```
 
 ### api/services/ingest_config.py
@@ -6054,6 +6263,19 @@ def _get_semantic_model():
     return _semantic_model
 
 
+class Merged(str):
+    """Chunks joined by _enforce_min_chunk_size. Their text can overlap in the
+    file, so each piece's own position is looked up (#1108, positions.locate)."""
+
+    pieces: list[str]
+
+
+def _join(first: str, second: str) -> Merged:
+    joined = Merged(first + " " + second)
+    joined.pieces = [*getattr(first, "pieces", [first]), second]
+    return joined
+
+
 def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
     if not chunks or min_size <= 0:
         return chunks
@@ -6062,7 +6284,7 @@ def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
         # Merge a short chunk into the previous one, unless that would take the
         # previous one over the ceiling: then it stays short rather than long.
         if len(chunk) < min_size and result and len(result[-1]) + 1 + len(chunk) <= MAX_CHUNK_CHARACTERS:
-            result[-1] = result[-1] + " " + chunk
+            result[-1] = _join(result[-1], chunk)
         else:
             result.append(chunk)
     return [c for c in result if c.strip()] or chunks
@@ -6076,6 +6298,10 @@ def _cap_chunk_length(chunks: list[str]) -> list[str]:
     """
     capped: list[str] = []
     for chunk in chunks:
+        if len(chunk) <= MAX_CHUNK_CHARACTERS:
+            if chunk:
+                capped.append(chunk)                # as it is: it may be a Merged
+            continue
         start, end = 0, len(chunk)
         while end - start > MAX_CHUNK_CHARACTERS:
             limit = start + MAX_CHUNK_CHARACTERS
@@ -6356,7 +6582,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from services import chunker
+from services import chunker, positions
 from services.chunker import ChunkLimitError
 
 _BLOCK = 1024 * 1024
@@ -6399,7 +6625,7 @@ class Settings:
 # ── types ────────────────────────────────────────────────────────────────────
 
 def file_type(path: Path) -> str:
-    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`)."""
+    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`, `.srt`, `.vtt`)."""
     from services import ingest_pipeline as ip
     if ip._is_jsonl(path.name):
         return "jsonl"
@@ -6532,11 +6758,17 @@ def _cut_text(text: str, limit: int) -> list[str]:
 
 
 def _new_element(element: Any, text: str) -> Any:
+    """A piece of a cut element, which keeps its page or its time (#1108)."""
+    if hasattr(element, "with_text"):
+        return element.with_text(text)
     try:
-        return type(element)(text=text)
+        piece = type(element)(text=text)
     except Exception:
         from unstructured.documents.elements import Text
-        return Text(text=text)
+        piece = Text(text=text)
+    if hasattr(element, "metadata"):
+        piece.metadata = element.metadata
+    return piece
 
 
 def _csv_row(cells: list[str], dialect: Any) -> str:
@@ -6816,7 +7048,7 @@ def _chunk_units(source: _Source, units: list[Unit]) -> Iterator[list[str]]:
             raise
         yield from _chunk_units(source, pieces)
         return
-    yield chunks
+    yield positions.locate(source.path, chunks, elements, source.settings)
 
 
 # ── a file (S2, S3.1) ────────────────────────────────────────────────────────
@@ -6911,7 +7143,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
             except ChunkLimitError:
                 pass
             else:
-                yield "whole", chunks
+                yield "whole", positions.locate(path, chunks, elements, settings)
                 return
         source.check_header()
         yield from _parts(source, first, pending, units)
@@ -7063,6 +7295,210 @@ def _parts(source: _Source, first: list[Unit], pending: Unit | None,
         if alone or isinstance(exc, StoredTextTooLarge):
             raise
         raise PartError(number + 1, exc) from exc
+```
+
+### api/services/subtitles.py
+
+```python
+"""Subtitle files, .srt and .vtt, read into cues that keep their times (#1108)."""
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+from services import splitter
+
+EXTENSIONS = {".srt", ".vtt"}
+MAX_SUBTITLE_BYTES = 50_000_000
+
+_LINES = re.compile(r"\r\n|\r|\n")
+_SRT_TIME = r"([0-9]{1,5}):([0-5][0-9]):([0-5][0-9])[,.]([0-9]{3})"
+_VTT_TIME = r"(?:([0-9]{1,5}):)?([0-5][0-9]):([0-5][0-9])\.([0-9]{3})"
+# What follows the end time is VTT cue settings, or SRT coordinates: ignored.
+_SRT_CUE = re.compile(rf"\s*{_SRT_TIME}\s*-->\s*{_SRT_TIME}(?:\s.*)?")
+_VTT_CUE = re.compile(rf"\s*{_VTT_TIME}\s*-->\s*{_VTT_TIME}(?:\s.*)?")
+# A time line written wrong, such as `0:01 -> 0:02`, so that it isn't read as text.
+_ALMOST = re.compile(r"\s*[0-9][0-9:.,]*\s*-+>")
+# No `<` or `{` inside, so a long run of them is read once. Tags start with a
+# letter or a slash, or are a VTT time, so `1 < 2` stays.
+_MARKUP = re.compile(r"</?[A-Za-z][^<>]*>|</>|<[0-9:.]+>|\{\\[^{}]*\}")
+_VTT_SKIPPED = re.compile(r"(?:NOTE(?:\s.*)?|STYLE\s*|REGION\s*)")
+
+
+class Cue:
+    """One subtitle, shaped as the chunkers and the splitter use a parsed element."""
+
+    category = "NarrativeText"
+
+    def __init__(self, text: str, start: float, end: float) -> None:
+        self.text, self.start, self.end = text, start, end
+
+    def __str__(self) -> str:
+        return self.text
+
+    def with_text(self, text: str) -> "Cue":
+        """A piece of this cue, when it is cut: the same times."""
+        return Cue(text, self.start, self.end)
+
+
+def _seconds(hours: str | None, minutes: str, seconds: str, millis: str) -> float:
+    return (int(hours or 0) * 3_600_000 + int(minutes) * 60_000
+            + int(seconds) * 1000 + int(millis)) / 1000
+
+
+def _plain(lines: list[str]) -> str:
+    return " ".join(html.unescape(_MARKUP.sub("", " ".join(lines))).split())
+
+
+def parse(path: Path) -> list[Cue]:
+    """The cues with text, in file order. ValueError names the line that is wrong."""
+    if path.stat().st_size > MAX_SUBTITLE_BYTES:
+        raise ValueError(f"is over {MAX_SUBTITLE_BYTES // 1_000_000} MB, the most a subtitle file can be")
+    text = path.read_bytes().decode(splitter.text_encoding(path)).removeprefix("\ufeff")
+    vtt = path.suffix.lower() == ".vtt"
+    cue_line = _VTT_CUE if vtt else _SRT_CUE
+    lines = _LINES.split(text)
+    if vtt and not re.match(r"WEBVTT(?:\s|$)", lines[0]):
+        raise ValueError("is not a WebVTT file: its first line must start with WEBVTT")
+
+    found: list[tuple[float, float, list[str]]] = []
+    current: list[str] | None = None        # the open cue's text lines
+    skipping = False                        # inside a VTT comment, style or region
+    fresh = True                            # at a block's start: a blank line, or its counter, came before
+    for number, line in enumerate(lines, 1):
+        if vtt and number == 1:
+            fresh = False
+            continue
+        if not line.strip():
+            fresh, skipping = True, False
+            if vtt:
+                current = None
+            continue
+        if skipping:
+            continue
+        if vtt and fresh and current is None and _VTT_SKIPPED.fullmatch(line):
+            skipping = True
+            continue
+        match = cue_line.fullmatch(line) if "-->" in line else None
+        if match:
+            # An SRT counter was read as the last line of the cue before it.
+            if not vtt and current and current[-1].strip().isdecimal():
+                current.pop()
+            start, end = _seconds(*match.groups()[:4]), _seconds(*match.groups()[4:])
+            if end < start:
+                raise ValueError(f"has a subtitle that ends before it starts, at line {number}")
+            current = []
+            found.append((start, end, current))
+            fresh = False
+            continue
+        counter = not vtt and fresh and line.strip().isdecimal()
+        if not counter and (("-->" in line and (vtt or fresh)) or _ALMOST.match(line)
+                            or (not vtt and current is None)):
+            raise ValueError(f"has no valid time line where one is expected, at line {number}")
+        if current is not None:
+            current.append(line)
+        fresh = counter
+
+    cues = [Cue(text, start, end) for start, end, kept in found if (text := _plain(kept))]
+    if not cues:
+        raise ValueError("has no subtitles with text")
+    return cues
+```
+
+### api/services/positions.py
+
+```python
+"""The page or the time each chunk of a file comes from (#1108).
+
+The chunkers return text alone. Each chunk is found again in the parsed
+elements, in order, so every strategy, every part of a split file and every
+re-chunk gets positions the same way, and no chunk's text changes.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import accumulate
+from pathlib import Path
+from typing import Any
+
+# How far past the previous chunk the next one is looked for, in compared
+# characters. It is right there unless chunks in between weren't found.
+_AHEAD = 200_000
+_REPEATING = ("overlap", "language")
+
+
+class Located(str):
+    """A chunk with the position properties to store with it."""
+
+    position: dict[str, Any]
+
+
+def of(chunk: str) -> dict[str, Any]:
+    return dict(getattr(chunk, "position", {}))
+
+
+def _compared(text: str) -> str:
+    # Whitespace and full stops are all the chunkers add or remove.
+    return "".join(text.split()).replace(".", "")
+
+
+def _page(first: Any, last: Any) -> dict[str, Any]:
+    page = getattr(getattr(first, "metadata", None), "page_number", None)
+    return {} if page is None else {"page": page}
+
+
+def _time(first: Any, last: Any) -> dict[str, Any]:
+    if last.end < first.start:                  # cues out of order
+        return {"start_seconds": first.start}
+    return {"start_seconds": first.start, "end_seconds": last.end}
+
+
+_POSITIONS = {".pdf": _page, ".srt": _time, ".vtt": _time}
+
+
+def locate(path: Path, chunks: list[str], elements: list[Any] | None, settings: Any) -> list[str]:
+    """The same chunks, each with its position when the file's type has one."""
+    position = _POSITIONS.get(path.suffix.lower())
+    if position is None or not elements:
+        return chunks
+    texts = [_compared(str(element)) for element in elements]
+    text = "".join(texts)
+    starts = [0, *accumulate(len(t) for t in texts)][:-1]
+    # These two repeat up to chunk_overlap characters of the chunk before.
+    overlap = settings.chunk_overlap if settings.strategy in _REPEATING else 0
+    end = 0
+    previous = ""
+
+    def find(piece: str) -> tuple[int, int] | None:
+        nonlocal end, previous
+        needle = _compared(piece)
+        repeated = len(_compared(previous[-overlap:])) if overlap else 0
+        previous = piece
+        if not needle:
+            return None
+        # From where the repeat can start, and never a match that ends before
+        # the previous chunk did.
+        begin = text.find(needle, max(end - repeated, end - len(needle), 0),
+                          end + _AHEAD + len(needle))
+        if begin < 0:
+            return None
+        end = begin + len(needle)
+        return begin, end
+
+    located = []
+    for chunk in chunks:
+        found = [span for piece in getattr(chunk, "pieces", [chunk]) if (span := find(piece))]
+        chunk = Located(chunk)
+        chunk.position = {}
+        if found:
+            # An element with nothing to compare shares its start with the next
+            # one; bisect_right takes the one the character is in.
+            first = elements[bisect_right(starts, found[0][0]) - 1]
+            last = elements[bisect_right(starts, found[-1][1] - 1) - 1]
+            chunk.position = position(first, last)
+        located.append(chunk)
+    return located
 ```
 
 ### api/services/ingest_estimate.py
@@ -7368,7 +7804,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, parts, sources, splitter
+from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -7448,6 +7884,11 @@ def _is_jsonl(name: str) -> bool:
 
 def _skip_reason(name: str) -> str:
     """Why a file is not ingested, for the job's `skipped` list."""
+    # Ingest takes both of these; only document preparation skips them (#1108).
+    if origins.is_metadata_file(name):
+        return "upload it in an import, together with the files it describes"
+    if Path(name.lower()).suffix in subtitles.EXTENSIONS:
+        return "subtitles need no preparation; import the file as it is"
     return f"unsupported type '{Path(name.lower()).suffix or 'none'}'"
 
 
@@ -7990,6 +8431,8 @@ def _parse_file(path: Path) -> tuple[str, list[Any]]:
         elements = partition_csv(filename=str(path))
     elif ext == ".json":
         return _parse_json(path)
+    elif ext in subtitles.EXTENSIONS:
+        elements = subtitles.parse(path)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
 
@@ -8174,6 +8617,7 @@ def _process_job_sync(
     min_chunk_size: int,
     labels: dict[Path, str] | None = None,
     names: dict[Path, str] | None = None,
+    origin_of: dict[Path, dict[str, str]] | None = None,
 ) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
@@ -8188,6 +8632,8 @@ def _process_job_sync(
         for index, path in enumerate(file_paths):
             name = logical[index]
             label = (labels or {}).get(path, name)
+            # Its URL and date, from the upload's metadata file (#1108).
+            origin = (origin_of or {}).get(path)
             # The estimate's per-file progress (#614): an entry once the file's
             # first chunks exist, ended below however the file ends. Until then
             # the file counts as not chunked (#896).
@@ -8218,7 +8664,7 @@ def _process_job_sync(
                         source = name if kind == "whole" else parts.part_name(name, part_count)
                         weaviate_chunks = [
                             {
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -8226,6 +8672,8 @@ def _process_job_sync(
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
                                 "created_at": now,
+                                **origins.properties(origin),
+                                **positions.of(c),
                             }
                             for i, c in enumerate(chunks)
                         ]
@@ -8277,6 +8725,7 @@ def _process_job_sync(
                         path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
+                        origin=origin,
                     )
                 except (OSError, ValueError) as exc:
                     # Retention failing must not fail an otherwise good ingest;
@@ -8780,7 +9229,28 @@ def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
         safe_name)
 
 
-def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
+def _accepted(name: str, collector: origins.Collector | None) -> bool:
+    """Whether an uploaded file or ZIP member is a document this upload takes.
+    Subtitles only where a metadata file is too: in an import (#1108)."""
+    suffix = PurePosixPath(name).suffix.lower()
+    return (suffix in SUPPORTED_EXTENSIONS or _is_jsonl_gz(name)
+            or (collector is not None and suffix in subtitles.EXTENSIONS))
+
+
+def _collect(collector: origins.Collector, data: bytes, folder: str, label: str,
+             safe_name: str) -> None:
+    """Read one rag-metadata.json; a wrong one refuses the whole upload (#1108)."""
+    try:
+        collector.add(data, folder)
+    except ValueError as exc:
+        raise _rejected(
+            "METADATA_INVALID",
+            f"'{label}' can't be used: {exc}. Nothing was imported. Correct it and upload again.",
+            safe_name) from exc
+
+
+def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget,
+                 collector: origins.Collector | None = None) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
     Every member is read to its end first, including the ones that will be
@@ -8907,8 +9377,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} (macOS metadata (AppleDouble), not a document)")
                 continue
-            if not (PurePosixPath(logical).suffix.lower() in SUPPORTED_EXTENSIONS
-                    or _is_json_gz(basename) or _is_jsonl_gz(basename)):
+            if origins.is_metadata_file(logical) and collector is not None:
+                with z.open(member) as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                _collect(collector, data, posixpath.dirname(logical),
+                         f"{safe_name}:{member.filename}", safe_name)
+                continue
+            if origins.is_metadata_file(logical) or not (
+                    _accepted(logical, collector) or _is_json_gz(basename)):
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} ({_skip_reason(member.filename)})")
                 continue
@@ -8930,14 +9406,17 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
 
 
 async def stage_uploads(files: list[Any], tmp_dir: Path,
-                        names: list[str] | None = None) -> tuple["_Queue", list[str]]:
+                        names: list[str] | None = None,
+                        collector: origins.Collector | None = None,
+                        ) -> tuple["_Queue", list[str]]:
     """Save an upload's files under tmp_dir and queue every supported one, ZIPs
     validated and expanded (#290, #298, #28): the queue and the skipped list.
     Ingest and document preparation (#638) stage uploads the same way.
 
     `names`, when given, is each file's logical name in place of its file name
-    (#638: a prepared part keeps its folder path). The caller removes tmp_dir
-    when this raises."""
+    (#638: a prepared part keeps its folder path). `collector`, when given,
+    takes the upload's metadata files, and subtitles are queued too (#1108).
+    The caller removes tmp_dir when this raises."""
     # Files the caller sent that this build cannot parse, and inputs replaced by
     # a later one with the same name. Dropping them without a word makes a ZIP
     # of 8 files silently report 6, with nothing saying which two or why.
@@ -8967,10 +9446,18 @@ async def stage_uploads(files: list[Any], tmp_dir: Path,
 
         if safe_name.lower().endswith(".zip"):
             # Off the event loop, like the copy above (#298).
-            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget)
+            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget, collector)
             os.remove(dest)
-        elif (Path(safe_name).suffix.lower() in SUPPORTED_EXTENSIONS
-              or _is_jsonl_gz(safe_name)):
+        elif origins.is_metadata_file(safe_name) and names is None:
+            # Given names are prepared parts, documents whatever they are called.
+            if collector is None:
+                skipped.append(f"{safe_name} ({_skip_reason(safe_name)})")
+            else:
+                with dest.open("rb") as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                await asyncio.to_thread(_collect, collector, data, "", safe_name, safe_name)
+            os.remove(dest)
+        elif _accepted(safe_name, collector):
             # A directly uploaded .json.gz is still skipped (#291 scope).
             queue.add(dest, logical, logical)
         else:
@@ -9022,7 +9509,8 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     # The prefix is how the startup sweep finds a killed job's staging (#377).
     tmp_dir = Path(tempfile.mkdtemp(prefix="ingest-", dir=settings.upload_dir))
     try:
-        queue, skipped = await stage_uploads(files, tmp_dir, names)
+        collector = origins.Collector() if names is None else None
+        queue, skipped = await stage_uploads(files, tmp_dir, names, collector)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -9032,6 +9520,11 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     file_paths = [path for path, _ in queue.entries.values()]
     labels = {path: label for path, label in queue.entries.values()}
     names = {path: logical for logical, (path, _) in queue.entries.items()}
+    origin_of = {}
+    if collector is not None:
+        skipped.extend(collector.unmatched(queue.entries))
+        origin_of = {path: collector.entries[logical] for path, logical in names.items()
+                     if logical in collector.entries}
 
     if not file_paths:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -9122,6 +9615,7 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
         min_chunk_size,
         labels,
         names,
+        origin_of,
     )
     future.add_done_callback(_on_done)
 
@@ -17977,7 +18471,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -18459,6 +18953,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -18469,7 +18966,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -18477,6 +18974,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:
