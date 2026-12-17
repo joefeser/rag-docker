@@ -78416,3 +78416,307 @@ class IngestRecordTests(TempUploadCase):
 if __name__ == "__main__":
     unittest.main()
 ```
+
+
+## RD-83 optional telemetry collector assets
+
+### docker-compose.telemetry.yml
+
+```yaml
+# Explicit opt-in: -f docker-compose.yml -f docker-compose.telemetry.yml --profile telemetry
+services:
+  api:
+    environment:
+      RAG_OTEL_ENABLED: "${RAG_OTEL_ENABLED:-true}"
+      RAG_OTEL_ENDPOINT: "${RAG_OTEL_ENDPOINT:-http://otel-collector:4318}"
+      RAG_OTEL_PROTOCOL: "${RAG_OTEL_PROTOCOL:-http/protobuf}"
+      RAG_OTEL_SERVICE_NAME: "${RAG_OTEL_SERVICE_NAME:-rag-api}"
+      RAG_OTEL_SERVICE_VERSION: "${RAG_OTEL_SERVICE_VERSION:-1.4.1}"
+      RAG_OTEL_ENVIRONMENT: "${RAG_OTEL_ENVIRONMENT:-development}"
+      RAG_OTEL_TRACES: "${RAG_OTEL_TRACES:-true}"
+      RAG_OTEL_LOGS: "${RAG_OTEL_LOGS:-true}"
+      RAG_OTEL_METRICS: "${RAG_OTEL_METRICS:-true}"
+      RAG_OTEL_SAMPLE_RATIO: "${RAG_OTEL_SAMPLE_RATIO:-1}"
+      RAG_OTEL_QUEUE_SIZE: "${RAG_OTEL_QUEUE_SIZE:-256}"
+      RAG_OTEL_BATCH_SIZE: "${RAG_OTEL_BATCH_SIZE:-64}"
+      RAG_OTEL_TIMEOUT_MS: "${RAG_OTEL_TIMEOUT_MS:-1000}"
+      RAG_OTEL_INTERVAL_MS: "${RAG_OTEL_INTERVAL_MS:-5000}"
+      RAG_OTEL_SHUTDOWN_MS: "${RAG_OTEL_SHUTDOWN_MS:-3000}"
+  otel-collector:
+    profiles: [telemetry]
+    image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334
+    command: ["--config=/etc/otelcol/config.yaml"]
+    networks: [rag-internal]
+    ports: []
+    volumes:
+      - ./telemetry/collector.yaml:/etc/otelcol/config.yaml:ro
+    mem_limit: 256m
+    cpus: 0.5
+    stop_grace_period: 10s
+    read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+```
+
+### telemetry/collector.yaml
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 192
+    spike_limit_mib: 32
+  batch:
+    timeout: 1s
+    send_batch_size: 128
+    send_batch_max_size: 128
+exporters:
+  debug:
+    verbosity: basic
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+```
+
+### telemetry/image.json
+
+```json
+{
+  "image": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.166.0@sha256:5dfb40297a8da893e4e9b6b98d3ddbdd9082f73611170d6381e355e08b235334",
+  "config_ids": {
+    "arm64": "sha256:599a3aeb75b1b5728965f0a5c856b0d9cfc9b0ea50007afe672245a6c20804af",
+    "amd64": "sha256:0621ab2c7a178e7f4a44e1e5aeca562cf89e5f5e0b722ad24bebe91fe77cec78"
+  }
+}
+```
+
+### scripts/verify/telemetry_capture.py
+
+```python
+"""Disposable, private, bounded OTLP protobuf receiver; never deployed in base stack."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import threading
+import time
+from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import DecodeError
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+
+MESSAGES = {'traces': ExportTraceServiceRequest, 'metrics': ExportMetricsServiceRequest,
+            'logs': ExportLogsServiceRequest}
+MAX_BODY = 1024 * 1024
+MAX_CAPTURE = 16 * 1024 * 1024
+MAX_BATCHES = 1000
+
+
+class Capture:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.batches = []
+        self.size = self.requests = self.overflow = 0
+        self.mode = 'healthy'
+
+    def accept(self, signal, body):
+        message = MESSAGES[signal]()
+        message.ParseFromString(body)
+        data = MessageToDict(message, preserving_proto_field_name=True)
+        size = len(json.dumps(data).encode())
+        with self.lock:
+            self.requests += 1
+            if self.size + size > MAX_CAPTURE or len(self.batches) >= MAX_BATCHES:
+                self.overflow += 1
+                return False
+            self.size += size
+            self.batches.append({'signal': signal, 'data': data})
+        return True
+
+
+capture = Capture()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(3)
+
+    def reply(self, code, data=b'', content='application/x-protobuf'):
+        self.send_response(code)
+        self.send_header('Content-Type', content)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != '/snapshot':
+            self.reply(404)
+            return
+        with capture.lock:
+            data = json.dumps({'batches': capture.batches, 'requests': capture.requests,
+                               'overflow': capture.overflow, 'bytes': capture.size}).encode()
+        self.reply(200, data, 'application/json')
+
+    def do_POST(self):
+        if self.path in ('/reset', '/healthy', '/slow'):
+            with capture.lock:
+                if self.path == '/reset':
+                    capture.reset()
+                else:
+                    capture.mode = self.path[1:]
+            self.reply(200)
+            return
+        signal = self.path.removeprefix('/v1/')
+        if signal not in MESSAGES or self.headers.get('Content-Encoding', '') not in ('', 'identity'):
+            self.reply(400)
+            return
+        try:
+            size = int(self.headers.get('Content-Length', '-1'))
+            if not 0 <= size <= MAX_BODY:
+                self.reply(413)
+                return
+            body = self.rfile.read(size)
+            if len(body) != size:
+                self.reply(400)
+                return
+            if capture.mode == 'slow':
+                time.sleep(4)  # Exceeds configured collector 2s timeout, bounded handler lifetime.
+                self.reply(503)
+                return
+            self.reply(200 if capture.accept(signal, body) else 503)
+        except (ValueError, DecodeError, socket.timeout):
+            self.reply(400)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    slots = threading.BoundedSemaphore(16)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, address):
+        pass  # Never print request/body/error content.
+
+
+if __name__ == '__main__':
+    Server(('0.0.0.0', 4319), Handler).serve_forever()
+```
+
+### scripts/verify/collector.yaml
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 192
+    spike_limit_mib: 32
+  batch:
+    timeout: 1s
+    send_batch_size: 128
+    send_batch_max_size: 128
+exporters:
+  otlp_http:
+    endpoint: http://otel-capture:4319
+    compression: none
+    timeout: 2s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      queue_size: 32
+      num_consumers: 1
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 10s
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http]
+```
+
+### scripts/verify/27_telemetry.sh
+
+```bash
+#!/usr/bin/env bash
+# Optional collector acceptance (#285). Always guarded by the disposable lock.
+cd "$(dirname "$0")" && . ./lib.sh
+require_stack
+section "Optional OpenTelemetry collector"
+if [ "${RAG_VERIFY_TELEMETRY:-0}" != 1 ]; then
+  docker compose exec -T api python -c 'import os; assert os.environ.get("RAG_OTEL_ENABLED", "false") == "false"'
+  check "default running API disables telemetry" $?
+  skip "enabled collector end-to-end acceptance" "run stack.sh run --telemetry"
+else
+  if [ "$SKIP_SLOW" = 1 ]; then
+    skip "full telemetry query/job acceptance" "requires local model work; run without RAG_SKIP_SLOW"
+  else
+    python3 ./telemetry_e2e.py
+    check "collector traces, metrics, logs and outage acceptance" $?
+  fi
+fi
+summary
+```
+
