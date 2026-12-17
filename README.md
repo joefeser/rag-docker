@@ -1102,6 +1102,8 @@ replaces a changed file instead of rewriting it, so a running proxy keeps readin
 docker compose down -v
 ```
 
+This removes Docker's volumes only. Two things stay on disk and must be removed by hand: the `exports/` folder in the checkout (export packages, which can hold original documents) and the backups (by default in `~/rag-docker-backups`, or the folder you gave `scripts/backup.sh` with `--dir`).
+
 ### Local settings
 
 Put your own changes in a file named `docker-compose.override.yml`, next to `docker-compose.yml`, instead of editing `docker-compose.yml`. Git ignores the file, so an update doesn't touch it or stop on it. For example, to use port 9090:
@@ -1159,7 +1161,7 @@ Then:
 - **Data and models are separate.** The second install has its own volumes, so it downloads the models again (about 5.2 GB).
 - **Memory:** if both run at once, Docker needs enough for both models.
 - **Open them under different names:** the first at `http://localhost:8080`, the second at `http://127.0.0.1:9090`. Browsers share cookies between ports of one name, so with the same name, logging in to one logs you out of the other.
-- **Backups:** add `--prefix rag-docker-second` to `scripts/backup.sh` and `scripts/restore.sh`.
+- **Backups:** `scripts/backup.sh` and `scripts/restore.sh` find the project from `COMPOSE_PROJECT_NAME` in this install's `.env`, so they need no option. Add `--prefix rag-docker-second` only with `--yes`, which both scripts refuse without it.
 - **LAN mode:** if both use it, set another `RAG_LAN_PORT` in the second one's `.env`. LAN mode's `tls-init` service uses the api image too, so name it in a further file, `docker-compose.second-lan.local.yml`:
 
   ```yaml
