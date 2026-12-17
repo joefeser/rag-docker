@@ -26,10 +26,15 @@ starting the live or verify stack:
 bash scripts/verify/prepush.sh
 ~~~
 
-The script hashes the complete api/ Docker build context and uses the digest to
-name and label its own rag-prepush-api image. It rebuilds when any file or
-symlink in that context changes and reuses the image only when its label matches
-the checkout. The repository-wide settings test runs in that image with
+The script hashes the effective api/ Docker build context after applying
+`api/.dockerignore`, along with the Dockerfile and ignore rules that control the
+image. Changes to excluded caches such as `__pycache__/` do not rebuild the image.
+It uses the digest to name and label its own `rag-prepush-api` image, rebuilding
+when an included input changes and reusing the image only when its label matches
+the checkout. Old content-addressed images are left in place. List them with
+`docker image ls --filter=reference='rag-prepush-api:*'`; remove a particular
+stale tag with `docker image rm rag-prepush-api:old-digest`, substituting its
+exact tag from the listing. The repository-wide settings test runs in that image with
 --network none, the checkout mounted read-only at /repo, and
 RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
 discovery as failures. It then discovers and runs every
