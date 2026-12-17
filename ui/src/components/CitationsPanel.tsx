@@ -6,11 +6,12 @@ function clock(seconds: number): string {
   return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
 }
 
-// The document's date and the passage's page or time, when known (#1108).
+// The document's date, or else the day it was added, and the passage's page or time, when known (#1108).
 function origin(c: Citation): string {
   const parts: string[] = []
   if (c.transcript) parts.push('transcript')
   if (c.source_date) parts.push(c.source_date)
+  else if (c.added_at) parts.push(`added on ${new Date(c.added_at).toLocaleDateString()}`)
   if (c.page !== undefined) parts.push(`page ${c.page}`)
   if (c.start_seconds !== undefined) {
     parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))

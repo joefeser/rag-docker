@@ -1,16 +1,18 @@
-"""Where a document came from: its public URL and its own date (#1108).
+"""Where a document came from: its public URL, its own date and the date it was
+added (#1108).
 
-Both arrive in a `rag-metadata.json` uploaded beside the documents or inside a
-ZIP, a JSON object of file name to {"url": ..., "date": ...}. They are stored
-with the document's chunks and in the retained source index, and shown with a
-citation, where the URL becomes a link to the exact page or second.
+The first two arrive in a `rag-metadata.json` uploaded beside the documents or
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+the added date, the time of the document's latest upload. They are stored with the
+document's chunks and in the retained source index, and shown with a citation,
+where the URL becomes a link to the exact page or second.
 """
 from __future__ import annotations
 
 import json
 import posixpath
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import SplitResult, urlsplit, urlunsplit
@@ -21,6 +23,8 @@ MAX_URL_CHARACTERS = 2048
 _MAX_NAMED = 10
 
 _DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_ADDED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ADDED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 _MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
           ".opus", ".wav", ".flac"}
@@ -64,14 +68,30 @@ def check_date(value: Any) -> str:
     return value
 
 
+def added(moment: datetime) -> str:
+    """An upload's time as it is stored: UTC, in whole seconds."""
+    return moment.astimezone(timezone.utc).strftime(_ADDED_FORMAT)
+
+
+def check_added(value: Any) -> str:
+    """The added date, when it is a real time just as `added` writes it; ValueError otherwise."""
+    if not isinstance(value, str) or not _ADDED.fullmatch(value):
+        raise ValueError("the added date is not written YYYY-MM-DDTHH:MM:SSZ")
+    datetime.strptime(value, _ADDED_FORMAT)
+    return value
+
+
+# What a metadata file may give, then everything that is stored.
 _CHECKS = {"url": check_url, "date": check_date}
+_STORED = {**_CHECKS, "added": check_added}
+_PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
 
 
 def clean(value: Any) -> dict[str, str]:
-    """The valid parts of a stored {url, date}. The source index can come from an
-    imported package, so a value that fails is dropped instead of trusted."""
+    """The valid parts of a stored {url, date, added}. The source index can come from
+    an imported package, so a value that fails is dropped instead of trusted."""
     kept = {}
-    for key, check in _CHECKS.items():
+    for key, check in _STORED.items():
         try:
             kept[key] = check(value.get(key) if isinstance(value, dict) else None)
         except ValueError:
@@ -81,7 +101,7 @@ def clean(value: Any) -> dict[str, str]:
 
 def properties(origin: dict[str, str] | None) -> dict[str, str]:
     """An origin as the chunk properties that hold it."""
-    return {f"source_{key}": value for key, value in (origin or {}).items()}
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
 
 
 def _quoted(name: str) -> str:

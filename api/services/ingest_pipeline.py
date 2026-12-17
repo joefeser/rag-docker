@@ -852,8 +852,6 @@ def _process_job_sync(
         for index, path in enumerate(file_paths):
             name = logical[index]
             label = (labels or {}).get(path, name)
-            # Its URL and date, from the upload's metadata file (#1108).
-            origin = (origin_of or {}).get(path)
             # The estimate's per-file progress (#614): an entry once the file's
             # first chunks exist, ended below however the file ends. Until then
             # the file counts as not chunked (#896).
@@ -867,6 +865,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each

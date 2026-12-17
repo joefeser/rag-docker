@@ -49,6 +49,10 @@ CITATION_PROPERTIES = [
     # Text, because it can be a year, a year and month, or a full date.
     Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
              index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
     Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
     Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
              skip_vectorization=True),

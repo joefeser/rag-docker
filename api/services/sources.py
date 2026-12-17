@@ -187,8 +187,8 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
 
 
 def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
-    """Set or remove the URL and date of one of a digest's names (#1108), in the
-    optional `origins`. Returns whether the entry changed."""
+    """Set or remove the URL, date and added date of one of a digest's names
+    (#1108), in the optional `origins`. Returns whether the entry changed."""
     origins = entry.get("origins")
     origins = dict(origins) if isinstance(origins, dict) else {}
     before = origins.pop(filename, None)
@@ -203,7 +203,7 @@ def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bo
 
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Its URL and date go too, keep's included: they
+    with no names from the index. Its URL and dates go too, keep's included: they
     are those of its latest upload (#1108). Returns whether the index changed and
     the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
@@ -304,8 +304,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
 
-    `origin` is the file's {url, date} from the upload's metadata file (#1108),
-    kept in the index under this filename for a re-chunk.
+    `origin` is the file's {url, date} from the upload's metadata file and its
+    added date (#1108), kept in the index under this filename for a re-chunk.
+    When the digest already has the name, the release is saved with it.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -342,6 +343,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
         index = load_index(collection)
         if replace:
             changed, orphans = _release(index, filename, keep=digest)
+            kept = index["documents"].get(digest)
+            if kept and filename in kept["filenames"] and _set_origin(kept, filename, origin):
+                changed = True
             if changed:
                 _save_release(collection, index, filename)
                 _drop_blobs(collection, orphans)

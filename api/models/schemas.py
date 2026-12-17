@@ -594,6 +594,7 @@ class Citation(BaseModel):
     excerpt: str
     # Where the passage comes from (#1108); each is left out when it isn't known.
     source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
     page: Optional[int] = None  # a PDF's, from 1
     start_seconds: Optional[float] = None  # a subtitle file's times
     end_seconds: Optional[float] = None

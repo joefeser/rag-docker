@@ -118,13 +118,16 @@ def _is_time(value: Any) -> bool:
 
 
 def _citation_origin(chunk: dict) -> dict[str, Any]:
-    """What is known of where a chunk comes from (#1108): its document's date, its
-    page or times, and a link. Stored values can come from an imported package,
-    so one that isn't usable is left out."""
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
     found: dict[str, Any] = {}
-    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date")})
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
     if "date" in stored:
         found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
     page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
     if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
         found["page"] = page

@@ -299,7 +299,7 @@ export interface SaveRetrievalConfigBody {
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
   // Where the passage comes from (#1108); each is absent when it isn't known.
-  source_date?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
 export interface QueryResult {
   answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
