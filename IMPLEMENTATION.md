@@ -33168,7 +33168,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
-| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `27_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -33924,7 +33924,7 @@ bash scripts/verify/stack.sh run --telemetry
 bash scripts/verify/stack.sh run --telemetry 15
 ```
 
-Run these serially. The default run's registered `15_telemetry` suite verifies
+Run these serially. The default run's registered `27_telemetry` suite verifies
 the API is disabled and explicitly reports enabled capture as unexercised.
 The enabled full run uses trusted overlays, the pinned private Collector and a
 bounded private protobuf receiver using the API image. Only the proxy publishes
@@ -34042,11 +34042,12 @@ if [ "$code" != "200" ]; then
   exit 2
 fi
 
-ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 15_telemetry 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama)
+ALL=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 06_ui 07_settings 17_auth 18_lan 19_audit 20_offline_model 21_prepare 22_ui_ingest 23_llm_split 24_query_only 25_weaviate_upgrade 26_external_ollama 27_telemetry)
 # The suites that make real model calls (#119): the LLM pre-check below runs
-# only when one of them is selected. 15_telemetry calls the model only with
-# RAG_VERIFY_TELEMETRY=1.
-LLM_SUITES=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 15_telemetry 21_prepare 22_ui_ingest 23_llm_split 24_query_only 26_external_ollama)
+# only when one of them is selected. 27_telemetry calls the model only with
+# RAG_VERIFY_TELEMETRY=1, so it counts only then (#1100).
+LLM_SUITES=(01_infrastructure 02_ingest 03_query 04_goldstandard 05_transfer 21_prepare 22_ui_ingest 23_llm_split 24_query_only 26_external_ollama)
+[ "${RAG_VERIFY_TELEMETRY:-0}" = 1 ] && LLM_SUITES+=(27_telemetry)
 if [ "$#" -gt 0 ]; then
   SUITES=()
   for want in "$@"; do
@@ -72373,8 +72374,9 @@ TIMEOUT_S = 120
 MAX_CHARS = 600
 MAX_LINES = 3
 # Pieces of a prompt template that a degraded runner echoes (#119: "### Instruction",
-# "# Solution"), or a special token such as <|end|>.
-TEMPLATE = re.compile(r"^\s*#|<\|[^|\n]*\|>", re.M)
+# "# Solution"), or a special token such as <|end|>. Any other "#" heading is
+# ordinary Markdown (#1100).
+TEMPLATE = re.compile(r"^\s*#+\s*(Instruction|Solution|Response|Input)\b|<\|[^|\n]*\|>", re.M)
 KEYWORD = re.compile(r"\bmanagers?\b", re.I)
 
 try:
@@ -76533,7 +76535,7 @@ operator setup, offline identity verification and bounds are in
 config/layer hashes and sanitizes image archives before optional offline loading.
 The default Compose file and five-image path do not enable telemetry.
 
-`15_telemetry` is explicitly registered in the verification dispatcher. Enabled
+`27_telemetry` is explicitly registered in the verification dispatcher. Enabled
 acceptance requires `stack.sh run --telemetry`, whose trusted overlay adds a
 bounded protobuf capture service using the existing API image. Configuration
 checks, focused synthetic tests and real disposable API/collector acceptance are
