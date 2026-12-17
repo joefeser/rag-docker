@@ -773,7 +773,9 @@ collection is created and before its first chunk, for the staging copy as for th
 target, bound to its name; with no file in the package, any left under that name are
 removed at the same point. So neither ever answers from the package's chunks without
 the package's rules or with an older collection's. Nothing is saved or removed when
-the create fails, and a failed build removes them with the collection it built.
+the create fails, and a failed build removes them with the collection it built. A
+completed import's `notes` say that the package brought answer settings, with the
+target's name and never their text (#1158).
 
 Check 4a runs before bundled-model installation, collection creation/deletion,
 or restoring any sidecar. All sessions MUST be preflighted together, including
@@ -1351,7 +1353,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E48 | Re-embedding from stored chunk text and reindexing read and copy the collection a page at a time; a reindex verifies every copy against a disk-backed fingerprint snapshot of the original, removed after the job (#583), by `reindex_cases.py`'s `test_reindex_copies_stream_without_holding_the_collection`, `test_reembed_reads_stored_chunks_lazily_on_every_pass` and `test_record_snapshot_is_removed_after_success_and_failure` |
 | E50 | Two exports of the same chunks, read with their keys and their `properties` keys in different orders, write byte-identical `chunks.jsonl` files whose lines have sorted keys at every level, and get the same `<id8>` (§4.5, #863), by `test_export_encryption.py`'s `SortedChunkKeys` |
 | E51 | Each bundled model has its own `models/<name>/<tag>/` folder, and a name with no tag is bundled and installed as `latest`: two tags of one name (an embedding model `foo:a` and an answer LLM `foo:b`) are both bundled and each installed as itself; a folder serves only the name and tag it holds, so an answer LLM `bar:y` gets the "absent, not bundled" note from a package that bundles `bar:x`, and an embedding model `foo:b` fails `EMBEDDING_MODEL_MISSING` from one that bundles only `foo:a`, with neither tag installed. A `models/<name>/` folder from before #487 holds the one tag of that name the package manifest names, a folder named without a tag included, and counts as not bundled when the manifest names two tags of it (#487), by `test_retrieval_import.py` (`ModelTagFolderTests`) |
-| E55 | A collection's answer settings round-trip: an export holds `answer_config.json` only when some are saved, an import saves them for its target (the renamed one with `rename`) before the first chunk, and a package without them leaves the target with none; settings the API wouldn't save are refused `PACKAGE_CORRUPT`, naming the file, before live mutation in all conflict modes, and saved ones that can't be used fail the export (#1106), by `test_answer_config.py` |
+| E55 | A collection's answer settings round-trip: an export holds `answer_config.json` only when some are saved, an import saves them for its target (the renamed one with `rename`) before the first chunk, and a package without them leaves the target with none; the completed job's `notes` say when the package brought some, without their text (#1158); settings the API wouldn't save are refused `PACKAGE_CORRUPT`, naming the file, before live mutation in all conflict modes, and saved ones that can't be used fail the export (#1106), by `test_answer_config.py` |
 
 ---
 

@@ -1515,8 +1515,8 @@ collection only. Developer role and above. With nothing saved, every setting is 
 ```
 
 **Response 409** `ANSWER_SETTINGS_INVALID` when settings are saved but can't be used: a file
-that can't be read, isn't a regular file or JSON, breaks a rule below, or names another
-collection. Unlike the retrieval settings, they never fall back to the defaults: the
+that can't be looked up or read, isn't a regular file or JSON, breaks a rule below, or names
+another collection. Only a lookup that finds no such file means nothing is saved (#1158). Unlike the retrieval settings, they never fall back to the defaults: the
 collection would then answer without its rules. `POST /query` refuses the same way, an
 export and a rebuild fail, and saving the settings again repairs it.
 
@@ -1558,7 +1558,8 @@ They stay with their collection, and only with it:
   name by an earlier collection.
 - An export carries them as `answer_config.json`, and an import saves them for the
   collection it creates before that collection's first chunk
-  (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d).
+  (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d). The completed job's `notes` say that
+  the package brought some, never their text (#1158).
 - A rebuild (`/tune`) keeps them. Its temporary copy, and a recovery copy a failed import or
   rebuild leaves, answer by the same rules.
 
@@ -2885,7 +2886,9 @@ returns with `is_default: false`. Rules and order: `RAG_EXPORT_SPECIFICATIONS.md
 
 A package's answer settings (`answer_config.json`, optional) are checked at the same point:
 anything `POST /answer/config` would refuse fails the job `PACKAGE_CORRUPT`, `Invalid answer
-settings.`, with `error_detail` `{"file": "answer_config.json"}` (#1106, check 4d).
+settings.`, with `error_detail` `{"file": "answer_config.json"}` (#1106, check 4d). When a package
+brought valid ones, the completed job's `notes` say so and name the route that returns them,
+without their text (#1158).
 
 ---
 
@@ -3514,7 +3517,7 @@ Question: {original_question}
 
 **System:**
 ```
-You are a precise technical assistant. Answer the user's question using only the provided context. Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) based on how directly the context addresses the question. If the context is insufficient, state this explicitly.
+You are a precise technical assistant. Answer the user's question using only the provided context. Include relevant technical details. If the context is insufficient, state this explicitly.
 ```
 
 **User:**
@@ -3529,7 +3532,7 @@ Context:
 Question: {original_question}
 ```
 
-Each retrieved chunk is numbered sequentially. The engineer format includes source metadata per chunk to support confidence reasoning. Both formats pass the original (unrewritten) question to the synthesis step.
+Each retrieved chunk is numbered sequentially. The engineer format includes each chunk's source file and chunk index. Both formats pass the original (unrewritten) question to the synthesis step.
 
 #### 6.3.1 A collection's answer settings (#1106)
 
@@ -3561,6 +3564,9 @@ With a scope and no `out_of_scope_reply`, its last sentence is "Say that the que
 answer." instead. `temperature`, when set, is sent in the answer request's `options` beside `num_ctx`; otherwise the
 request carries none. The reformulation request (6.1) never changes. The model follows these instructions as it does
 any prompt: the API doesn't check the answer against them.
+
+The system message, the passages and the question share `OLLAMA_NUM_CTX`. The API doesn't count their tokens: when they
+don't fit, the model server cuts the prompt without an error, and what it cuts can be these settings (#1158).
 
 ### 6.4 Gold Standard Generation Prompt
 
@@ -3724,7 +3730,7 @@ Developer also Data and Tune, an Engineer also Admin.
 - Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575). When the list loads and is empty, because the account can use no collection, the page says "No collections yet: import documents, or ask an AI Engineer for access."; it says nothing of the kind while the list is loading or after it failed (#1128).
 - Question text input (multi-line, submit via "Ask" button or Ctrl+Enter; plain Enter inserts a newline).
 - Citations toggle (checkbox, off by default, labeled "Show source citations").
-- Answer display area (markdown-rendered).
+- Answer display area (markdown-rendered). An image in the answer is not loaded, from this site or another: its description (alt text) is shown in its place (#1158).
 - Citation list (shown below answer when toggle is on): source file, chunk index, relevance score (higher is better, 3 decimals; `n/a` when the API returns `null`, #376), excerpt.
 - Latency display (small, below answer): `Retrieved in Xms · Generated in Xms`.
 - Retrieval mode selector — visible to Engineer and Developer roles only. Hidden for End User. Read-only: it displays the mode saved for the selected collection, which is changed on the Retrieval Config page. The settings are fetched from `GET /retrieval/config/{collection}` whenever the selected collection changes; if nothing is saved for that collection the API returns the defaults (`hnsw`, `top_k: 5`).
@@ -4521,10 +4527,16 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_settings_persistence.py` controls worker contention and first-save directory creation with events, observes each publication and unique temporary path, and injects serialization, creation, partial-write, close and replacement failures for both services. Suite 07 registers these controlled tests (including failed import publication), host-side `ImplementationTests`, and 15 rounds of 12 concurrent live saves per ingest/retrieval route; each round checks that the persisted config is one complete acknowledged response. Full-stack verification is recorded separately.*
 - [x] A collection's answer settings (rules, scope, set replies, hand-off topics, temperature) reach the answer request of that collection only, also with questions asked at the same time; a collection with none gets the same prompts and request as before, in both formats (#1106).
       *Evidence: `scripts/tests/test_answer_config.py` (`PromptTests`, `IsolationTests`), on the host and registered in suite 07: it compares the request bodies sent to Ollama.*
+- [x] The engineer format asks the model for no confidence label, with or without a collection's answer settings; its other instructions are unchanged (#1132).
+      *Evidence: `test_answer_config.py` (`PromptTests`), on the request body sent to Ollama.*
 - [x] `GET /answer/config/{collection}` and `POST /answer/config` need the Developer role and access to the collection, a save is refused in query-only mode and audited without its text, invalid input is refused 422 without repeating it, and saved settings that can't be used answer `409 ANSWER_SETTINGS_INVALID` on them and on `POST /query`, with no model called, until they are saved again (#1106).
       *Evidence: `test_answer_config.py` (`ValidationTests`, `RouteTests`, `DamagedFileTests`), `test_collection_access.py`, `test_query_only.py` and `test_auth_enforcement.py`.*
+- [x] A failed lookup of the settings file (a permission or disk error) is not read as "nothing saved": reading them and `POST /query` answer `409 ANSWER_SETTINGS_INVALID` with no model called, a create of that name fails before anything is created, and a collection delete and the cleanup of a failed import still do the rest of their work (#1158).
+      *Evidence: `test_answer_config.py` (`StorageTests`, `DamagedFileTests`, `DeleteAndCreateTests`, `ImportTests`), with `os.lstat` made to raise `PermissionError`.*
 - [x] Delete, create, export, import in each conflict mode and rebuild keep answer settings with their own collection: an import's target has its package's settings, or none, before its first chunk; a bad `answer_config.json` fails `PACKAGE_CORRUPT` before any change; settings that can't be used stop an export and a rebuild with the collection unchanged (#1106).
       *Evidence: `test_answer_config.py` (`DeleteAndCreateTests`, `ExportTests`, `ImportTests`, `RebuildTests`) and `test_batch_recovery.py`.*
+- [x] A completed import whose package brought answer settings says so in its `notes`, with the final collection name and without their text; one that brought none has no such note (#1158).
+      *Evidence: `test_answer_config.py` (`ImportTests`), for a new, a renamed and a replaced target.*
 - [x] An import whose `ingest_config.json` is invalid JSON, not an object, or has a wrong type or invalid value fails `PACKAGE_CORRUPT` naming the file, in every conflict mode, before any live change; the existing collection's ingest settings are unchanged. After an import with valid ingest settings, `GET /ingest/config/{collection}` returns them for the imported collection, a `chunk_size`/`min_chunk_size` from before the bounds unchanged (#510).
       *`test_retrieval_import.py` (`IngestImportTests`, run by `05_transfer.sh`) imports digest-valid packages with each refusal in abort, rename and replace mode with every live operation mocked and asserted unused, and reads valid imports back through the GET route. The refusal and numeric-string cases fail on the code before #510.*
 - [x] `chunk_size` is bounded to 50–6000 and `min_chunk_size` to 0–6000 wherever chunk settings are saved or used; a saved configuration from before the bounds is still returned and exported unchanged, and must be within them to be saved again or used for tuning (#53).
@@ -5042,6 +5054,10 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       the list with an empty one (the message shows, not as an alert or in the error colour),
       holds it and then releases two collections (no message before or after), and fails it
       until **Retry** loads an empty one (the alert alone, then the message alone).*
+- [x] The Q&A page loads no image from an answer and shows its description instead (#1158).
+      *Evidence: `scripts/verify/browser/qa_page.js` (suite 06, through `ui_criteria.js`) gives an
+      answer with two images at another site, one with the question in its address, and checks
+      every request the page makes. On the code before #1158 the browser asks that site for both.*
 - [x] Logging in through the login page opens `/qa` as the account's role; the session is an HttpOnly, `SameSite=Strict` cookie that page scripts can't read, nothing about the user is kept in browser storage, the session persists across navigation and reloads, and Log out ends it at the API and returns to the login page (#25).
       *Evidence: `scripts/verify/browser/ui_criteria.js` (suite 06) logs in with the harness's engineer through the form against the real API, and checks the cookie, storage, navigation and logout (chosen from the account menu).*
 - [x] Login page, setup-required page, forced and voluntary password change, the API's messages for a failed or throttled login, and the return to the login or password page on `401 AUTH_REQUIRED` or `403 PASSWORD_CHANGE_REQUIRED` (#25).

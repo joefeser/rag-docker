@@ -2651,8 +2651,8 @@ AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0
 
 
 class SaveAnswerConfigBody(BaseModel):
-    """How one collection's questions are answered. Every setting is optional,
-    and one left out changes nothing."""
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
     # An error about these settings never repeats their text.
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -4153,12 +4153,14 @@ One file per collection, beside ingest_configs and retrieval_configs. Unlike
 theirs, a saved file that can't be used is never read as "nothing saved": the
 collection would then answer without the rules its owner gave it. load() raises
 InvalidAnswerSettings, and the callers refuse the question, the export or the
-re-index until the settings are saved again.
+re-index until the settings are saved again. A file that can't even be looked up
+is treated the same way: only "no such file" means nothing is saved (#1158).
 
 The settings are text their owner wrote, so no log line and no error repeats it.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -4189,7 +4191,8 @@ _FOLDER = "answer_configs"
 
 
 class InvalidAnswerSettings(Exception):
-    """A collection's saved answer settings exist but can't be used.
+    """A collection's saved answer settings exist but can't be used, or can't be
+    looked up.
 
     `problems` names the fields at fault, never their text.
     """
@@ -4257,14 +4260,14 @@ def _read(path: Path, collection: str) -> dict:
 def load(collection: str) -> dict | None:
     """The saved settings, or None when the collection has none.
 
-    Raises InvalidAnswerSettings when a file is there but can't be used.
+    Raises InvalidAnswerSettings when a file is there but can't be used, or when
+    it can't be told whether one is there.
     """
     collection = canonical(collection)
-    path = _path(collection)
-    if not os.path.lexists(path):
+    if not exists(collection):
         return None
     try:
-        return _read(path, collection)
+        return _read(_path(collection), collection)
     except ValueError as exc:
         problems = problems_of(exc)
     log.warning("Invalid answer settings for %r: %s", collection, problems)
@@ -4286,10 +4289,11 @@ def save(config: dict) -> None:
 
 
 def delete(collection: str) -> None:
-    """Remove the collection's settings, if any. An error removing them is raised."""
-    path = _path(collection)
-    if not os.path.lexists(path):
+    """Remove the collection's settings, if any. An error removing them is raised,
+    and InvalidAnswerSettings when it can't be told whether there are any."""
+    if not exists(collection):
         return
+    path = _path(collection)
     path.unlink(missing_ok=True)
     try:
         _sync_folder(path.parent)
@@ -4298,8 +4302,23 @@ def delete(collection: str) -> None:
 
 
 def exists(collection: str) -> bool:
-    """Whether a settings file is there, usable or not."""
-    return os.path.lexists(_path(collection))
+    """Whether a settings file is there, usable or not.
+
+    Raises InvalidAnswerSettings when the lookup fails: os.path.lexists would
+    call that "not there", and the collection would answer without its rules (#1158).
+    """
+    collection = canonical(collection)
+    try:
+        os.lstat(_path(collection))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return False    # no file of this name can exist, so none was saved
+        problems = f"the settings file can't be looked up ({type(exc).__name__})"
+        log.warning("Invalid answer settings for %r: %s", collection, problems)
+        raise InvalidAnswerSettings(collection, problems) from exc
+    return True
 ```
 
 ### api/services/batch_write.py
@@ -5153,7 +5172,7 @@ def _delete_collection_sync(name: str) -> int:
     # create or import of the name, so the rest of the delete goes on.
     try:
         answer_config.delete(canonical_name)
-    except OSError:
+    except (OSError, answer_config.InvalidAnswerSettings):
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
@@ -11110,8 +11129,7 @@ SYNTHESIS_END_USER_SYSTEM = (
 
 SYNTHESIS_ENGINEER_SYSTEM = (
     "You are a precise technical assistant. Answer the user's question using only the provided context. "
-    "Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) "
-    "based on how directly the context addresses the question. "
+    "Include relevant technical details. "
     "If the context is insufficient, state this explicitly."
 )
 
@@ -17034,7 +17052,7 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
                                {"collection": target, "cleanup_pending": True}) from original
         try:
             answer_config.delete(target)
-        except OSError:
+        except (OSError, answer_config.InvalidAnswerSettings):
             # The next create or import of the name clears them.
             _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
@@ -17148,7 +17166,7 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
-        _read_answer_config(pkg, original)                          # _build saves them
+        brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -17227,6 +17245,10 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if brought_answers:
+                # Their text is never in a note: it is the owner's (#1158).
+                notes.append("the package brought answer settings, which now apply to every answer "
+                             f"from '{target}'; check them with GET /api/answer/config/{target}")
 
             if staged and temp_collection:
                 try:
@@ -27879,11 +27901,15 @@ export default function ChangePasswordPage({ forced = false }: { forced?: boolea
 
 ```typescript
 import { useState, useEffect, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import { api, CollectionInfo, Citation } from '../api/client'
 import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
+
+// An answer loads no image: the model can be told to write one, and its address
+// could carry the question to another site (#1158). Its description is shown.
+const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
 
 export default function QAPage() {
   const { role } = useRole()
@@ -28025,7 +28051,7 @@ export default function QAPage() {
       {answer && (
         <div className="bg-white border rounded p-4">
           <div className="prose prose-sm max-w-none">
-            <ReactMarkdown>{answer}</ReactMarkdown>
+            <ReactMarkdown components={NO_IMAGES}>{answer}</ReactMarkdown>
           </div>
           {latency && (
             <p className="text-xs text-gray-400 mt-3">
@@ -33249,7 +33275,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
-| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -33522,6 +33548,10 @@ Three more cases cover an account that can use no collection (#1128): an empty l
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
 message is not shown while the list is loading or once it has collections; and a failed list
 shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+One more checks that an answer loads no image (#1158): with two images at another site in the
+answer, the browser sends that site no request, and the page shows the image's description and
+the rest of the answer. It fails on the code before #1158.
 
 Like the other modules, it runs on its own against a UI with no backend:
 
@@ -47855,8 +47885,8 @@ from services import audit, exporter, goldstandard, importer, ingest_pipeline, r
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
-SECRET, OPEN = "Secret", "Open1"
-STAGING = SECRET + "__tuning_" + "0" * 32
+PRIVATE_COLLECTION, OPEN = "Secret", "Open1"
+STAGING = PRIVATE_COLLECTION + "__tuning_" + "0" * 32
 NESTED = STAGING + "__tuning_" + "2" * 32         # a rebuild of the kept copy (#792)
 
 
@@ -47866,9 +47896,9 @@ def _no_weaviate():
 
 class AccessTestCase(unittest.TestCase):
     """A fresh store, upload and audit folder; people of each role, a
-    Developer service principal with a key; Weaviate holding OPEN, SECRET and
-    a staging copy of SECRET; SECRET restricted to `dev` and the principal, and
-    the copy given SECRET's access when it was made."""
+    Developer service principal with a key; Weaviate holding OPEN, PRIVATE_COLLECTION and
+    a staging copy of PRIVATE_COLLECTION; PRIVATE_COLLECTION restricted to `dev` and the principal, and
+    the copy given PRIVATE_COLLECTION's access when it was made."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -47880,7 +47910,7 @@ class AccessTestCase(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
         (self.root / "uploads").mkdir()
-        self.collections = {OPEN, SECRET, STAGING}
+        self.collections = {OPEN, PRIVATE_COLLECTION, STAGING}
 
         async def exists(name):
             return name[:1].upper() + name[1:] in self.collections
@@ -47904,10 +47934,11 @@ class AccessTestCase(unittest.TestCase):
         self.key2 = store.issue_key("svc2")[1]
         self.client = TestClient(app, raise_server_exceptions=False)
         self.addCleanup(self.client.close)
-        status = self.put(SECRET, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
+        status = self.put(
+            PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
         self.assertEqual(status, 200)
-        # The staging copy got SECRET's access when it was made (collection_recovery.begin).
-        store.copy_collection_access(SECRET, STAGING)
+        # The staging copy got PRIVATE_COLLECTION's access when it was made (collection_recovery.begin).
+        store.copy_collection_access(PRIVATE_COLLECTION, STAGING)
 
     def as_(self, who):
         if who in ("svc", "svc2"):
@@ -47939,7 +47970,7 @@ class StoreTests(AccessTestCase):
                            "PRAGMA user_version = 3;")
         conn.close()
         store._ready.clear()
-        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", SECRET))
+        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))
         version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
         self.assertEqual(version, 5)
         self.assertEqual(store.list_groups(), [])
@@ -47947,51 +47978,51 @@ class StoreTests(AccessTestCase):
 
     def test_the_rule(self):
         dev, user = store.get_user("dev"), store.get_user("user")
-        self.assertTrue(store.has_access(dev.id, "developer", SECRET))
+        self.assertTrue(store.has_access(dev.id, "developer", PRIVATE_COLLECTION))
         self.assertTrue(store.has_access(dev.id, "developer", "secret"))          # canonical name
-        self.assertFalse(store.has_access(user.id, "end_user", SECRET))
-        self.assertTrue(store.has_access(user.id, "engineer", SECRET))            # Engineers reach everything
+        self.assertFalse(store.has_access(user.id, "end_user", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(user.id, "engineer", PRIVATE_COLLECTION))            # Engineers reach everything
         self.assertTrue(store.has_access(user.id, "end_user", OPEN))
 
     def test_grants_survive_disable_and_a_demoted_engineer_is_bound(self):
         store.set_enabled("dev", False)
         store.set_enabled("dev", True)
-        self.assertEqual(store.collection_access(SECRET).users, ("dev",))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).users, ("dev",))
         eng = store.get_user("eng")
-        self.assertTrue(store.has_access(eng.id, "engineer", SECRET))
-        self.assertFalse(store.has_access(eng.id, "developer", SECRET))           # once demoted
+        self.assertTrue(store.has_access(eng.id, "engineer", PRIVATE_COLLECTION))
+        self.assertFalse(store.has_access(eng.id, "developer", PRIVATE_COLLECTION))           # once demoted
 
     def test_no_store_means_nothing_to_copy_or_drop(self):
         empty = self.root / "empty-auth"
         with patch.object(settings, "auth_dir", str(empty)):
-            self.assertEqual(store.copy_collection_access(SECRET, STAGING),
+            self.assertEqual(store.copy_collection_access(PRIVATE_COLLECTION, STAGING),
                              (store.CollectionAccess(False), store.CollectionAccess(False)))
-            store.drop_collection_access(SECRET)
+            store.drop_collection_access(PRIVATE_COLLECTION)
             self.assertFalse((empty / "auth.db").exists())
 
     def test_copy_and_drop(self):
-        store.copy_collection_access(SECRET, "Copy")
-        self.assertEqual(store.collection_access("Copy"), store.collection_access(SECRET))
+        store.copy_collection_access(PRIVATE_COLLECTION, "Copy")
+        self.assertEqual(store.collection_access("Copy"), store.collection_access(PRIVATE_COLLECTION))
         store.copy_collection_access(OPEN, "Copy")
         self.assertFalse(store.collection_access("Copy").restricted)
-        store.drop_collection_access(SECRET)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        store.drop_collection_access(PRIVATE_COLLECTION)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class ListingTests(AccessTestCase):
     def test_the_list_holds_only_usable_collections(self):
         self.assertEqual(self.names("user"), [OPEN])
         self.assertEqual(self.names("dev2"), [OPEN])
-        self.assertEqual(self.names("dev"), [OPEN, SECRET, STAGING])              # a staging copy has its target's access
-        self.assertEqual(self.names("svc"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("dev"), [OPEN, PRIVATE_COLLECTION, STAGING])  # a staging copy has its target's access
+        self.assertEqual(self.names("svc"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertEqual(self.names("svc2"), [OPEN])
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertFalse(self.records("collection.access.refused"))               # a filtered list is no refusal
 
     def test_a_change_applies_to_the_next_request(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         # The copy keeps its own state, which still restricts it (CopyTests, #788).
-        self.assertEqual(self.names("user"), [OPEN, SECRET])
+        self.assertEqual(self.names("user"), [OPEN, PRIVATE_COLLECTION])
 
 
 class CreateDeleteTests(AccessTestCase):
@@ -48019,31 +48050,32 @@ class CreateDeleteTests(AccessTestCase):
             self.collections.discard(name)
             return 1
         with patch.object(wc, "delete_collection_when_idle", delete):
-            answer = self.client.delete(f"/collections/{SECRET}?confirm=true", headers=self.as_("eng"))
+            answer = self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true", headers=self.as_("eng"))
         self.assertEqual(answer.status_code, 200, answer.text)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class AccessRouteTests(AccessTestCase):
     def test_engineers_in_a_session_only(self):
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("dev")).status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("dev")).status_code, 403)
         store.create_principal("boss", "engineer")
         key = store.issue_key("boss")[1]
-        answer = self.client.get(f"/collections/{SECRET}/access", headers={"Authorization": "Bearer " + key})
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers={"Authorization": "Bearer " + key})
         self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (403, "KEY_NOT_ALLOWED"))
 
     def test_read_and_set(self):
-        answer = self.client.get(f"/collections/{SECRET.lower()}/access", headers=self.as_("eng"))
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION.lower()}/access", headers=self.as_("eng"))
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": ["svc"],
                                          "groups": []})
         self.assertEqual(self.client.get(f"/collections/{OPEN}/access", headers=self.as_("eng")).json(),
                          {"restricted": False, "users": [], "service_principals": [], "groups": []})
         self.refused(self.client.get("/collections/Nowhere/access", headers=self.as_("eng")))
-        answer = self.put(SECRET, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev2", "user"], "service_principals": [],
                                          "groups": []})
         item = self.records("collection.access")[-1]
-        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", SECRET, "success"))
+        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", PRIVATE_COLLECTION, "success"))
         self.assertEqual(item["details"]["added"], {"users": ["dev2", "user"], "service_principals": [], "groups": []})
         self.assertEqual(item["details"]["removed"], {"users": ["dev"], "service_principals": ["svc"], "groups": []})
         self.assertEqual((item["details"]["restricted_before"], item["details"]["restricted_after"]), (True, True))
@@ -48053,15 +48085,15 @@ class AccessRouteTests(AccessTestCase):
                      {"restricted": True, "users": ["svc"]}, {"restricted": True, "service_principals": ["dev"]},
                      {"restricted": True, "extra": 1}, {}):
             with self.subTest(body=body):
-                answer = self.put(SECRET, body)
+                answer = self.put(PRIVATE_COLLECTION, body)
                 self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.refused(self.put("Nowhere", {"restricted": False}))
 
     def test_an_empty_grant_set_leaves_engineers_only(self):
-        self.put(SECRET, {"restricted": True})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
         self.assertEqual(self.names("dev"), [OPEN])                        # the copy follows its target (#788)
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
 
 
 class RefusalTests(AccessTestCase):
@@ -48072,7 +48104,7 @@ class RefusalTests(AccessTestCase):
         raise rag_pipeline.ServiceUnavailable("Ollama")
 
     def test_query(self):
-        body = {"question": "What?", "collection": SECRET}
+        body = {"question": "What?", "collection": PRIVATE_COLLECTION}
         with patch.object(rag_pipeline, "run_query", self.unavailable):
             self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
             self.assertEqual(self.client.post("/query", json=body, headers=self.as_("dev")).status_code, 503)
@@ -48080,23 +48112,24 @@ class RefusalTests(AccessTestCase):
             self.refused(self.client.post("/query", json=body, headers=self.as_("svc2")))
             self.refused(self.client.post("/query", json={**body, "collection": STAGING}, headers=self.as_("user")))
         item = [r for r in self.records("query") if r["actor"] == "user"][0]
-        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, SECRET))
+        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, PRIVATE_COLLECTION))
         self.assertEqual(item["details"]["reason"], "collection_access")
         self.assertEqual(item["details"]["code"], "COLLECTION_NOT_FOUND")
 
     def test_settings_routes(self):
-        for path in (f"/retrieval/config/{SECRET}", f"/ingest/config/{SECRET}", f"/answer/config/{SECRET}"):
+        for path in (f"/retrieval/config/{PRIVATE_COLLECTION}", f"/ingest/config/{PRIVATE_COLLECTION}",
+                     f"/answer/config/{PRIVATE_COLLECTION}"):
             with self.subTest(path=path):
                 who = "user" if path.startswith("/retrieval") else "dev2"
                 self.refused(self.client.get(path, headers=self.as_(who)))
                 self.assertEqual(self.client.get(path, headers=self.as_("dev")).status_code, 200)
                 item = self.records("collection.access.refused")[-1]
                 self.assertEqual((item["actor"], item["collection"], item["status_code"], item["result"]),
-                                 (who, SECRET, 404, "refused"))
-                self.assertEqual(item["details"]["route"], "GET " + path.replace(SECRET, "{collection}"))
-        saves = (("/retrieval/config", {"collection": SECRET, "top_k": 4}),
-                 ("/answer/config", {"collection": SECRET, "rules": "Be brief."}),
-                 ("/ingest/config", {"collection": SECRET, "chunking_strategy": "fixed", "chunk_size": 300,
+                                 (who, PRIVATE_COLLECTION, 404, "refused"))
+                self.assertEqual(item["details"]["route"], "GET " + path.replace(PRIVATE_COLLECTION, "{collection}"))
+        saves = (("/retrieval/config", {"collection": PRIVATE_COLLECTION, "top_k": 4}),
+                 ("/answer/config", {"collection": PRIVATE_COLLECTION, "rules": "Be brief."}),
+                 ("/ingest/config", {"collection": PRIVATE_COLLECTION, "chunking_strategy": "fixed", "chunk_size": 300,
                                      "chunk_overlap": 0, "min_chunk_size": 50}))
         for path, body in saves:
             with self.subTest(path=path):
@@ -48120,20 +48153,22 @@ class RefusalTests(AccessTestCase):
 
     def test_developer_routes(self):
         dev2 = self.as_("dev2")
-        self.refused(self.client.post("/export", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.post("/goldstandard/generate", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.get(f"/tune/{SECRET}", headers=dev2))
+        self.refused(self.client.post("/export", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.post("/goldstandard/generate", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.get(f"/tune/{PRIVATE_COLLECTION}", headers=dev2))
         files = {"files": ("a.txt", b"text", "text/plain")}
-        self.refused(self.client.post("/ingest/upload", data={"collection": SECRET}, files=files, headers=dev2))
+        self.refused(self.client.post(
+            "/ingest/upload", data={"collection": PRIVATE_COLLECTION}, files=files, headers=dev2))
         from services import preparation_jobs
 
         async def selected(body, usable=None):
             return {"records": [], "names": ["a.md"]}
         with patch.object(preparation_jobs, "import_documents", selected):
-            self.refused(self.client.post("/prepare/import", json={"collection": SECRET, "all": True}, headers=dev2))
+            self.refused(self.client.post(
+                "/prepare/import", json={"collection": PRIVATE_COLLECTION, "all": True}, headers=dev2))
 
     def test_job_status_by_id(self):
-        common = {"job_id": "j1", "status": "running", "collection": SECRET}
+        common = {"job_id": "j1", "status": "running", "collection": PRIVATE_COLLECTION}
         jobs = {
             "/ingest/job/j1": (ingest_pipeline, {**common, "files_total": 1, "files_completed": 0, "files_failed": 0,
                                                  "chunks_stored": 0, "errors": []}),
@@ -48155,7 +48190,7 @@ class RefusalTests(AccessTestCase):
             self.assertEqual(self.client.get("/import/job/j1", headers=self.as_("dev2")).status_code, 200)
 
     def test_gold_standard_sessions(self):
-        session = {"session_id": "gs_1", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_1", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.object(goldstandard, "get_session", lambda session_id: dict(session)):
             for method, path, body in (("GET", "/goldstandard/session/gs_1", None),
@@ -48172,17 +48207,17 @@ class RefusalTests(AccessTestCase):
         folder.mkdir()
         for name in ("known.json", "unknown.json"):
             (folder / name).write_text("[]")
-        goldstandard._record_export_collection("known.json", SECRET)
+        goldstandard._record_export_collection("known.json", PRIVATE_COLLECTION)
         self.refused(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev2")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev")).status_code, 200)
         self.refused(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("dev")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("eng")).status_code, 200)
-        self.assertEqual(goldstandard.export_collection("known.json"), SECRET)
+        self.assertEqual(goldstandard.export_collection("known.json"), PRIVATE_COLLECTION)
 
 
 class PackageTests(AccessTestCase):
     PACKAGES = [
-        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": SECRET, "chunk_count": 1,
+        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": PRIVATE_COLLECTION, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
         {"filename": "ragpkg-open.tar.gz", "size_bytes": 1, "collection": OPEN, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
@@ -48205,16 +48240,16 @@ class PackageTests(AccessTestCase):
         self.assertEqual(self.listed("dev2"), [n for n in everything if n != "ragpkg-secret.tar.gz"])
 
     def test_the_import_job_refuses_and_names_no_collection(self):
-        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, SECRET))
-        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, SECRET))    # kind must match
+        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, PRIVATE_COLLECTION))    # kind must match
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, OPEN))
-        self.assertFalse(importer._refused(None, SECRET))
+        self.assertFalse(importer._refused(None, PRIVATE_COLLECTION))
         store.restrict_to("Gone", None)
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, "Gone"))   # not here
 
-        manifest = {"collection": {"name": SECRET}}
+        manifest = {"collection": {"name": PRIVATE_COLLECTION}}
         job_id = "imp1"
         record = {"job_id": job_id, "status": "queued", "filename": "ragpkg-secret.tar.gz", "collection": None,
                   "owner": {"name": "dev2", "kind": "user"}, "notes": [], "restored_sessions": []}
@@ -48239,8 +48274,8 @@ class PackageTests(AccessTestCase):
     def test_a_new_collection_from_an_import(self):
         importer._start_access({"name": "dev2", "kind": "user"}, "Brandnew", "Brandnew")
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), ()))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_ab12cd34")
-        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(SECRET))
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_ab12cd34")
+        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(PRIVATE_COLLECTION))
         importer._start_access({"name": "dev", "kind": "user"}, OPEN, "Open1_ab12cd34")
         self.assertFalse(store.collection_access("Open1_ab12cd34").restricted)
         importer._start_access(None, "Untracked", "Untracked")
@@ -48320,12 +48355,12 @@ class PackageTests(AccessTestCase):
     def test_a_replace_keeps_the_target_access(self):
         def begin(*a):
             raise importer.PackageError("IMPORT_FAILED", "stopped before the replace")
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         with patch.object(importer.collection_recovery, "begin", begin), \
                 patch.object(wc, "get_client", lambda: None):
-            record = self.run_import(SECRET, "replace", {"name": "dev", "kind": "user"})
+            record = self.run_import(PRIVATE_COLLECTION, "replace", {"name": "dev", "kind": "user"})
         self.assertEqual((record["status"], record["error"]), ("failed", "stopped before the replace"), record)
-        self.assertEqual(store.collection_access(SECRET), before)
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
     def test_a_failure_after_the_build_keeps_the_new_collection_access(self):
         # The build finished, so the collection exists; a later failure must
@@ -48355,14 +48390,14 @@ class CopyTests(AccessTestCase):
                 @staticmethod
                 def delete(name):
                     pass
-        record = collection_recovery.begin(SECRET, "import", Client)
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         copy = record["staging"]
-        self.assertEqual(store.collection_access(copy), store.collection_access(SECRET))
+        self.assertEqual(store.collection_access(copy), store.collection_access(PRIVATE_COLLECTION))
         record = collection_recovery.begin(OPEN, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
-        collection_recovery.discard(collection_recovery.begin(SECRET, "tune", Client), Client)
-        collection_recovery.discard({**collection_recovery.begin(SECRET, "import", Client)}, Client)
-        last = collection_recovery.begin(SECRET, "import", Client)
+        collection_recovery.discard(collection_recovery.begin(PRIVATE_COLLECTION, "tune", Client), Client)
+        collection_recovery.discard({**collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)}, Client)
+        last = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         collection_recovery.discard(last, Client)
         self.assertFalse(store.collection_access(last["staging"]).restricted)
         self.assertTrue(store.collection_access(copy).restricted)          # a copy not discarded keeps it
@@ -48376,15 +48411,15 @@ class CopyTests(AccessTestCase):
             self.collections.add(kwargs["name"])
         body = {"question": "What?", "collection": STAGING}
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))                     # not opened by the delete
         self.assertIn(STAGING, self.names("dev"))                         # its own state alone now
         with patch.object(wc, "create_collection", create):
-            self.assertEqual(self.client.post("/collections", json={"name": SECRET},
+            self.assertEqual(self.client.post("/collections", json={"name": PRIVATE_COLLECTION},
                                               headers=self.as_("dev2")).status_code, 201)
-        # The new SECRET is dev2's; the copy is dev's: each lacks one side.
-        self.assertEqual(self.names("dev2"), [OPEN, SECRET])
+        # The new PRIVATE_COLLECTION is dev2's; the copy is dev's: each lacks one side.
+        self.assertEqual(self.names("dev2"), [OPEN, PRIVATE_COLLECTION])
         self.assertEqual(self.names("dev"), [OPEN])
         for who in ("dev", "dev2"):
             self.refused(self.client.post("/query", json=body, headers=self.as_(who)))
@@ -48400,12 +48435,12 @@ class CopyTests(AccessTestCase):
         self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
 
     def test_narrowing_the_target_reaches_the_copy(self):
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(STAGING, self.names("svc"))
         self.assertIn(STAGING, self.names("dev"))
 
     def test_opening_the_target_leaves_the_copy_its_own_state(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))
         self.assertIn(STAGING, self.names("dev"))
 
@@ -48424,11 +48459,11 @@ class NestedCopyTests(AccessTestCase):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
 
     def test_the_chain_reaches_the_original(self):
-        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(STAGING), (STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(STAGING), (STAGING, PRIVATE_COLLECTION))
         self.assertEqual(access.scope(OPEN), (OPEN,))
-        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, PRIVATE_COLLECTION))
 
     def test_narrowing_the_original_reaches_a_copy_of_a_copy(self):
         self.open_copies()
@@ -48436,7 +48471,7 @@ class NestedCopyTests(AccessTestCase):
         self.assertNotIn(NESTED, self.names("dev2"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("dev2")))
         self.assertIn(NESTED, self.names("svc"))
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(NESTED, self.names("svc"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("svc")))
         self.assertIn(NESTED, self.names("dev"))
@@ -48467,15 +48502,15 @@ class NestedCopyTests(AccessTestCase):
 
     def test_a_package_of_a_discarded_copy_of_a_copy_follows_the_nearest_existing(self):
         gone_copy = STAGING + "__importing_" + "3" * 32          # STAGING is still here
-        gone_both = SECRET + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
+        gone_both = PRIVATE_COLLECTION + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
         self.assertEqual(importer.package_source(gone_copy), STAGING)
-        self.assertEqual(importer.package_source(gone_both), SECRET)
+        self.assertEqual(importer.package_source(gone_both), PRIVATE_COLLECTION)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone_both)))
         self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, importer.package_source(gone_both)))
         self.assertEqual(self.packages_seen(gone_both), {"dev2": 0, "dev": 1})
         _, written = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone_both),
                                             "Fromgone")
-        self.assertEqual(written, store.collection_access(SECRET))
+        self.assertEqual(written, store.collection_access(PRIVATE_COLLECTION))
 
         def unanswered(name):
             if name == gone_copy:
@@ -48492,7 +48527,7 @@ class NestedCopyTests(AccessTestCase):
             return False
         self.assertEqual(access.package_source(OPEN, none_exist), OPEN)
         self.assertEqual(asked, [])
-        self.assertEqual(access.package_source(NESTED, none_exist), SECRET)
+        self.assertEqual(access.package_source(NESTED, none_exist), PRIVATE_COLLECTION)
         self.assertEqual(asked, [NESTED, STAGING])
         asked.clear()
         self.assertEqual(access.package_source(NESTED, lambda n: asked.append(n) or n == STAGING), STAGING)
@@ -48512,17 +48547,17 @@ class NestedCopyTests(AccessTestCase):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev"]}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, ("dev",), ()))
-        for name in (SECRET, STAGING):
+        for name in (PRIVATE_COLLECTION, STAGING):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
 
     def test_an_import_from_a_copy_of_a_copy_takes_the_narrowest_state(self):
         self.open_copies()
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested2")
         self.assertEqual(written, store.CollectionAccess(False))
 
@@ -48601,7 +48636,7 @@ class CreateFailureTests(AccessTestCase):
 
 class PackageSourceTests(AccessTestCase):
     def test_a_package_of_an_existing_copy_follows_the_copy_and_its_target(self):
-        # The copy's own state is open; SECRET still restricts it (#788).
+        # The copy's own state is open; PRIVATE_COLLECTION still restricts it (#788).
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         dev2 = {"name": "dev2", "kind": "user"}
         self.assertEqual(importer.package_source(STAGING), STAGING)
@@ -48616,25 +48651,25 @@ class PackageSourceTests(AccessTestCase):
 
     def test_an_import_from_a_copy_takes_the_narrower_state(self):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev", "dev2"]}).status_code, 200)
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy2")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))      # the target's alone
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy3")
         self.assertEqual(written, store.CollectionAccess(False))
 
     def test_a_package_of_a_discarded_copy_follows_its_target(self):
-        gone = SECRET + "__importing_" + "1" * 32
-        self.assertEqual(importer.package_source(gone), SECRET)                   # the copy no longer exists
+        gone = PRIVATE_COLLECTION + "__importing_" + "1" * 32
+        self.assertEqual(importer.package_source(gone), PRIVATE_COLLECTION)                   # the copy no longer exists
         self.assertEqual(importer.package_source(STAGING), STAGING)               # an existing copy is itself
         self.assertEqual(importer.package_source(OPEN), OPEN)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone)))
         before, after = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone),
                                                gone + "_ab12cd34")
-        self.assertEqual(after, store.collection_access(SECRET))
+        self.assertEqual(after, store.collection_access(PRIVATE_COLLECTION))
         from routers import transfer
         listed = [{"filename": "ragpkg-gone-copy.tar.gz", "size_bytes": 1, "collection": gone, "chunk_count": 1,
                    "fidelity": "chunks-only", "created_at": None, "readable": True}]
@@ -48646,7 +48681,8 @@ class PackageSourceTests(AccessTestCase):
         import io
         import tarfile
         from services import age_stream, packager
-        manifest = json.dumps({"package_format": 1, "collection": {"name": SECRET, "chunk_count": 0}}).encode()
+        manifest = json.dumps(
+            {"package_format": 1, "collection": {"name": PRIVATE_COLLECTION, "chunk_count": 0}}).encode()
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w:gz") as tar:
             info = tarfile.TarInfo("package/manifest.json")
@@ -48677,7 +48713,7 @@ class PackageSourceTests(AccessTestCase):
 class GoldIndexOrderTests(AccessTestCase):
     def test_the_collection_is_recorded_before_the_file(self):
         order = []
-        session = {"session_id": "gs_9", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_9", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.dict(goldstandard._sessions, {"gs_9": session}), \
                 patch.object(goldstandard, "_record_export_collection", lambda *a: order.append("index")), \
@@ -48702,9 +48738,9 @@ class PrepareAreaTests(AccessTestCase):
         self.open_doc = prep.create("open-note.txt", source, None)["id"]
         self.plain_doc = prep.create("plain-note.txt", source, None)["id"]
         self.mixed_doc = prep.create("mixed-note.txt", source, None)["id"]
-        prep.add_import([self.secret_doc], SECRET, "job1")
+        prep.add_import([self.secret_doc], PRIVATE_COLLECTION, "job1")
         prep.add_import([self.open_doc], OPEN, "job2")
-        prep.add_import([self.mixed_doc], SECRET, "job3")
+        prep.add_import([self.mixed_doc], PRIVATE_COLLECTION, "job3")
         prep.add_import([self.mixed_doc], OPEN, "job4")
 
     def listed(self, who):
@@ -48734,7 +48770,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("eng")).status_code, 200)
         item = self.records("collection.access.refused")[-1]
         self.assertEqual((item["actor"], item["collection"], item["details"]["code"]),
-                         ("dev2", SECRET, "DOCUMENT_NOT_FOUND"))
+                         ("dev2", PRIVATE_COLLECTION, "DOCUMENT_NOT_FOUND"))
         download = [r for r in self.records("prepare.download") if r["actor"] == "dev2"][0]
         self.assertEqual((download["result"], download["details"]["reason"]), ("refused", "collection_access"))
 
@@ -48758,7 +48794,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertTrue(visible(OPEN))
 
     def test_a_document_with_one_usable_import_stays_visible_without_the_other_records(self):
-        # Q19: mixed imports keep the document visible; the SECRET record is left out.
+        # Q19: mixed imports keep the document visible; the PRIVATE_COLLECTION record is left out.
         doc = self.mixed_doc
         listed = {d["id"]: d for d in self.client.get("/prepare/documents", headers=self.as_("dev2")).json()["documents"]}
         self.assertEqual([i["collection"] for i in listed[doc]["imports"]], [OPEN])
@@ -48768,7 +48804,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("dev2")).status_code, 200)
         for who in ("dev", "eng"):
             seen = self.client.get(f"/prepare/documents/{doc}", headers=self.as_(who)).json()
-            self.assertEqual([i["collection"] for i in seen["imports"]], [SECRET, OPEN])
+            self.assertEqual([i["collection"] for i in seen["imports"]], [PRIVATE_COLLECTION, OPEN])
         self.assertFalse(self.records("collection.access.refused"))
 
     def test_job_records_leave_hidden_documents_out(self):
@@ -48809,12 +48845,12 @@ class PrepareAreaTests(AccessTestCase):
                                  (404, {"documents": [self.secret_doc]}))
                 item = [r for r in self.records(action) if r["actor"] == "dev2"][-1]
                 self.assertEqual((item["result"], item["collection"], item["details"].get("reason")),
-                                 ("refused", SECRET, "collection_access"), item)
+                                 ("refused", PRIVATE_COLLECTION, "collection_access"), item)
 
 
 class GroupTestCase(AccessTestCase):
     """Groups for collection access (#784): AccessTestCase, plus a group
-    `team` holding `dev2` and the principal `svc2`, neither granted SECRET
+    `team` holding `dev2` and the principal `svc2`, neither granted PRIVATE_COLLECTION
     directly."""
 
     def setUp(self):
@@ -48837,126 +48873,127 @@ class GroupRuleTests(GroupTestCase):
                            "PRAGMA user_version = 4;")
         conn.close()
         store._ready.clear()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.assertEqual(sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(store.list_groups(), [])
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
 
     def test_a_member_reaches_a_collection_granted_to_the_group(self):
         dev2 = store.get_user("dev2")
-        self.assertFalse(store.has_access(dev2.id, "developer", SECRET))
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        self.assertTrue(store.has_access(dev2.id, "developer", SECRET))
-        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", SECRET))     # direct grant
-        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", SECRET))     # not a member
-        self.assertIn(SECRET, self.names("dev2"))
-        self.assertIn(SECRET, self.names("svc2"))                                            # a key, as its principal
-        self.assertNotIn(SECRET, self.names("user"))
-        answer = self.client.post("/query", json={"question": "What?", "collection": SECRET},
+        self.assertFalse(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION),
+                         store.CollectionAccess(True, ("dev",), (), ("team",)))
+        self.assertTrue(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", PRIVATE_COLLECTION))     # direct grant
+        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))     # not a member
+        self.assertIn(PRIVATE_COLLECTION, self.names("dev2"))
+        self.assertIn(PRIVATE_COLLECTION, self.names("svc2"))                               # a key, as its principal
+        self.assertNotIn(PRIVATE_COLLECTION, self.names("user"))
+        answer = self.client.post("/query", json={"question": "What?", "collection": PRIVATE_COLLECTION},
                                   headers=self.as_("user"))
         self.refused(answer)
 
     def test_the_restricted_listing_counts_members(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        ids = store.restricted_collections()[SECRET]
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        ids = store.restricted_collections()[PRIVATE_COLLECTION]
         self.assertEqual(ids, frozenset({store.get_user("dev2").id, store.get_principal("svc2").id}))
 
     def test_a_membership_or_grant_change_applies_to_the_next_request(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         headers = self.as_("dev2")                                   # one session throughout
         listed = lambda: [c["name"] for c in self.client.get("/collections", headers=headers).json()["collections"]]
-        self.assertIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", [], ["svc2"])
-        self.assertNotIn(SECRET, listed())
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", ["dev2"], [])
-        self.assertIn(SECRET, listed())
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})        # the group's grant removed
-        self.assertNotIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})        # the group's grant removed
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
 
     def test_deleting_the_group_keeps_the_collection_restricted(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertEqual(store.delete_group("team")[0], [SECRET])
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertEqual(store.delete_group("team")[0], [PRIVATE_COLLECTION])
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(self.names("user"), [OPEN])
         store.create_group("team")                                   # a new group of the same name gets nothing
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_disabled_member_stays_and_a_demoted_engineer_is_bound(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.set_enabled("dev2", False)
         store.set_enabled("dev2", True)
         self.assertEqual(store.get_group("team").users, ("dev2",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         store.create_user("boss", "engineer", passwords.generate_password(), must_change_password=False)
         boss = store.get_user("boss")
-        self.assertTrue(store.has_access(boss.id, "engineer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "engineer", PRIVATE_COLLECTION))
         store.set_role("boss", "developer")
-        self.assertFalse(store.has_access(boss.id, "developer", SECRET))
+        self.assertFalse(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
         store.set_group_members("team", ["boss"], [])
-        self.assertTrue(store.has_access(boss.id, "developer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
 
     def test_a_rename_keeps_members_and_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         group = store.rename_group("team", "crew")
         self.assertEqual((group.name, group.users, group.service_principals), ("crew", ("dev2",), ("svc2",)))
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(store.rename_group("crew", "crew").name, "crew")       # its own name: no change
 
     def test_a_collection_delete_drops_its_group_grants(self):
         async def delete(name):
             self.collections.discard(name)
             return 1
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
-                                      (SECRET,)).fetchone()[0], 0)
+                                      (PRIVATE_COLLECTION,)).fetchone()[0], 0)
         conn.close()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(False))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(False))
         self.assertEqual(store.get_group("team").users, ("dev2",))              # the group itself stays
 
     def test_opening_drops_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.put(SECRET, {"restricted": False})
-        self.put(SECRET, {"restricted": True})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": False})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_job_owner_reaches_through_a_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, SECRET))
-        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
 
 
 class GroupAccessRouteTests(GroupTestCase):
     def test_read_and_set_with_groups(self):
-        answer = self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": [],
                                          "groups": ["team"]})
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("eng")).json(),
+        self.assertEqual(self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("eng")).json(),
                          answer.json())
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["added"], {"users": [], "service_principals": [], "groups": ["team"]})
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": ["svc"], "groups": []})
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": [], "groups": ["team"]})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_an_unknown_group_or_groups_on_an_open_collection_change_nothing(self):
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         for body in ({"restricted": True, "groups": ["nobody"]}, {"restricted": True, "groups": ["dev"]},
                      {"restricted": False, "groups": ["team"]}, {"restricted": True, "groups": ["x" * 65]}):
             with self.subTest(body=body):
-                self.assertEqual(self.error(self.put(SECRET, body)), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), before)
+                self.assertEqual(self.error(self.put(PRIVATE_COLLECTION, body)), (422, "INVALID_PARAMETER"))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
 
 class GroupRouteTests(GroupTestCase):
@@ -48990,11 +49027,11 @@ class GroupRouteTests(GroupTestCase):
                          (["dev"], []))
         answer = self.group_call("POST", "/legal.team/rename", {"name": "Legal"})
         self.assertEqual(answer.json()["group"]["name"], "legal")
-        self.put(SECRET, {"restricted": True, "groups": ["legal", "team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["legal", "team"]})
         self.put(OPEN, {"restricted": True, "groups": ["legal"]})
         answer = self.group_call("POST", "/legal/delete")
-        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, SECRET]})
-        self.assertEqual(store.collection_access(SECRET).groups, ("team",))
+        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, PRIVATE_COLLECTION]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("team",))
         self.assertEqual(store.collection_access(OPEN), store.CollectionAccess(True, (), (), ()))
         self.assertEqual([g["name"] for g in self.group_call("GET", "").json()["groups"]], ["team"])
 
@@ -49027,7 +49064,7 @@ class GroupRouteTests(GroupTestCase):
         self.group_call("PUT", "/crew/members", {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.group_call("PUT", "/crew/members", {"users": ["dev2"]})
         self.group_call("POST", "/crew/rename", {"name": "squad"})
-        self.put(SECRET, {"restricted": True, "groups": ["squad"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["squad"]})
         self.group_call("POST", "/squad/delete")
         self.group_call("POST", "", {"name": "team"})                      # refused: exists
         records = [r for r in self.records() if r["action"].startswith("admin.group.")]
@@ -49039,7 +49076,7 @@ class GroupRouteTests(GroupTestCase):
         self.assertEqual(records[2]["details"]["added"], {"users": ["dev2"], "service_principals": []})
         self.assertEqual(records[2]["details"]["removed"], {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.assertEqual(records[3]["details"]["name"], "squad")
-        self.assertEqual(records[4]["details"]["collections"], [SECRET])
+        self.assertEqual(records[4]["details"]["collections"], [PRIVATE_COLLECTION])
         self.assertEqual(records[4]["details"]["removed"], {"users": ["dev2"], "service_principals": []})   # #854
         self.assertEqual(records[5]["details"]["code"], "GROUP_EXISTS")
         self.assertEqual(self.records("admin.group.list"), [])
@@ -49051,11 +49088,11 @@ class GroupCopyTests(GroupTestCase):
     grants (#788, #792)."""
 
     def test_a_copy_takes_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        store.copy_collection_access(SECRET, "Secret_ab12cd34")
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        store.copy_collection_access(PRIVATE_COLLECTION, "Secret_ab12cd34")
         self.assertEqual(store.collection_access("Secret_ab12cd34"),
                          store.CollectionAccess(True, ("dev",), (), ("team",)))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_cd34ef56")
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_cd34ef56")
         self.assertEqual(store.collection_access("Secret_cd34ef56").groups, ("team",))
         store.set_group_members("team", [], [])                    # a membership change reaches the copy
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", "Secret_ab12cd34"))
@@ -49063,70 +49100,71 @@ class GroupCopyTests(GroupTestCase):
     def test_narrowing_intersects_accounts_and_groups_on_their_own(self):
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        # dev2 is granted directly in SECRET but only through a group in STAGING: never wider, so no own grant.
+        # dev2 is granted directly in PRIVATE_COLLECTION but only through a group in STAGING:
+        # never wider, so no own grant.
         self.put(STAGING, {"restricted": True, "groups": ["crew"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, (), (), ("crew",)))
 
     def test_a_copy_needs_the_group_grant_of_every_collection_in_its_chain(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING) is False)   # the copy's own state
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING))
-        self.put(SECRET, {"restricted": True})                     # narrowing the target reaches the copy
+        self.put(PRIVATE_COLLECTION, {"restricted": True})                     # narrowing the target reaches the copy
         self.assertFalse(access.allowed(store.authenticate_key(self.key2), STAGING))
         self.assertNotIn(STAGING, self.names("svc2"))
 
     def test_put_back_restores_group_grants_and_leaves_out_a_deleted_group(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, store.get_user("dev2").id)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, store.get_user("dev2").id)
         self.assertEqual(written, store.CollectionAccess(True, ("dev2",), (), ()))
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), previous)
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), previous)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), (), ()))
         store.create_group("crew")
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})
-        self.assertFalse(store.put_back(SECRET, written, previous))          # not the state it wrote: kept
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})
+        self.assertFalse(store.put_back(PRIVATE_COLLECTION, written, previous))          # not the state it wrote: kept
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
 
     def test_put_back_matches_a_group_by_identity(self):
         # #854: a group is put back only if it is the same group, by id and
         # creation time, not by name; SQLite may reuse a deleted group's id.
         old_id = store.get_group("team").id                           # the only group: the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, None)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertEqual(store.get_group("team").id, old_id)            # the id is reused
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
         store.create_group("crew")                                      # now the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         old_id = store.get_group("team").id
-        previous, written = store.restrict_to(SECRET, None)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertNotEqual(store.get_group("team").id, old_id)         # a new id
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.rename_group("crew", "squad")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ("squad",))
-        previous, written = store.restrict_to(SECRET, None)             # a state with names but no identities
-        self.assertTrue(store.put_back(SECRET, written, store.CollectionAccess(True, (), (), ("squad",))))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("squad",))
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)             # a state with names but no identities
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, store.CollectionAccess(True, (), (), ("squad",))))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_new_collection_starts_with_no_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.restrict_to("Brandnew", store.get_user("dev2").id)
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), (), ()))
 
@@ -49148,12 +49186,12 @@ class GroupRecoveryTests(GroupTestCase):
 
     def test_begin_copies_group_grants_and_discard_drops_them(self):
         from services import collection_recovery
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        record = collection_recovery.begin(SECRET, "import", self.Client)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", self.Client)
         copy = record["staging"]
         self.assertEqual(store.collection_access(copy), store.CollectionAccess(True, ("dev",), (), ("team",)))
         self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", copy))    # through the group
-        kept = collection_recovery.begin(SECRET, "tune", self.Client)["staging"]
+        kept = collection_recovery.begin(PRIVATE_COLLECTION, "tune", self.Client)["staging"]
         collection_recovery.discard(record, self.Client)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
@@ -49161,7 +49199,7 @@ class GroupRecoveryTests(GroupTestCase):
         conn.close()
         self.assertFalse(store.collection_access(copy).restricted)
         # Deleting the group removes its grant on the kept copy too, which stays restricted.
-        self.assertEqual(store.delete_group("team")[0], sorted([SECRET, kept]))
+        self.assertEqual(store.delete_group("team")[0], sorted([PRIVATE_COLLECTION, kept]))
         self.assertEqual(store.collection_access(kept), store.CollectionAccess(True, ("dev",), (), ()))
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", kept))
 
@@ -49169,7 +49207,7 @@ class GroupRecoveryTests(GroupTestCase):
         from services import collection_recovery
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         record = collection_recovery.begin(STAGING, "tune", self.Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, (), (), ("team",)))
@@ -71787,7 +71825,7 @@ if (require.main === module) (async () => {
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
 // after a newer query. The page also says when the account can use no collection
-// (#1128). Non-ASCII UI text is written as \u escapes.
+// (#1128), and loads no image from an answer (#1158). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -72043,10 +72081,38 @@ function noCollectionsCases() {
   return cases;
 }
 
+// An answer loads no image: the address of one could carry the question to
+// another site (#1158).
+function imageCases() {
+  const held = [];
+  const question = 'What is the secret plan?';
+  return [{
+    name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
+    open: qaOpen(held),
+    run: async s => {
+      const asked = [];
+      s.page.on('request', r => asked.push(r.url()));
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const image = `![the plan](https://images.invalid/p.png?q=${encodeURIComponent(question)})`;
+      await release(s, held[0], json(200, reply(`Text **before**.\n\n${image}\n\n![](https://images.invalid/none.png)\n\nText after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        images: document.querySelectorAll('.prose img').length,
+        bold: document.querySelector('.prose strong')?.textContent,
+        text: document.querySelector('.prose').innerText.split(/\n+/).map(t => t.trim()).filter(Boolean),
+      }));
+      assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
+      assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
+    },
+  }];
+}
+
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
 }
 
 module.exports = { runQaPageTests };
