@@ -69,7 +69,7 @@ check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
-check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506)" $?
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506, #538)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
 check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).

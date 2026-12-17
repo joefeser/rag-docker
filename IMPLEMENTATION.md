@@ -31952,10 +31952,15 @@ starting the live or verify stack:
 bash scripts/verify/prepush.sh
 ~~~
 
-The script hashes the complete api/ Docker build context and uses the digest to
-name and label its own rag-prepush-api image. It rebuilds when any file or
-symlink in that context changes and reuses the image only when its label matches
-the checkout. The repository-wide settings test runs in that image with
+The script hashes the effective api/ Docker build context after applying
+`api/.dockerignore`, along with the Dockerfile and ignore rules that control the
+image. Changes to excluded caches such as `__pycache__/` do not rebuild the image.
+It uses the digest to name and label its own `rag-prepush-api` image, rebuilding
+when an included input changes and reusing the image only when its label matches
+the checkout. Old content-addressed images are left in place. List them with
+`docker image ls --filter=reference='rag-prepush-api:*'`; remove a particular
+stale tag with `docker image rm rag-prepush-api:old-digest`, substituting its
+exact tag from the listing. The repository-wide settings test runs in that image with
 --network none, the checkout mounted read-only at /repo, and
 RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
 discovery as failures. It then discovers and runs every
@@ -51507,7 +51512,7 @@ check "the first-party version strings name the same release (#605)" $?
 python3 "$REPO_ROOT/scripts/tests/test_ci_workflow.py"
 check "the CI workflow runs the verify suite on every pull request (#24)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush.py"
-check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506)" $?
+check "the stack-free pre-push gate rejects stale images, skipped checks and empty discovery (#506, #538)" $?
 python3 "$REPO_ROOT/scripts/tests/test_prepush_implementation.py"
 check "pre-push and workflow implementation copies match the checkout" $?
 # Through the app with Weaviate and Ollama mocked, in the same isolated container (#373).
@@ -60799,14 +60804,14 @@ documentation improvements are all welcome.
    [scripts/verify/README.md](scripts/verify/README.md). It complements, but
    does not replace, the verification suite below.
 4. Run the verification suite. It runs on a disposable verify project, never
-   on your own stack: stack.sh builds your branch as compose project rag-verify
+   on your own stack: `stack.sh` builds your branch as compose project `rag-verify`
    on port 8081, with its own empty volumes, runs the suite and removes the
    project again.
 
-   ~~~bash
+   ```bash
    bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
    RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
-   ~~~
+   ```
 
    The suite exits non-zero if any check fails. See
    [scripts/verify/README.md](scripts/verify/README.md) for details.
@@ -60859,15 +60864,70 @@ Content-addressed identity for the isolated API image used by the pre-push gate.
 ```python
 #!/usr/bin/env python3
 """Content identity for the stack-free pre-push API image."""
+import fnmatch
 import hashlib
 import os
 import stat
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
+def _dockerignore_patterns(root):
+    """Read Docker-style ignore patterns in their declared order."""
+    ignore_file = root / '.dockerignore'
+    if not ignore_file.is_file():
+        return []
+    patterns = []
+    for line in ignore_file.read_text().splitlines():
+        pattern = line.strip()
+        if not pattern or pattern.startswith('#'):
+            continue
+        negated = pattern.startswith('!')
+        if negated:
+            pattern = pattern[1:]
+        pattern = pattern.replace('\\', '/').strip('/')
+        if not pattern or pattern == '.':
+            continue
+        patterns.append((pattern, negated))
+    return patterns
+
+
+def _pattern_matches(path, pattern):
+    """Match path components, with Docker's ** extension for any depth."""
+    path_parts = tuple(path.split('/'))
+    pattern_parts = tuple(pattern.split('/'))
+
+    @lru_cache(maxsize=None)
+    def matches(pattern_index, path_index):
+        if pattern_index == len(pattern_parts):
+            return path_index == len(path_parts)
+        part = pattern_parts[pattern_index]
+        if part == '**':
+            if pattern_index + 1 == len(pattern_parts):
+                return True
+            return any(matches(pattern_index + 1, next_path)
+                       for next_path in range(path_index, len(path_parts) + 1))
+        return (path_index < len(path_parts)
+                and fnmatch.fnmatchcase(path_parts[path_index], part)
+                and matches(pattern_index + 1, path_index + 1))
+
+    return matches(0, 0)
+
+
+def _is_dockerignored(relative, patterns):
+    """Apply ordered ignore and exception patterns to a path and its parents."""
+    parts = relative.split('/')
+    ignored = False
+    for pattern, negated in patterns:
+        if any(_pattern_matches('/'.join(parts[:end]), pattern)
+               for end in range(len(parts), 0, -1)):
+            ignored = not negated
+    return ignored
+
+
 def input_digest(api_context):
-    """Hash every file-like input in the API Docker build context."""
+    """Hash Dockerfile, ignore rules, and the effective API build context."""
     root = Path(api_context).resolve()
     if not root.is_dir():
         raise ValueError('API build context is not a directory: {}'.format(root))
@@ -60877,6 +60937,16 @@ def input_digest(api_context):
         raise ValueError('API build context needs Dockerfile and requirements.txt')
 
     digest = hashlib.sha256()
+    # Docker sends these control files to the builder separately; they are not
+    # COPY inputs, but both affect the image or the effective context.
+    for name in ('Dockerfile', '.dockerignore'):
+        path = root / name
+        data = path.read_bytes() if path.is_file() else b''
+        digest.update(b'control\0' + name.encode('utf-8') + b'\0'
+                      + str(len(data)).encode('ascii') + b'\0' + data + b'\0')
+
+    patterns = _dockerignore_patterns(root)
+    has_negations = any(negated for _, negated in patterns)
     entries = []
 
     def fail_walk(error):
@@ -60884,9 +60954,22 @@ def input_digest(api_context):
 
     for current, directories, files in os.walk(root, topdown=True, onerror=fail_walk, followlinks=False):
         current_path = Path(current)
-        for name in directories + files:
+        traversed = []
+        for name in directories:
             path = current_path / name
-            entries.append(path)
+            relative = path.relative_to(root).as_posix()
+            ignored = _is_dockerignored(relative, patterns)
+            if not ignored:
+                entries.append(path)
+            if not ignored or has_negations:
+                traversed.append(name)
+        directories[:] = traversed
+        for name in files:
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if not _is_dockerignored(relative, patterns):
+                entries.append(path)
+
     for path in sorted(entries, key=lambda item: item.relative_to(root).as_posix()):
         relative = path.relative_to(root).as_posix().encode('utf-8')
         mode = stat.S_IMODE(path.lstat().st_mode)
@@ -60959,7 +61042,7 @@ def run_test_file(test_file):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         suite = unittest.defaultTestLoader.loadTestsFromModule(module)
-    except Exception as error:
+    except (Exception, SystemExit) as error:
         return False, 'could not discover {}: {!r}'.format(path, error)
 
     count = suite.countTestCases()
@@ -61134,7 +61217,16 @@ class ImageIdentityTests(unittest.TestCase):
             context = Path(temp)
             (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
             (context / 'requirements.txt').write_text('fastapi==1.0\n')
-            with patch.object(prepush_cache.os, 'walk', side_effect=OSError('unreadable context')):
+            unreadable = context / 'unreadable'
+            unreadable.mkdir()
+            scandir = prepush_cache.os.scandir
+
+            def fail_unreadable(path):
+                if Path(path).resolve() == unreadable.resolve():
+                    raise OSError('unreadable context')
+                return scandir(path)
+
+            with patch.object(prepush_cache.os, 'scandir', side_effect=fail_unreadable):
                 with self.assertRaisesRegex(OSError, 'unreadable context'):
                     prepush_cache.input_digest(context)
 
@@ -61160,6 +61252,68 @@ class ImageIdentityTests(unittest.TestCase):
             requirements.write_text('fastapi==1.0\n')
             source.write_text('value = 2\n')
             self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+    def test_dockerignored_entries_do_not_change_the_image_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            (context / '.dockerignore').write_text('__pycache__/\n**/__pycache__/\n')
+            (context / 'main.py').write_text('value = 1\n')
+            root_cache = context / '__pycache__'
+            nested_cache = context / 'package' / '__pycache__'
+            root_cache.mkdir()
+            nested_cache.mkdir(parents=True)
+            (root_cache / 'module.pyc').write_bytes(b'first root cache')
+            (nested_cache / 'module.pyc').write_bytes(b'first nested cache')
+            first = prepush_cache.input_digest(context)
+            (root_cache / 'module.pyc').write_bytes(b'changed root cache')
+            (nested_cache / 'module.pyc').write_bytes(b'changed nested cache')
+            (nested_cache / 'new.pyc').write_bytes(b'new ignored cache')
+            self.assertEqual(prepush_cache.input_digest(context), first)
+            (context / '.dockerignore').write_text(
+                '__pycache__/\n**/__pycache__/\n*.tmp\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+            rules_changed = prepush_cache.input_digest(context)
+            (context / 'main.py').write_text('value = 2\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), rules_changed)
+
+    def test_symlinks_are_hashed_without_following_their_targets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            context = base / 'api'
+            context.mkdir()
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            target_a = base / 'target-a'
+            target_b = base / 'target-b'
+            target_a.write_text('not in the build context\n')
+            target_b.write_text('also not in the build context\n')
+            link = context / 'external-link'
+            link.symlink_to(target_a)
+            first = prepush_cache.input_digest(context)
+            target_a.write_text('changed target outside the build context\n')
+            self.assertEqual(prepush_cache.input_digest(context), first)
+            link.unlink()
+            link.symlink_to(target_b)
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+    def test_unsupported_context_entries_fail_closed(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('FIFO entries are not supported on this platform')
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            os.mkfifo(context / 'unsupported-fifo')
+            with self.assertRaisesRegex(ValueError, 'unsupported API build-context entry'):
+                prepush_cache.input_digest(context)
+
+    def test_image_tag_rejects_malformed_digests(self):
+        for malformed in ('a' * 63, 'A' * 64, 'g' * 64):
+            with self.subTest(digest=malformed[:8]):
+                with self.assertRaisesRegex(ValueError, 'lowercase SHA-256'):
+                    prepush_cache.image_tag(malformed)
 
 
 class RunnerTests(unittest.TestCase):
@@ -61191,6 +61345,14 @@ class RunnerTests(unittest.TestCase):
                 ' def test_ok(self): self.assertTrue(True)\n')
             ok, details = prepush_runner.run_test_file(test_file)
             self.assertTrue(ok, details)
+
+    def test_runner_rejects_module_system_exit_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'exits.py'
+            test_file.write_text('import sys\nsys.exit(0)\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('SystemExit(0)', details)
 
 
 class GateIsolationTests(unittest.TestCase):
@@ -61334,6 +61496,19 @@ class GateRunTests(unittest.TestCase):
         self.assertIn('build', [call[0] for call in calls])
         self.assertIn('API image built for this checkout', changed.stdout)
 
+    def test_gate_fails_when_no_implementation_checks_are_discovered(self):
+        (self.root / 'scripts/tests/test_fixture_implementation.py').unlink()
+        result, _ = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('no test_*_implementation.py files were discovered', result.stderr)
+
+    def test_gate_fails_before_docker_when_a_prerequisite_is_missing(self):
+        (self.root / 'api/requirements.txt').unlink()
+        result, calls = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('pre-push prerequisites', result.stderr)
+        self.assertEqual(calls, [])
+
     def test_gate_fails_when_an_embedded_copy_check_fails(self):
         (self.root / 'scripts/tests/test_fixture_implementation.py').write_text(
             PASSING_TEST.replace('self.assertTrue(True)', 'self.fail("copy drift")'))
@@ -61345,6 +61520,8 @@ class GateRunTests(unittest.TestCase):
     def test_gate_fails_closed_on_skipped_or_empty_settings_checks(self):
         settings = self.root / 'scripts/tests/test_settings_validation.py'
         cases = (
+            ('failed', PASSING_TEST.replace('self.assertTrue(True)',
+                                            'self.fail("settings validation failed")')),
             ('skipped', PASSING_TEST.replace('self.assertTrue(True)',
                                              'self.skipTest("fixture skip")')),
             ('empty', '# no checks discovered\n'),
