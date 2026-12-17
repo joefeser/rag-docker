@@ -166,7 +166,7 @@ def _delete_collection_sync(name: str) -> int:
     # create or import of the name, so the rest of the delete goes on.
     try:
         answer_config.delete(canonical_name)
-    except OSError:
+    except (OSError, answer_config.InvalidAnswerSettings):
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is

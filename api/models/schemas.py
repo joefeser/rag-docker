@@ -270,8 +270,8 @@ AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0
 
 
 class SaveAnswerConfigBody(BaseModel):
-    """How one collection's questions are answered. Every setting is optional,
-    and one left out changes nothing."""
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
     # An error about these settings never repeats their text.
     model_config = ConfigDict(hide_input_in_errors=True)
 
