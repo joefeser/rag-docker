@@ -184,7 +184,7 @@ def read_chunks(col, collection: str):
     """Stream one record per chunk; never materialise the collection."""
     for obj in col.iterator(include_vector=True):
         vec = obj.vector["default"]        # dict, not a list — see §1
-        # source_sha256 is NOT a stored property: spec §4.5 keeps the eight
+        # source_sha256 is NOT a stored property: spec §4.5 keeps the
         # chunk properties unchanged and makes it a sibling field. It is
         # resolved from the retention index instead.
         digests = sources.digests_for_filename(collection, obj.properties["source_file"])
@@ -328,7 +328,7 @@ has exactly one implementation.
 ### 8.1 Validation order
 
 Exactly as spec §6.2, stopping at the first failure: readable archive →
-`package_format` understood → every digest matches → **embedding model and
+`package_format` understood (1 or 2, #1108) → every digest matches → **embedding model and
 dimensions match** → collision handling. The embedding check is a refusal.
 
 ### 8.2 Atomicity

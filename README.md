@@ -949,7 +949,18 @@ A collection is a named vector index that holds chunks from one or more document
 
 ### 2. Ingest documents
 
-Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), subtitles (`.srt`, `.vtt`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+
+**Dates and links in citations.** To have answers link to the original documents, upload a file named `rag-metadata.json` beside them, or put it in the ZIP:
+
+```json
+{
+  "talks/intro.srt": {"url": "https://example.com/v/1", "date": "2026-03-04"},
+  "report.pdf": {"url": "https://example.com/report.pdf", "date": "2025"}
+}
+```
+
+Names are relative to the folder the file is in. A citation then shows the date and links to the document, at the PDF page or, on YouTube and direct audio or video files, at the second. If anything in the file is wrong the whole upload is refused (`METADATA_INVALID`) with the reason. Uploading a document again without its entry removes its link and date.
 
 You don't have to stay on the page while a job runs. The Import, Gold Standard and Transfer pages each show a **Running and recent jobs** list, read from the server whenever the page opens, so coming back to it (after visiting another page, reloading, in another tab or after logging in again) shows the running job's progress, or its result once it has finished. The newest job opens by itself; click another row to switch. The list holds your own jobs that are running or finished in the last 24 hours (at most 20 finished ones); an AI Engineer sees everyone's, with who started each.
 
@@ -981,7 +992,7 @@ The API accepts `hnsw` and `flat` as aliases for Vector; selecting either does n
 
 ### 4. Ask questions
 
-Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used.
+Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used, with each document's date, page or time and link when they are known.
 
 ### 5. Generate gold standard data
 
@@ -1579,6 +1590,23 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
 - **Going back to 1.4.0.** With no schema change, 1.4.0 opens the same data:
   check out `v1.4.0` and rebuild as in [2. Rebuild and
   restart](#2-rebuild-and-restart).
+
+### Upgrading to 1.5.0: citation dates and links
+
+Update from 1.4.1 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). These are the notes for #1108:
+
+- **Existing collections get five new, empty properties.** The API adds them at
+  its first start. No chunk is rewritten or embedded again, and nothing is
+  needed from you. The API log names the collections it changed.
+- **Documents you already have.** Re-chunk a collection to give its PDF passages
+  their pages. To give a document its date and link, upload it again with a
+  `rag-metadata.json` ([2. Ingest documents](#2-ingest-documents)).
+- **Packages.** An export whose passages have a date, link, page or time is
+  `package_format` 2, which 1.4.1 and earlier refuse to import. Other exports
+  stay at 1, and this version imports both.
+- **Going back to 1.4.1.** It can't reindex a collection that has the new
+  properties. To be able to go back fully, take a backup before updating.
 
 ## GPU acceleration (optional)
 

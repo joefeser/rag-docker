@@ -64,8 +64,8 @@ collection.
 
 ## What it can do
 
-- **Read common document types:** PDF, Word (.docx), plain text, Markdown, CSV and JSON files,
-  and ZIP files holding them.
+- **Read common document types:** PDF, Word (.docx), plain text, Markdown, CSV, JSON and
+  subtitle files (.srt, .vtt), and ZIP files holding them.
 - **Read scanned PDFs:** a PDF that is only a picture of a page is read with OCR (optical
   character recognition: software that turns a picture of text into text).
 - **Clean up documents first, if you want:** the language model can tidy raw documents and add

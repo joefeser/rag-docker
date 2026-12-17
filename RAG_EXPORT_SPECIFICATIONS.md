@@ -49,6 +49,8 @@ Export cannot ship what the system throws away. This MUST land before export.
   no extension.
 - A per-collection index `/app/sources/<collection>/index.json` maps each digest
   to its logical filenames, media type, size and first-seen timestamp.
+- An entry's optional `origins` maps a filename to the URL and date its latest upload gave it
+  (`{"url": ..., "date": ...}`, `SPECIFICATIONS.md` §3.1.3, #1108), so a re-chunk keeps them.
 - `index.json` is only ever replaced whole: each save writes a uniquely named
   temporary file in the collection's folder, fsyncs it and atomically replaces
   the index, so a failed or interrupted save leaves the previous index. Blobs
@@ -269,7 +271,7 @@ coherent on its own but may be newer than the chunks.
 no such file. Saved settings that can't be used, a file that can't be read or isn't
 JSON included, fail the export before any chunk is read: a package without them would
 import as a collection that answers without its rules. The job error names the fields
-at fault, never their text. `package_format` stays 1: an older version imports the
+at fault, never their text. It doesn't change `package_format`: an older version imports the
 package and ignores the file. `retrieve.py` asks `POST /query`, so the settings of the
 collection it asks apply to its answers too.
 
@@ -365,6 +367,10 @@ states which they are, so nothing is silently unverified.
 Every other file in the package MUST appear in `files`; an unlisted file is a
 defect, because import verifies only what is listed.
 
+**`package_format` (#1108).** 1, or 2 when any chunk has a citation property (§4.5). Import
+accepts both. A release from before #1108 imports format 1 and refuses format 2
+(`PACKAGE_FORMAT_UNSUPPORTED`), because its collections have no place for those properties.
+
 ### 4.5 `chunks.jsonl`
 
 One JSON object per line:
@@ -377,7 +383,9 @@ One JSON object per line:
  "source_sha256":"…","vector":[0.92,1.23,"…768 floats"]}
 ```
 
-- `properties` carries the eight stored properties, unchanged.
+- `properties` carries the eight standard stored properties, unchanged, and any of the five
+  citation properties the chunk has (`source_url`, `source_date`, `page`, `start_seconds`,
+  `end_seconds`, #1108). One that isn't known is left out, not written as `null`.
 - `source_sha256` links the chunk to its file in `sources/`, and is `null` in
   `chunks-only` packages. It is also `null` when the chunk's file name maps to
   more than one retained digest, or to a blob missing on disk at export. A
@@ -858,7 +866,7 @@ holds that tag. When they name two tags of it, the two models shared the
 folder and one overwrote the other's manifest, so the folder counts as not
 bundled for either. An instance from before #487 that imports a newer package
 doesn't find its models, and gives its "absent, not bundled" outcome.
-`package_format` stays `1`.
+`package_format` didn't change for it.
 
 **The API service must mount the Ollama model volume** (`ollama_models:/ollama`)
 for any of this to work. Installing a model means writing its exact manifest and
@@ -1342,7 +1350,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E39 | `POST /import` refuses an encrypted package without a passphrase `400 PASSPHRASE_REQUIRED` and a passphrase for any other package `400 PASSPHRASE_NOT_EXPECTED`, before any job; `POST /export` refuses a passphrase outside 12 to 1024 characters, and both refuse one with no UTF-8 form (a lone surrogate), `422 INVALID_PARAMETER` without echoing it; one bad encrypted file never fails `GET /packages` (#27) |
 | E40 | The age implementation passes every applicable C2SP CCTV age testkit vector, and its output decrypts with an independent decryption written from the age specification (#27), by `test_export_encryption.py` |
 | E41 | A package of more than `max_package_members` entries, directories included, fails `PACKAGE_TOO_MANY_MEMBERS`, folders implied by member paths counting once each (a directory member's own folder as its entry, whether that entry comes before or after a file inside the folder, #599; a name with a `..` component or an absolute name is refused `PACKAGE_UNREADABLE` before its folders are counted), and one whose members add up to more than `max_package_expanded_bytes` fails `PACKAGE_TOO_LARGE`, each with its message and `detail`, for `.tar.gz` and `.tar.gz.age` packages alike; a package exactly at a cap imports; a member with a negative size is refused `PACKAGE_UNREADABLE` before its size is counted, and a sparse file (old GNU type `S`, PAX sparse 0.0, 0.1 or 1.0) is refused `PACKAGE_UNREADABLE`; a path needing more folders at once than extraction can make (`RecursionError`) is refused `PACKAGE_UNREADABLE`, with `reason` starting `RecursionError: `, not `IMPORT_FAILED`, through `open_package` and the job (#599); a `.tar.gz` refusal extracts nothing and reads no header after the refusing member, a `.tar.gz.age` refusal leaves at most the cap's bytes, and the job creates no collection and leaves no work directory (#317); a GNU long-name or PAX record over 65,536 bytes, one declaring 1 GiB in a small archive, and an old GNU or PAX 1.0 sparse map over that bound are refused `PACKAGE_UNREADABLE` unread, header records exactly at the bound open, header records over 2,048 bytes for each entry the member cap allows are refused `PACKAGE_UNREADABLE`, and so is a global PAX header, each with its message and `detail`, for both package kinds (#908), and so are member names over 1,024 bytes for each entry the member cap allows, read in full at that bound (#1050), by `test_package_limits.py` with caps of 1 MiB and 20 entries set through the environment; a member with a `..` component, a file or a directory, one that resolves inside the work directory but names a folder outside it included, and a member with an absolute name are refused `PACKAGE_UNREADABLE` naming the member, for both package kinds, with none of its folders made, and through the import job the #597 case leaves no folder in `upload_dir` (#597, #911), by `test_package_refusals.py` |
-| E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1; with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
+| E42 | A package's `manifest.json` records `answer_llm` and `build_llm` as `{"model": <name>}`, with `llm` the same as `answer_llm`, at `package_format` 1 (2 with a citation property, §4.4); with a build model that differs from the answer model, `include_models: true` bundles the embedding and answer models only (#671), by `test_retrieval_import.py` and `validate_package.py` on a real export |
 | E43 | Import checks and installs only this instance's answer model: a build model that differs, absent or not, is neither checked, installed nor noted (#671), by `test_retrieval_import.py` |
 | E44 | A default export is a key export (#676): `<stem>.tar.gz.age` with one `X25519` stanza and `<stem>.tar.gz.age.key` (0600, age's identity layout) beside it, a new key every time, no plaintext archive and nothing left by a failure; the package opens with the key file through import and an independent decryption, every vendored CCTV vector with an X25519 key behaves as its `expect:` says, `KEY_FILE_REQUIRED`, `KEY_FILE_INVALID`, `KEY_FILE_NOT_EXPECTED` and `ENCRYPTION_REQUIRED` refuse before any job, a wrong key fails `DECRYPT_FAILED` (`reason` `key`) touching nothing, and the key file is downloaded once and expired on its own, by `test_export_encryption.py`, `test_package_download.py`, `test_query_only.py` and suites 05, 18 and 24 |
 | E45 | Two exports of one collection whose names would be the same (the same `<id8>` in the same second) get distinct names, the later one `-2`, then `-3` (§4.1, #860): both packages and both key files are kept, no export replaces a file in `./exports`, and a name taken after it was chosen fails the export and leaves that file, by `test_export_encryption.py` (`SameSecondNames`) and suite 05's same-second check |
