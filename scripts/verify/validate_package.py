@@ -99,7 +99,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk uses a citation property, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",

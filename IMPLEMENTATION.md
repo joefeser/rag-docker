@@ -13255,7 +13255,9 @@ from services import weaviate_client as wc
 
 _log = logging.getLogger(__name__)
 
-PACKAGE_FORMAT = 1
+# The highest format this version reads. A package is written as 1 unless a chunk
+# uses a citation property (#1108), so a version from before them can import it.
+PACKAGE_FORMAT = 2
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -13465,9 +13467,12 @@ def read_chunks(collection: str, documents: dict | None = None,
         if isinstance(vector, dict):
             vector = vector.get("default") or next(iter(vector.values()), None)
 
-        props = dict(obj.properties or {})
+        # Every chunk has the eight standard properties; a citation property only
+        # when it is known (#1108).
+        props = {name: value for name, value in (obj.properties or {}).items()
+                 if value is not None or name not in wc.CITATION_FIELDS}
         # source_sha256 is a sibling field, not a stored property: spec §4.5
-        # keeps the eight chunk properties unchanged. Resolve it from retention.
+        # keeps the chunk properties unchanged. Resolve it from retention.
         # A part `<name> (part N)` links to its original `<name>` (#621).
         source_file = props.get("source_file")
         listed = parts.resolve(source_file, by_filename) if isinstance(source_file, str) else None
@@ -13802,15 +13807,18 @@ def build(
         dimensions: int | None = None
         first_props: dict | None = None
         unresolved = 0
+        package_format = 1
 
         def write_chunks(path: Path) -> None:
-            nonlocal chunk_count, dimensions, first_props, unresolved
+            nonlocal chunk_count, dimensions, first_props, unresolved, package_format
             with path.open("w", encoding="utf-8") as fh:
                 for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
+                        package_format = 2
                     if record["source_sha256"] is None:
                         unresolved += 1
                     fh.write(json.dumps(record, sort_keys=True, default=_json_default))
@@ -13907,7 +13915,7 @@ def build(
             }
 
         manifest = {
-            "package_format": PACKAGE_FORMAT,
+            "package_format": package_format,
             "created_at": created_at,
             "produced_by": {
                 "platform": "rag-docker",
@@ -51904,7 +51912,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk uses a citation property, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",
@@ -57940,7 +57949,7 @@ def write(src, kind, out):
         elif kind == "badmanifest":
             (root / "manifest.json").write_text("{not json")
         elif kind == "newformat":
-            edit_manifest(root, lambda m: m.update(package_format=m["package_format"] + 1))
+            edit_manifest(root, lambda m: m.update(package_format=99))
         elif kind == "badname":
             edit_manifest(root, lambda m: m["collection"].update(name="1bad-name"))
         elif kind == "countup":
