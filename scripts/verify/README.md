@@ -26,10 +26,15 @@ starting the live or verify stack:
 bash scripts/verify/prepush.sh
 ~~~
 
-The script hashes the complete api/ Docker build context and uses the digest to
-name and label its own rag-prepush-api image. It rebuilds when any file or
-symlink in that context changes and reuses the image only when its label matches
-the checkout. The repository-wide settings test runs in that image with
+The script hashes the effective api/ Docker build context after applying
+`api/.dockerignore`, along with the Dockerfile and ignore rules that control the
+image. Changes to excluded caches such as `__pycache__/` do not rebuild the image.
+It uses the digest to name and label its own `rag-prepush-api` image, rebuilding
+when an included input changes and reusing the image only when its label matches
+the checkout. Old content-addressed images are left in place. List them with
+`docker image ls --filter=reference='rag-prepush-api:*'`; remove a particular
+stale tag with `docker image rm rag-prepush-api:old-digest`, substituting its
+exact tag from the listing. The repository-wide settings test runs in that image with
 --network none, the checkout mounted read-only at /repo, and
 RAG_TEST_API_DIR=/repo/api. The runner treats skipped tests and empty test
 discovery as failures. It then discovers and runs every
@@ -1237,7 +1242,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
-| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `15_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |

@@ -24,14 +24,14 @@ documentation improvements are all welcome.
    [scripts/verify/README.md](scripts/verify/README.md). It complements, but
    does not replace, the verification suite below.
 4. Run the verification suite. It runs on a disposable verify project, never
-   on your own stack: stack.sh builds your branch as compose project rag-verify
+   on your own stack: `stack.sh` builds your branch as compose project `rag-verify`
    on port 8081, with its own empty volumes, runs the suite and removes the
    project again.
 
-   ~~~bash
+   ```bash
    bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
    RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
-   ~~~
+   ```
 
    The suite exits non-zero if any check fails. See
    [scripts/verify/README.md](scripts/verify/README.md) for details.
