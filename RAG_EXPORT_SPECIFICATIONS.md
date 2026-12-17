@@ -238,6 +238,7 @@ ragpkg-.../
 ├── collection.json         schema, stored embedding_model, index type, distance metric, HNSW params
 ├── chunks.jsonl            one object per line; §4.5
 ├── ingest_config.json      present if the collection has one
+├── answer_config.json      present if the collection has answer settings (#1106)
 ├── retrieval_config.json   §3.1
 ├── retrieve.py             generated; §5
 ├── goldstandard/
@@ -259,9 +260,18 @@ it list the package as unreadable, is in §4.4 (#451).
 An export reads the collection's chunks and its retained sources at one point in
 time: it holds the collection's writer guard for its whole run (§6.1, #509), and
 every writer of chunks or retained sources takes that guard. The configuration
-files (`ingest_config.json`, `retrieval_config.json`) and the evaluation sessions
+files (`ingest_config.json`, `answer_config.json`, `retrieval_config.json`) and the evaluation sessions
 are written by routes that don't take it, so each of those files in a package is
 coherent on its own but may be newer than the chunks.
+
+`answer_config.json` holds the collection's answer settings (`SPECIFICATIONS.md`
+§3.1.4, #1106), in the shape `POST /answer/config` takes. A collection with none has
+no such file. Saved settings that can't be used, a file that can't be read or isn't
+JSON included, fail the export before any chunk is read: a package without them would
+import as a collection that answers without its rules. The job error names the fields
+at fault, never their text. `package_format` stays 1: an older version imports the
+package and ignores the file. `retrieve.py` asks `POST /query`, so the settings of the
+collection it asks apply to its answers too.
 
 `ingest_config.json` holds the collection's saved chunking settings as import
 check 4c (§6.2) would restore them (#515): checked with the `POST /ingest/config`
@@ -635,6 +645,7 @@ Checks run in this order and stop at the first failure:
 | 4a | Every evaluation sidecar has a valid session schema, generated session ID, matching collection and unique identity within the package; the local session storage directory is a regular directory inside the upload directory | `PACKAGE_CORRUPT`, naming the sidecar |
 | 4b | Optional retrieval settings are a JSON object satisfying the API save schema, normalized with its defaults and numeric conversion | `PACKAGE_CORRUPT`, naming `retrieval_config.json` |
 | 4c | Optional ingest settings are a JSON object satisfying the API save schema, except the chunk bounds, normalized with its defaults and numeric conversion | `PACKAGE_CORRUPT`, naming `ingest_config.json` |
+| 4d | Optional answer settings are a JSON object satisfying the API save schema, in a regular file (#1106) | `PACKAGE_CORRUPT`, naming `answer_config.json` |
 | 5 | Collection name collision | resolved per `on_conflict` |
 
 Check 1 for an encrypted package decrypts it as a stream into the tar reader:
@@ -754,6 +765,15 @@ supported. Invalid JSON, non-object settings, a non-regular file, an unknown
 refusals in every conflict mode, with the message `Invalid ingest settings.`.
 Without this check such a package imported as `completed` and left the
 collection's chunking configuration unreadable.
+
+Check 4d does the same for `answer_config.json` (#1106), with the `POST
+/answer/config` save schema and the message `Invalid answer settings.`, which never
+repeats their text. Unlike the other two kinds, the settings are saved when a
+collection is created and before its first chunk, for the staging copy as for the
+target, bound to its name; with no file in the package, any left under that name are
+removed at the same point. So neither ever answers from the package's chunks without
+the package's rules or with an older collection's. Nothing is saved or removed when
+the create fails, and a failed build removes them with the collection it built.
 
 Check 4a runs before bundled-model installation, collection creation/deletion,
 or restoring any sidecar. All sessions MUST be preflighted together, including
@@ -1006,7 +1026,7 @@ first request, which is what makes this safe.
 | Extraction workspace (`import-*`, `rechunk-*` under `UPLOAD_DIR`) | the directory name prefix | delete the abandoned workspace; recovery sidecars are stored outside it |
 | Interrupted export (#377, #423) | the name at the top of the folder: an `export-*` staging directory in `UPLOAD_DIR` (#549); in `EXPORTS_DIR`, a `.build-*` staging directory left by earlier versions and the `.<stem>.tar.gz.partial`, `.<stem>.tar.gz.age.partial` (#27) and `.<stem>.tar.gz.age.key.partial` (#676) temporary files | delete it only when it is the kind its name promises (a real directory, a regular file); a link with such a name is kept and no link is followed; completed packages and look-alike names are kept; a removal that fails is logged, and a sweep that fails as a whole is logged and startup carries on |
 | Interrupted bundled-model install (#945, #969) | a `sha256-<64 hex>.<8 characters>.partial` file at the top of the model store's `models/blobs/`, the name an install's temporary blob copy has, and a `<tag>.<8 characters>.partial` file at the top of a model's folder under `models/manifests/registry.ollama.ai/library/`, the name its temporary manifest copy has (#969), only when rag-docker runs that store's Ollama (not with an external Ollama, #673) and the store is mounted | delete it when it is a regular file (a link is kept, never followed); real blobs, Ollama's other files, look-alike names, anything in a sub-folder and the real manifests are kept; a missing folder is not created; one that can't be removed is logged and kept, a model folder that can't be read is logged and the other folders are still swept (#982), and a sweep that fails is logged and startup carries on; a model tag of the `<tag>.<8 characters>.partial` shape is refused, so rag-docker never installs a manifest this would remove (#982) |
-| Interrupted ingest or retrieval settings save (#488) | a `.<name>.json.<8 random>.tmp` file at the top of `UPLOAD_DIR/ingest_configs/` or `UPLOAD_DIR/retrieval_configs/`, the name a save's temporary file has | delete it (a link is removed, never followed); the saved settings, other names and anything in a sub-folder are kept; one that can't be removed is logged and kept, a missing folder is not created, and a folder's sweep that fails is logged and startup carries on |
+| Interrupted ingest, retrieval or answer settings save (#488, #1106) | a `.<name>.json.<8 random>.tmp` file at the top of `UPLOAD_DIR/ingest_configs/`, `UPLOAD_DIR/retrieval_configs/` or `UPLOAD_DIR/answer_configs/`, the name a save's temporary file has | delete it (a link is removed, never followed); the saved settings, other names and anything in a sub-folder are kept; one that can't be removed is logged and kept, a missing folder is not created, and a folder's sweep that fails is logged and startup carries on |
 | Job record left `queued` or `running` | its file under `UPLOAD_DIR/jobs/<kind>/` | mark it interrupted: export, import and tune `failed` with `INTERRUPTED`, ingest `partial` (a file was stored) or `failed`; keep the newest 200 records per kind, at startup and while the API runs (only finished records are removed, #309). A job record never authorizes or blocks any cleanup above |
 
 Recovery ownership is atomic and flushed before the destructive step. Cleanup
@@ -1165,7 +1185,7 @@ when Weaviate is available.
 
 ## 8. Lifecycle Rules
 
-1. Deleting a collection deletes its sources, its ingest and retrieval configs,
+1. Deleting a collection deletes its sources, its ingest, retrieval and answer configs,
    and leaves its gold-standard sessions orphaned per rule 4 below.
 2. Exports in `./exports` are never deleted automatically.
 3. Import never modifies the package file.
@@ -1331,6 +1351,7 @@ All use the existing envelope, `{"error": {"code", "message", "detail"}}`.
 | E48 | Re-embedding from stored chunk text and reindexing read and copy the collection a page at a time; a reindex verifies every copy against a disk-backed fingerprint snapshot of the original, removed after the job (#583), by `reindex_cases.py`'s `test_reindex_copies_stream_without_holding_the_collection`, `test_reembed_reads_stored_chunks_lazily_on_every_pass` and `test_record_snapshot_is_removed_after_success_and_failure` |
 | E50 | Two exports of the same chunks, read with their keys and their `properties` keys in different orders, write byte-identical `chunks.jsonl` files whose lines have sorted keys at every level, and get the same `<id8>` (§4.5, #863), by `test_export_encryption.py`'s `SortedChunkKeys` |
 | E51 | Each bundled model has its own `models/<name>/<tag>/` folder, and a name with no tag is bundled and installed as `latest`: two tags of one name (an embedding model `foo:a` and an answer LLM `foo:b`) are both bundled and each installed as itself; a folder serves only the name and tag it holds, so an answer LLM `bar:y` gets the "absent, not bundled" note from a package that bundles `bar:x`, and an embedding model `foo:b` fails `EMBEDDING_MODEL_MISSING` from one that bundles only `foo:a`, with neither tag installed. A `models/<name>/` folder from before #487 holds the one tag of that name the package manifest names, a folder named without a tag included, and counts as not bundled when the manifest names two tags of it (#487), by `test_retrieval_import.py` (`ModelTagFolderTests`) |
+| E55 | A collection's answer settings round-trip: an export holds `answer_config.json` only when some are saved, an import saves them for its target (the renamed one with `rename`) before the first chunk, and a package without them leaves the target with none; settings the API wouldn't save are refused `PACKAGE_CORRUPT`, naming the file, before live mutation in all conflict modes, and saved ones that can't be used fail the export (#1106), by `test_answer_config.py` |
 
 ---
 

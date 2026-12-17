@@ -67,8 +67,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   `docker-compose.external-ollama.yml`, `proxy/ollama-relay.conf.template`,
   `scripts/check-external-ollama.sh`, `api/ollama_check.py`.
 - **Hosted Claude as the answer model:** an overlay makes a Claude model answer questions through the
-  Anthropic API, with the key from a file. **Each question and the passages retrieved for it leave the
-  host.** Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
+  Anthropic API, with the key from a file. **Each question, the passages retrieved for it and the
+  collection's answer instructions leave the host.** A collection's saved temperature isn't sent: Claude
+  models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
   Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
   Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
 
@@ -169,6 +170,11 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Saved retrieval settings per collection:** `GET /api/retrieval/config/{collection}`,
   `POST /api/retrieval/config`. Where: `api/routers/retrieval_config.py`,
   `api/services/retrieval_config.py`.
+- **Saved answer settings per collection:** rules, scope, set replies, hand-off topics and a
+  temperature for that collection's answers, added to the built-in prompt:
+  `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
+  the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
+  Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
   service; the cause is logged, not sent. With hosted Claude, its other failures (rate limit, refused
   key, billing, unknown model, declined or cut-off answer) are `ANSWER_MODEL_ERROR` with a `reason`,

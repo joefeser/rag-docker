@@ -10,10 +10,11 @@ from auth import access
 from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
+from services.answer_config import InvalidAnswerSettings
 from services import rag_pipeline
 from services import weaviate_client as wc
 from services.anthropic_client import AnswerModelError
-from utils import api_error, collection_check_unavailable
+from utils import answer_settings_invalid, api_error, collection_check_unavailable
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -101,6 +102,9 @@ async def run_query(body: QueryRequest, request: Request = None):
         return _unavailable(body.collection, exc)
     except AnswerModelError as exc:
         return _hosted_failure(body.collection, exc)
+    except InvalidAnswerSettings:
+        # Logged where it was read; an answer without the rules would be wrong (#1106).
+        return answer_settings_invalid(body.collection, "The question was not answered")
 
     await metrics.record(
         collection=body.collection,

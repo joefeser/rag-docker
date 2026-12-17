@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from config import settings
 from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
+from services import answer_config
 from services import goldstandard
 from services import ingest_config
 # One copy of the cap text, shared with the ZIP caps (#599).
@@ -414,6 +415,19 @@ def _ingest_config(collection: str) -> dict | None:
                      "then export again.") from cause
 
 
+def _answer_config(collection: str) -> dict | None:
+    """The collection's answer settings (#1106), or None when it has none saved.
+
+    Runs before any chunk is read, like the others. Settings that can't be used
+    fail the export: a package without them would answer without its rules.
+    """
+    try:
+        return answer_config.load(collection)
+    except answer_config.InvalidAnswerSettings as exc:
+        raise ValueError(f"Saved answer settings for '{collection}' are invalid: {exc.problems}. "
+                         "Save this collection's answer settings again, then export again.") from None
+
+
 def _goldstandard_sessions(collection: str) -> list[dict]:
     # Preserve export's detached on-disk snapshots. The cache contains live
     # generation/edit objects, which must not change during JSON serialization.
@@ -541,6 +555,7 @@ def build(
         # Settings first: a bad config fails before any chunk is streamed.
         retrieval_cfg, is_default = _export_retrieval_settings(collection, warnings)
         ingest_cfg = _ingest_config(collection)
+        answer_cfg = _answer_config(collection)
 
         collection_cfg = wc._collection_config_sync(collection)
         stored_model = collection_cfg.get("embedding_model")
@@ -602,6 +617,8 @@ def build(
         # 3. configs, checked before the chunks were read
         if ingest_cfg is not None:
             b.add_json("ingest_config.json", ingest_cfg)
+        if answer_cfg is not None:
+            b.add_json("answer_config.json", answer_cfg)
 
         has_saved_retrieval = not is_default
         b.add_json("retrieval_config.json", retrieval_cfg)

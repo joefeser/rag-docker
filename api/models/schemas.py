@@ -1,4 +1,5 @@
 from __future__ import annotations
+import unicodedata
 from typing import Any, Optional, Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, BeforeValidator, ValidationError, field_validator, model_validator, SecretStr, StrictInt
 
@@ -225,6 +226,77 @@ class RetrievalConfigResponse(BaseModel):
     alpha: Annotated[float, Field(allow_inf_nan=False)]   # JSON has no NaN (#477)
     ef: Optional[int]
     response_format: str
+    is_default: bool
+
+
+# ── Answer settings (#1106) ───────────────────────────────────────────────────
+
+ANSWER_TOPICS_MAX = 10
+ANSWER_TOPIC_MAX = 100
+
+
+def _answer_text(value):
+    """Cleaned before its length is checked: one kind of line end, no control
+    characters, no lone surrogates (they can't be sent to the model), trimmed.
+    A value that isn't text goes on to the type check, which refuses it. No
+    message repeats the text."""
+    if not isinstance(value, str):
+        return value
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    for char in value:
+        category = unicodedata.category(char)
+        if category == "Cs" or (category == "Cc" and char not in "\n\t"):
+            raise ValueError("must not hold control characters or lone surrogates")
+    return value.strip()
+
+
+def _optional_answer_text(value):
+    """Empty text turns the setting off, like null."""
+    value = _answer_text(value)
+    return None if value == "" else value
+
+
+def _answer_topic(value):
+    value = _answer_text(value)
+    if isinstance(value, str) and ("\n" in value or "\t" in value):
+        raise ValueError("must be one line, without tabs")
+    return value
+
+
+AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
+AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
+AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
+
+
+class SaveAnswerConfigBody(BaseModel):
+    """How one collection's questions are answered. Every setting is optional,
+    and one left out changes nothing."""
+    # An error about these settings never repeats their text.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    collection: CollectionName
+    rules: AnswerRules = None
+    scope: AnswerText = None
+    out_of_scope_reply: AnswerText = None
+    no_answer_reply: AnswerText = None
+    handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
+    handoff_reply: AnswerText = None
+    temperature: Optional[AnswerTemperature] = None
+
+    @model_validator(mode="after")
+    def _settings_that_work_together(self):
+        # Each of these alone would be saved and then do nothing.
+        if self.out_of_scope_reply is not None and self.scope is None:
+            raise ValueError("out_of_scope_reply needs scope")
+        if self.handoff_topics and self.handoff_reply is None:
+            raise ValueError("handoff_topics needs handoff_reply")
+        if self.handoff_reply is not None and not self.handoff_topics:
+            raise ValueError("handoff_reply needs handoff_topics")
+        return self
+
+
+class AnswerConfigResponse(SaveAnswerConfigBody):
     is_default: bool
 
 

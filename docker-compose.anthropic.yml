@@ -7,10 +7,12 @@
 #
 # and after any of the other mode files, when you use one of them too.
 #
-# DATA LEAVES THIS HOST: each question, and the passages retrieved for it (with
-# their file names, in the engineer format), are sent to Anthropic, and Anthropic
-# bills your account for them. Embeddings, retrieval, document preparation and
-# gold standard pairs stay on this host.
+# DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
+# file names, in the engineer format) and the collection's answer instructions
+# (its saved rules, scope, set replies and hand-off topics) are sent to Anthropic,
+# and Anthropic bills your account for them. A saved temperature isn't sent.
+# Embeddings, retrieval, document preparation and gold standard pairs stay on
+# this host.
 #
 # What this changes: only the api service. It gets the provider, the model and
 # the key file, mounted as a Compose secret at /run/secrets/anthropic_api_key.

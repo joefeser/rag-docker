@@ -1,6 +1,6 @@
 """The optional hosted answer model (#1105): its settings, the request sent to
-the Anthropic API, every failure, where the key must not appear, the health and
-model checks, and the overlay.
+the Anthropic API, every failure, where the key must not appear, a collection's
+answer settings with each provider, the health and model checks, and the overlay.
 
 The Anthropic API is mocked at the HTTP transport, under the real SDK: no
 network, no key. Runs with the API's dependencies: in the built API image with
@@ -33,6 +33,7 @@ import httpx
 import httpx2
 from pydantic import SecretStr, ValidationError
 
+import test_answer_config as rules  # the script's own directory: collections with answer settings (#1106)
 import config
 from config import settings
 from models.schemas import QueryRequest
@@ -462,6 +463,100 @@ class QueryTests(unittest.TestCase):
         response = self.ask(chat=AsyncMock(side_effect=httpx.ConnectError("x")))
         self.assertEqual(response.status_code, 503)
         self.assertIn("Ollama", json.loads(response.body)["error"]["message"])
+
+
+# ── A collection's answer settings (#1106), with each provider ───────────────
+
+class CollectionRulesTests(rules.RouteCase):
+    """The same settings give both providers the same prompt; `test_answer_config.py`
+    has what that prompt must be."""
+
+    def claude(self, collection="Corpus", response_format="end_user"):
+        """The (rewrite, answer) requests Claude gets for one question."""
+        rules.Ollama.bodies = []
+        with hosted() as calls:
+            asyncio.run(self.query(collection, response_format))
+        self.assertEqual(rules.Ollama.bodies, [])       # none went to the local model
+        self.assertEqual(len(calls.requests), 2)
+        return [json.loads(request.content) for request in calls.requests]
+
+    def test_every_setting_reaches_both_providers_alike(self):
+        cases = (None, {}, {"temperature": 0}, {"temperature": 0.2}, {"rules": "R1"}, {"scope": "S1"},
+                 {"scope": "S1", "out_of_scope_reply": "O1"}, {"no_answer_reply": "N1"},
+                 {"handoff_topics": ["T1"], "handoff_reply": "H1"}, rules.FULL)
+        for fields in cases:
+            if fields is not None:
+                self.put("Corpus", **fields)
+            texts = [text for name, value in (fields or {}).items() if name != "temperature"
+                     for text in (value if isinstance(value, list) else [value])]
+            for response_format, base in rules.BASES.items():
+                with self.subTest(fields=fields, response_format=response_format):
+                    local = self.ask(response_format=response_format)
+                    claude = self.claude(response_format=response_format)
+                    for ours, theirs in zip(local, claude):
+                        system, user = (m["content"] for m in ours["messages"])
+                        # The whole request, so no temperature or other option is in it.
+                        self.assertEqual(theirs, {"model": "claude-opus-5-5", "max_tokens": 16000, "system": system,
+                                                  "messages": [{"role": "user", "content": user}]})
+                    self.assertEqual(claude[0]["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                    if texts:
+                        self.assertTrue(claude[1]["system"].startswith(base + "\n\n"))
+                        self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
+                        for text in texts:
+                            self.assertIn(text, claude[1]["system"])
+                    else:
+                        self.assertEqual(claude[1]["system"], base)
+                    # The local model still gets the temperature, with the answer only.
+                    self.assertNotIn("temperature", local[0]["options"])
+                    self.assertEqual(local[1]["options"].get("temperature"), (fields or {}).get("temperature"))
+
+    def test_claude_gets_only_the_named_collections_settings(self):
+        self.cols.create("Plain")
+        self.put("Corpus", rules="corpus-rule", temperature=0)
+        self.put("Other", rules="other-rule")
+        names = ("Corpus", "Other", "Plain")
+
+        async def slow(request):
+            await asyncio.sleep(0)                      # lets questions asked together interleave
+            return reply()(request)
+
+        async def together():
+            await asyncio.gather(*(self.query(name) for name in names * 5))
+        with hosted(slow) as calls:
+            asyncio.run(together())
+        bodies = [json.loads(request.content) for request in calls.requests]
+        answers = [body for body in bodies if "a passage of " in body["messages"][0]["content"]]
+        self.assertEqual((len(bodies), len(answers)), (30, 15))
+        answers += [self.claude(name)[1] for name in names]     # and one after the other
+        for body in answers:
+            name = next(n for n in names if f"a passage of {n}" in body["messages"][0]["content"])
+            for owner, text in (("Corpus", "corpus-rule"), ("Other", "other-rule")):
+                self.assertEqual(text in body["system"], name == owner, (name, body["system"]))
+            if name == "Plain":
+                self.assertEqual(body["system"], rag_pipeline.SYNTHESIS_END_USER_SYSTEM)
+
+    def test_damaged_settings_send_nothing_to_claude(self):
+        self.put("Corpus", rules="Be brief.")
+        self.path("Corpus").write_text("{")
+        with hosted() as calls, self.assertLogs("services.answer_config", "WARNING"):
+            self.code(self.question(), 409, "ANSWER_SETTINGS_INVALID")
+            self.assertEqual(calls.requests, [])
+            self.assertEqual(self.save(rules="repaired").status_code, 201)
+            self.assertEqual(self.question().status_code, 200)
+            self.assertIn("repaired", json.loads(calls.requests[1].content)["system"])
+        self.assertEqual(rules.Ollama.bodies, [])
+
+    def test_a_failed_call_does_not_repeat_the_settings(self):
+        self.put("Corpus", rules=rules.MARK)
+        refused = reply(400, {"type": "error", "error": {"type": "x", "message": rules.MARK}})
+
+        def handler(request):
+            return (refused if rules.MARK in request.content.decode() else reply())(request)
+        with hosted(handler) as calls, all_logs() as logs:
+            answer = self.question()
+        self.assertEqual(len(calls.requests), 2)        # the answer's call carried them, and failed
+        self.code(answer, 502, "ANSWER_MODEL_ERROR")
+        self.assertNotIn("Zebra", answer.text + logs.getvalue())
 
 
 # ── Health and model checks ──────────────────────────────────────────────────

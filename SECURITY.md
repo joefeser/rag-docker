@@ -27,9 +27,9 @@ This platform is built to run locally. Its API requires an account for every
 request but `/health` and the login (#25).
 
 - **Hosted answers send data out, only if you turn them on.** With
-  `docker-compose.anthropic.yml` (#1105), each question and the passages
-  retrieved for it are sent to the Anthropic API over HTTPS, always to
-  `api.anthropic.com`, and are then under Anthropic's terms. The API key is read
+  `docker-compose.anthropic.yml` (#1105), each question, the passages
+  retrieved for it and the collection's answer instructions (#1106) are sent to
+  the Anthropic API over HTTPS, always to `api.anthropic.com`, and are then under Anthropic's terms. The API key is read
   from a file at start, kept in memory, and never written to a log, the audit
   log, telemetry, a backup, a package or a response. Anyone who can run Docker
   commands on the host, or read the key file, can read the key. It is off by
