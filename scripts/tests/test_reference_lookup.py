@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_answer_config as answers  # the script's own directory; puts the API on the path
+import test_anthropic_answer as anthropic  # its mocked Anthropic API (#1105)
 
 from pydantic import ValidationError
 
@@ -538,6 +539,49 @@ class QueryTests(ApiCase):
         for text in ("\n".join(records), json.dumps(list(audit.newest_first()))):
             self.assertNotIn("Quagga", text)
             self.assertNotIn("Zebra", text)
+
+
+class HostedAnswerTests(ApiCase):
+    """With a hosted answer model (#1105), a source's text never leaves the host."""
+
+    def test_the_hosted_model_gets_the_names_and_never_the_text(self):
+        for response_format in ("end_user", "engineer"):
+            with self.subTest(response_format), anthropic.hosted() as calls:
+                body = self.question("What does Riv. 4:8 mean?", response_format=response_format).json()
+                self.assertEqual(body["reference_text"], BLOCK)
+                self.assertEqual(body["answer"], f"{BLOCK}\n\nAnswer from the documents:\n\nSeven days.")
+                self.assertEqual(len(calls.requests), 2)
+                for request in calls.requests:
+                    for private in ("Zebra", LABEL):
+                        self.assertNotIn(private, f"{request.url} {request.headers} {request.content.decode()}")
+                rewrite, answer = (json.loads(request.content) for request in calls.requests)
+                self.assertEqual(rewrite["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                self.assertIn("\n- Rivers 4:8\n", answer["system"])
+                self.assertTrue(answer["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
+                self.assertEqual(answers.Ollama.bodies, [])
+
+    def test_a_reply_without_a_model_sends_nothing(self):
+        many = " and ".join(f"Rivers 4:{verse}" for verse in range(1, 13)) + ", " + \
+            " and ".join(f"Rivers 9:{verse}" for verse in range(1, 13))
+        for question, text in (("Rivers 9:9", "was not found"), ("Ponds 4:8", "could mean more than one text"),
+                               ("Rivers 4:8 and Rivers 9:9", "was not found"), (many, "more text than can be shown")):
+            with self.subTest(question=question[:40]), anthropic.hosted() as calls:
+                body = self.question(question).json()
+                self.assertIn(text, body["answer"])
+                self.assertEqual(body["answer"], body["reference_text"])
+                self.assertEqual((calls.requests, answers.Ollama.bodies, self.retrievals), ([], [], []))
+
+    def test_an_unusable_source_sends_nothing(self):
+        self.source.unlink()
+        with anthropic.hosted() as calls, self.assertLogs("services.reference_source", "WARNING"):
+            self.code(self.question("Rivers 4:8"), 409, "REFERENCE_SOURCE_INVALID")
+        self.assertEqual((calls.requests, answers.Ollama.bodies), ([], []))
+
+    def test_a_failed_hosted_call_does_not_repeat_the_text(self):
+        with anthropic.hosted(anthropic.error(400)), anthropic.all_logs() as logs:
+            answer = self.question("Rivers 4:8")
+        self.code(answer, 502, "ANSWER_MODEL_ERROR")
+        self.assertNotIn("Zebra", answer.text + logs.getvalue())
 
 
 class UnusableSourceTests(ApiCase):

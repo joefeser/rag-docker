@@ -25,7 +25,16 @@ class ImageIdentityTests(unittest.TestCase):
             context = Path(temp)
             (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
             (context / 'requirements.txt').write_text('fastapi==1.0\n')
-            with patch.object(prepush_cache.os, 'walk', side_effect=OSError('unreadable context')):
+            unreadable = context / 'unreadable'
+            unreadable.mkdir()
+            scandir = prepush_cache.os.scandir
+
+            def fail_unreadable(path):
+                if Path(path).resolve() == unreadable.resolve():
+                    raise OSError('unreadable context')
+                return scandir(path)
+
+            with patch.object(prepush_cache.os, 'scandir', side_effect=fail_unreadable):
                 with self.assertRaisesRegex(OSError, 'unreadable context'):
                     prepush_cache.input_digest(context)
 
@@ -51,6 +60,68 @@ class ImageIdentityTests(unittest.TestCase):
             requirements.write_text('fastapi==1.0\n')
             source.write_text('value = 2\n')
             self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+    def test_dockerignored_entries_do_not_change_the_image_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            (context / '.dockerignore').write_text('__pycache__/\n**/__pycache__/\n')
+            (context / 'main.py').write_text('value = 1\n')
+            root_cache = context / '__pycache__'
+            nested_cache = context / 'package' / '__pycache__'
+            root_cache.mkdir()
+            nested_cache.mkdir(parents=True)
+            (root_cache / 'module.pyc').write_bytes(b'first root cache')
+            (nested_cache / 'module.pyc').write_bytes(b'first nested cache')
+            first = prepush_cache.input_digest(context)
+            (root_cache / 'module.pyc').write_bytes(b'changed root cache')
+            (nested_cache / 'module.pyc').write_bytes(b'changed nested cache')
+            (nested_cache / 'new.pyc').write_bytes(b'new ignored cache')
+            self.assertEqual(prepush_cache.input_digest(context), first)
+            (context / '.dockerignore').write_text(
+                '__pycache__/\n**/__pycache__/\n*.tmp\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+            rules_changed = prepush_cache.input_digest(context)
+            (context / 'main.py').write_text('value = 2\n')
+            self.assertNotEqual(prepush_cache.input_digest(context), rules_changed)
+
+    def test_symlinks_are_hashed_without_following_their_targets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            context = base / 'api'
+            context.mkdir()
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            target_a = base / 'target-a'
+            target_b = base / 'target-b'
+            target_a.write_text('not in the build context\n')
+            target_b.write_text('also not in the build context\n')
+            link = context / 'external-link'
+            link.symlink_to(target_a)
+            first = prepush_cache.input_digest(context)
+            target_a.write_text('changed target outside the build context\n')
+            self.assertEqual(prepush_cache.input_digest(context), first)
+            link.unlink()
+            link.symlink_to(target_b)
+            self.assertNotEqual(prepush_cache.input_digest(context), first)
+
+    def test_unsupported_context_entries_fail_closed(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('FIFO entries are not supported on this platform')
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / 'Dockerfile').write_text('FROM python:3.11-slim\n')
+            (context / 'requirements.txt').write_text('fastapi==1.0\n')
+            os.mkfifo(context / 'unsupported-fifo')
+            with self.assertRaisesRegex(ValueError, 'unsupported API build-context entry'):
+                prepush_cache.input_digest(context)
+
+    def test_image_tag_rejects_malformed_digests(self):
+        for malformed in ('a' * 63, 'A' * 64, 'g' * 64):
+            with self.subTest(digest=malformed[:8]):
+                with self.assertRaisesRegex(ValueError, 'lowercase SHA-256'):
+                    prepush_cache.image_tag(malformed)
 
 
 class RunnerTests(unittest.TestCase):
@@ -82,6 +153,14 @@ class RunnerTests(unittest.TestCase):
                 ' def test_ok(self): self.assertTrue(True)\n')
             ok, details = prepush_runner.run_test_file(test_file)
             self.assertTrue(ok, details)
+
+    def test_runner_rejects_module_system_exit_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            test_file = Path(temp) / 'exits.py'
+            test_file.write_text('import sys\nsys.exit(0)\n')
+            ok, details = prepush_runner.run_test_file(test_file)
+            self.assertFalse(ok)
+            self.assertIn('SystemExit(0)', details)
 
 
 class GateIsolationTests(unittest.TestCase):
@@ -225,6 +304,19 @@ class GateRunTests(unittest.TestCase):
         self.assertIn('build', [call[0] for call in calls])
         self.assertIn('API image built for this checkout', changed.stdout)
 
+    def test_gate_fails_when_no_implementation_checks_are_discovered(self):
+        (self.root / 'scripts/tests/test_fixture_implementation.py').unlink()
+        result, _ = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('no test_*_implementation.py files were discovered', result.stderr)
+
+    def test_gate_fails_before_docker_when_a_prerequisite_is_missing(self):
+        (self.root / 'api/requirements.txt').unlink()
+        result, calls = self.gate()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('pre-push prerequisites', result.stderr)
+        self.assertEqual(calls, [])
+
     def test_gate_fails_when_an_embedded_copy_check_fails(self):
         (self.root / 'scripts/tests/test_fixture_implementation.py').write_text(
             PASSING_TEST.replace('self.assertTrue(True)', 'self.fail("copy drift")'))
@@ -236,6 +328,8 @@ class GateRunTests(unittest.TestCase):
     def test_gate_fails_closed_on_skipped_or_empty_settings_checks(self):
         settings = self.root / 'scripts/tests/test_settings_validation.py'
         cases = (
+            ('failed', PASSING_TEST.replace('self.assertTrue(True)',
+                                            'self.fail("settings validation failed")')),
             ('skipped', PASSING_TEST.replace('self.assertTrue(True)',
                                              'self.skipTest("fixture skip")')),
             ('empty', '# no checks discovered\n'),

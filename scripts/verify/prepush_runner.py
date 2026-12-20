@@ -20,7 +20,7 @@ def run_test_file(test_file):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         suite = unittest.defaultTestLoader.loadTestsFromModule(module)
-    except Exception as error:
+    except (Exception, SystemExit) as error:
         return False, 'could not discover {}: {!r}'.format(path, error)
 
     count = suite.countTestCases()

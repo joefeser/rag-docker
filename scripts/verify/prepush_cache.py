@@ -1,14 +1,69 @@
 #!/usr/bin/env python3
 """Content identity for the stack-free pre-push API image."""
+import fnmatch
 import hashlib
 import os
 import stat
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
+def _dockerignore_patterns(root):
+    """Read Docker-style ignore patterns in their declared order."""
+    ignore_file = root / '.dockerignore'
+    if not ignore_file.is_file():
+        return []
+    patterns = []
+    for line in ignore_file.read_text().splitlines():
+        pattern = line.strip()
+        if not pattern or pattern.startswith('#'):
+            continue
+        negated = pattern.startswith('!')
+        if negated:
+            pattern = pattern[1:]
+        pattern = pattern.replace('\\', '/').strip('/')
+        if not pattern or pattern == '.':
+            continue
+        patterns.append((pattern, negated))
+    return patterns
+
+
+def _pattern_matches(path, pattern):
+    """Match path components, with Docker's ** extension for any depth."""
+    path_parts = tuple(path.split('/'))
+    pattern_parts = tuple(pattern.split('/'))
+
+    @lru_cache(maxsize=None)
+    def matches(pattern_index, path_index):
+        if pattern_index == len(pattern_parts):
+            return path_index == len(path_parts)
+        part = pattern_parts[pattern_index]
+        if part == '**':
+            if pattern_index + 1 == len(pattern_parts):
+                return True
+            return any(matches(pattern_index + 1, next_path)
+                       for next_path in range(path_index, len(path_parts) + 1))
+        return (path_index < len(path_parts)
+                and fnmatch.fnmatchcase(path_parts[path_index], part)
+                and matches(pattern_index + 1, path_index + 1))
+
+    return matches(0, 0)
+
+
+def _is_dockerignored(relative, patterns):
+    """Apply ordered ignore and exception patterns to a path and its parents."""
+    parts = relative.split('/')
+    ignored = False
+    for pattern, negated in patterns:
+        if any(_pattern_matches('/'.join(parts[:end]), pattern)
+               for end in range(len(parts), 0, -1)):
+            ignored = not negated
+    return ignored
+
+
 def input_digest(api_context):
-    """Hash every file-like input in the API Docker build context."""
+    """Hash Dockerfile, ignore rules, and the effective API build context."""
     root = Path(api_context).resolve()
     if not root.is_dir():
         raise ValueError('API build context is not a directory: {}'.format(root))
@@ -18,6 +73,16 @@ def input_digest(api_context):
         raise ValueError('API build context needs Dockerfile and requirements.txt')
 
     digest = hashlib.sha256()
+    # Docker sends these control files to the builder separately; they are not
+    # COPY inputs, but both affect the image or the effective context.
+    for name in ('Dockerfile', '.dockerignore'):
+        path = root / name
+        data = path.read_bytes() if path.is_file() else b''
+        digest.update(b'control\0' + name.encode('utf-8') + b'\0'
+                      + str(len(data)).encode('ascii') + b'\0' + data + b'\0')
+
+    patterns = _dockerignore_patterns(root)
+    has_negations = any(negated for _, negated in patterns)
     entries = []
 
     def fail_walk(error):
@@ -25,9 +90,22 @@ def input_digest(api_context):
 
     for current, directories, files in os.walk(root, topdown=True, onerror=fail_walk, followlinks=False):
         current_path = Path(current)
-        for name in directories + files:
+        traversed = []
+        for name in directories:
             path = current_path / name
-            entries.append(path)
+            relative = path.relative_to(root).as_posix()
+            ignored = _is_dockerignored(relative, patterns)
+            if not ignored:
+                entries.append(path)
+            if not ignored or has_negations:
+                traversed.append(name)
+        directories[:] = traversed
+        for name in files:
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if not _is_dockerignored(relative, patterns):
+                entries.append(path)
+
     for path in sorted(entries, key=lambda item: item.relative_to(root).as_posix()):
         relative = path.relative_to(root).as_posix().encode('utf-8')
         mode = stat.S_IMODE(path.lstat().st_mode)

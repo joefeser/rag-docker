@@ -19,6 +19,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 | Model server | Ollama `0.3.14` (`ollama/ollama:0.3.14`) | `docker-compose.yml` |
 | LLM (default) | `llama3.1:8b`, for both the build LLM and the answer LLM | `LLM_MODEL` in `docker-compose.yml`; fallback in `api/config.py` and `ollama/models.sh` |
 | Build / answer LLM | empty by default, so both fall back to `LLM_MODEL` | `BUILD_LLM_MODEL`, `ANSWER_LLM_MODEL` in `docker-compose.yml` |
+| Hosted answer model (opt-in, off by default) | `claude-opus-5-5` through the Anthropic API (`anthropic` `2.22.0`) | `ANTHROPIC_MODEL` with `docker-compose.anthropic.yml`; fallback in `api/config.py` |
 | Embedding model | `nomic-embed-text` | `EMBED_MODEL` (api) and `TEXT2VEC_OLLAMA_MODEL` (weaviate) in `docker-compose.yml`; `ollama/models.sh` |
 | In-process chunking model | `all-MiniLM-L6-v2` (semantic chunking only) | `api/services/chunker.py` |
 | Proxy | nginx `1.29-alpine` | `docker-compose.yml` |
@@ -65,6 +66,13 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   checks the host listener and the server's version and models. Where:
   `docker-compose.external-ollama.yml`, `proxy/ollama-relay.conf.template`,
   `scripts/check-external-ollama.sh`, `api/ollama_check.py`.
+- **Hosted Claude as the answer model:** an overlay makes a Claude model answer questions through the
+  Anthropic API, with the key from a file. **Each question, the passages retrieved for it, the
+  collection's answer instructions and the names of the exact references shown leave the host.** The
+  references' text is never sent. A collection's saved temperature isn't sent: Claude
+  models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
+  Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
+  Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
 
 ## Architecture and components
 
@@ -175,7 +183,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   operator is responsible for the right to show it. Where: `docker-compose.references.yml`,
   `api/services/reference_source.py`, `api/services/reference_lookup.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
-  service; the cause is logged, not sent. Where: `api/routers/query.py`.
+  service; the cause is logged, not sent. With hosted Claude, its other failures (rate limit, refused
+  key, billing, unknown model, declined or cut-off answer) are `ANSWER_MODEL_ERROR` with a `reason`,
+  and the local model never answers instead. Where: `api/routers/query.py`.
 
 ## Models
 
@@ -352,7 +362,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 ### Platforms and hardware
 
 - **Documented for Docker Desktop on macOS (Apple Silicon).** CI runs the verify suites on x86-64
-  Linux, but Windows and x86 Linux aren't supported deployment targets yet
+  Linux, but Windows, Intel Macs and x86 Linux aren't supported deployment targets yet
   ([#37](https://github.com/mikesilvers/rag-docker/issues/37)).
   The offline bundle holds the images of the machine that built it; nothing checks that the target
   has the same CPU architecture.
