@@ -13,6 +13,11 @@ check "settings embedded implementation copies match runtime" $?
 section "Settings refused before work, backends mocked (#386)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_settings_validation.py)
 check "test_settings_validation.py registered regression checks" $?
+section "Hosted answer model, the API mocked (#1105)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py)
+check "test_anthropic_answer.py registered regression checks" $?
+python3 ./anthropic_config.py "$(cd ../.. && pwd)"
+check "docker-compose.anthropic.yml adds only the api's three settings and the key's secret, with each mode file" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
