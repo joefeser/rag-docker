@@ -52,6 +52,11 @@ async def lifespan(app: FastAPI):
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted retrieval settings writes failed")
         try:
+            from services import answer_config
+            await asyncio.to_thread(answer_config.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted answer settings writes failed")
+        try:
             from services import sources
             await asyncio.to_thread(sources.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
@@ -137,6 +142,11 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        if settings.hosted_answers:
+            # A warning, so the default log level shows it (#1105).
+            log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
+                        "retrieved for it and the collection's answer instructions leave this host.",
+                        settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
         from services import ollama_startup
@@ -221,6 +231,7 @@ from services.audit import AuditMiddleware
 app.add_middleware(AuditMiddleware)
 app.add_middleware(RequestTracing)
 
+from routers import answer_config as answer_config_router
 from routers import audit as audit_router
 from routers import auth as auth_router, help as help_router, health, collections, ingest, prepare, query, goldstandard, metrics, retrieval_config, transfer, tuning
 
@@ -234,6 +245,7 @@ app.include_router(query.router)
 app.include_router(goldstandard.router)
 app.include_router(metrics.router)
 app.include_router(retrieval_config.router)
+app.include_router(answer_config_router.router)
 app.include_router(transfer.router)
 app.include_router(tuning.router)
 app.include_router(audit_router.router)

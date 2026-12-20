@@ -41,6 +41,7 @@ from auth import store as auth_store
 from config import settings
 from models.schemas import SEARCH_EF_MAX, SEARCH_EF_MIN
 from services import age_stream
+from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
@@ -646,6 +647,10 @@ def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
             f"then import again.",
             {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
     notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    if settings.hosted_answers:
+        notes.append(f"the Anthropic API ({settings.anthropic_model}) answers questions here, so "
+                     "no local answer model was checked")
+        return notes
     answer_ref = ollama_client.tagged(settings.answer_model)
     answer = _ollama_reports(settings.answer_model)
     if answer is None:
@@ -865,6 +870,25 @@ def _read_ingest_config(pkg: Path, original: str) -> dict | None:
                            {"file": "ingest_config.json"}) from exc
 
 
+def _read_answer_config(pkg: Path, collection: str) -> dict | None:
+    """The package's answer settings (#1106) bound to `collection`, or None.
+
+    Checked before any live mutation like the others: settings that can't be
+    used refuse the import, since the collection would answer without its rules.
+    """
+    path = pkg / "answer_config.json"
+    if not os.path.lexists(path):
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Answer settings must be a regular file")
+        return answer_config.validate(json.loads(path.read_text(encoding="utf-8")), collection)
+    except (OSError, ValueError, RecursionError):
+        # No cause: it could repeat the settings' text.
+        raise PackageError("PACKAGE_CORRUPT", "Invalid answer settings.",
+                           {"file": "answer_config.json"}) from None
+
+
 def _restore_sidecars(target: str, pkg: Path, original: str,
                       validated_sessions: list[dict],
                       restored_sessions: list[dict] | None = None,
@@ -923,9 +947,20 @@ def _restore_sidecars(target: str, pkg: Path, original: str,
 @telemetry.traced("rag.rebuild")
 @collection_writes.serialized("target")
 def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | None = None) -> int:
-    """Create and fill `target`. Removes it again if anything fails."""
+    """Create and fill `target`. Removes it again if anything fails.
+
+    Its answer settings (#1106) go in before its first chunk, so it never
+    answers from its content without them or with an older collection's. They
+    are written only once the create succeeded: a create that failed because
+    something else made that name first doesn't touch that collection's.
+    """
+    answers = _read_answer_config(pkg, target)
     _create_from_package(target, pkg, instance)
     try:
+        if answers is None:
+            answer_config.delete(target)
+        else:
+            answer_config.save(answers)
         return _insert_chunks(target, pkg, manifest, progress)
     except (Exception, asyncio.CancelledError) as original:
         # Spec §6.5: a failure part-way leaves no partial collection, and so does
@@ -940,6 +975,11 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
             raise PackageError("IMPORT_FAILED", f"{type(original).__name__}: {original}; "
                                f"partial target cleanup failed ({cleanup})",
                                {"collection": target, "cleanup_pending": True}) from original
+        try:
+            answer_config.delete(target)
+        except OSError:
+            # The next create or import of the name clears them.
+            _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
 
 
@@ -1051,6 +1091,7 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
+        _read_answer_config(pkg, original)                          # _build saves them
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import

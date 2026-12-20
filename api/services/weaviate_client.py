@@ -13,6 +13,7 @@ from weaviate.classes.query import MetadataQuery, Filter
 from services import collection_writes, collection_recovery
 from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
+from services import answer_config
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -160,6 +161,13 @@ def _delete_collection_sync(name: str) -> int:
     canonical_name = telemetry.call("weaviate.config", coll.config.get).name
     count = telemetry.call("weaviate.aggregate", coll.aggregate.over_all, total_count=True).total_count
     telemetry.call("weaviate.delete", client.collections.delete, canonical_name)
+    # First, so a new collection of this name is as unlikely as can be to lose
+    # its own answer settings (#1106). One that stays is cleared by the next
+    # create or import of the name, so the rest of the delete goes on.
+    try:
+        answer_config.delete(canonical_name)
+    except OSError:
+        log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
     # surfaced nowhere in the UI, so a leak here would be invisible.

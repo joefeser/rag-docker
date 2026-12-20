@@ -2,7 +2,7 @@
 
 [![Verify](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml/badge.svg?branch=develop)](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml)
 
-A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required.
+A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required. (One option, off by default, [answers questions with a hosted Claude model](#hosted-claude-anthropic-api); it needs a key and sends data out.)
 
 For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
 
@@ -20,35 +20,36 @@ For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.m
 
 ## Prerequisites
 
+- **An Apple Silicon Mac.** Windows, Intel Macs and x86 Linux aren't supported yet. Docker on a Mac has no GPU, so an answer takes about 50 s (less with short sources); [External Ollama](#external-ollama-native) uses the Mac's GPU and is faster
 - **Docker Desktop with Engine 28.0.0 or newer** (or Docker Engine 28.0.0+ with Compose v2) — [install](https://docs.docker.com/get-docker/)
 - **12 GB RAM and 2 GB swap allocated to Docker** (Docker Desktop → Settings → Resources → Memory and Swap). llama3.1:8b alone is ~6 GB resident; at 10 GB, full verification runs still hit Ollama timeouts under memory pressure, and below that the model is repeatedly evicted and reloaded and queries time out. Swap turns a short spike into a slowdown instead of a failure. Leave macOS at least 4 GB: on a 16 GB Mac, 12 GB is the practical ceiling. `/health/details` reports what Docker actually has against this recommendation
-- **20 GB disk minimum allocated to Docker, 32 GB recommended** — see [Storage requirements](#storage-requirements) below. Check your current limit before building — a small virtual disk (8 GB or so) cannot hold this stack, and the build fails partway through with a confusing error.
+- **20 GB disk minimum allocated to Docker, 32 GB recommended** — see [Storage requirements](#storage-requirements) below. The preparation area can take up to 20 GiB more by default. Check your current limit before building — a small virtual disk (8 GB or so) cannot hold this stack, and the build fails partway through with a confusing error.
 - Port **8080** free on the host — `docker-compose.yml` publishes the proxy as `127.0.0.1:8080:80`, bound to host loopback on supported engines
 
-Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
+Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. Nothing in the stack or in `install-offline.sh` checks the version for you (only the verify suite, `scripts/verify/01_infrastructure.sh`, does), so check it yourself. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
 
-No API keys, no cloud accounts, no Python or Node installs required on your machine.
+No API keys, no cloud accounts, no Python or Node installs required on your machine. (Only the optional [Hosted Claude](#hosted-claude-anthropic-api) needs an Anthropic account and key.)
 
 ### Storage requirements
 
-All of this lives inside Docker's virtual disk, not your host filesystem. Measured on a clean build (Apple Silicon, linux/arm64):
+All of this lives inside Docker's virtual disk, not your host filesystem. Image sizes are what `docker images` shows on Docker Engine 29.8.2 (Apple Silicon, linux/arm64). That counts a compressed copy of each image too, so the downloads are smaller:
 
 | What | Size | When |
 |---|---|---|
-| `ollama/ollama` image | 3.2 GB | first pull |
-| `rag-docker-api` image | 2.8 GB | build |
-| `rag-docker-ui` image | 149 MB | build |
-| `weaviate` image | 200 MB | first pull |
-| `nginx` image | 50 MB | first pull |
-| **Images after a full build** | **~6.5 GB** | |
+| `ollama/ollama` image | 4.8 GB | first pull |
+| `rag-docker-api` image | 4.0 GB | build |
+| `rag-docker-ui` image | 286 MB | build |
+| `weaviate` image | 294 MB | first pull |
+| `nginx` image | 93 MB | first pull |
+| **Images after a full build** | **~9.5 GB** | |
 | Model weights (llama3.1:8b 4.9 GB, nomic-embed-text 274 MB) | ~5.2 GB | first run, into the `ollama_models` volume |
-| **Total steady state** | **~11.7 GB** | |
+| **Total steady state** | **~14.7 GB** | |
 
 Build cache adds several GB on top, though much of it shares layers with the images rather than duplicating them. A rebuild also holds the old and new image layers at once until you prune.
 
-**Allocate 20 GB minimum.** That covers the steady-state ~11.7 GB plus build cache and rebuild headroom. **32 GB is recommended** if you plan to ingest a meaningful document corpus, since the Weaviate index, the uploaded files and the retained originals all grow on top of everything above.
+**Allocate 20 GB minimum.** That covers the steady-state ~14.7 GB plus one rebuild of the api image (about 4 GB). The preparation area (**Data → Prepare**) can take up to 20 GiB more by default, so allow for it if you use it. **32 GB is recommended** if you plan to ingest a meaningful document corpus, since the Weaviate index, the uploaded files and the retained originals all grow on top of everything above.
 
-Three things scale with your corpus rather than with the stack:
+Four things scale with your corpus rather than with the stack:
 
 - the **Weaviate index** and its vectors,
 - **retained source documents** (`rag_sources`), which hold one copy of every ingested file so a collection can be exported at `with-sources` fidelity and re-chunked later,
@@ -57,7 +58,7 @@ Three things scale with your corpus rather than with the stack:
 
 So budget the figures above **plus the size of your document corpus** — counted twice if you keep exports of it alongside the live collections.
 
-> The api image is 2.8 GB rather than 7.6 GB because `api/Dockerfile` installs CPU-only torch from the PyTorch CPU index before resolving `requirements.txt`. The default PyPI torch wheel drags in ~4.1 GB of NVIDIA CUDA and Triton packages that cannot execute without an NVIDIA GPU. See the comment in `api/Dockerfile` before changing those pins.
+> The api image would be several GB larger with the default PyPI torch wheel, so `api/Dockerfile` installs CPU-only torch from the PyTorch CPU index before resolving `requirements.txt`. The default wheel drags in ~4.1 GB of NVIDIA CUDA and Triton packages that cannot execute without an NVIDIA GPU. See the comment in `api/Dockerfile` before changing those pins.
 
 To change the disk allocation: **Docker Desktop → Settings → Resources → Virtual disk limit**, then apply and restart. On Docker Engine (Linux) there is no virtual disk — the limit is simply free space on `/var/lib/docker`.
 
@@ -66,16 +67,27 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 ## Quick start
 
 ```bash
-# 1. Clone and enter the project
-git clone <repo-url> rag-docker
+# 1. Clone the latest release and enter the project
+git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
+# Print the release you have, for example v1.4.1
+git describe --tags
 
-# 2. Start the stack
+# 2. Start the stack. The first time takes about 15-25 minutes, and the command
+#    returns only when the models are downloaded
 docker compose up -d
+```
 
-# 3. Watch Ollama download the models (first run only — ~8 minutes)
+To watch the model download while step 2 runs, open a second Terminal window, go to the `rag-docker` folder and run step 3. It prints nothing until the ollama container exists; if it ends right away, run it again a few minutes later. Ctrl-C stops only the watching, not the download.
+
+```bash
+# 3. Watch Ollama download the models (first run only)
 docker compose logs -f ollama
+```
 
+When step 2 has returned, go on in the first window:
+
+```bash
 # 4. Create the first AI Engineer (first start only); it prints a one-time password
 docker compose exec api python -m auth bootstrap <username>
 
@@ -83,6 +95,8 @@ docker compose exec api python -m auth bootstrap <username>
 open http://localhost:8080       # macOS
 # or visit http://localhost:8080 in your browser
 ```
+
+**Without git:** the zip on the [latest release's page](https://github.com/mikesilvers/rag-docker/releases/latest) works too. Unpack it, rename its folder to `rag-docker`, and start at step 2 in that folder. Updating it later takes [one extra step](#updating-to-a-newer-version).
 
 The stack is ready when `docker compose ps` shows **weaviate**, **ollama**, and **api** as healthy. The ui and proxy services have no healthcheck and show as running — wait an additional 10–15 seconds after api becomes healthy before opening the browser.
 
@@ -94,10 +108,10 @@ bandwidth-bound, so a slower link stretches them proportionally.
 
 | Time | What happens |
 |---|---|
-| 0s | Docker starts pulling base images (~3.8 GB on disk: ollama 3.2 GB, weaviate 200 MB, python 158 MB, node 136 MB, nginx 50 MB) and building api and ui in parallel |
-| ~1min | Weaviate starts — its image is only 200 MB, so it is ready well before the others |
+| 0s | Docker starts pulling base images (about 5.7 GB on disk: ollama 4.8 GB, weaviate 294 MB, node 258 MB, python 215 MB, nginx 93 MB) and building api and ui in parallel |
+| ~1min | Weaviate starts — its image is under 300 MB, so it is ready well before the others |
 | ~4min | api image finishes building. That build measures **~3 min from scratch**: apt 32s, pip install 97s, sentence-transformers pre-cache 19s. The ui image finishes sooner |
-| ~5min | The 3.2 GB ollama image finishes pulling; the container starts and immediately begins downloading models |
+| ~5min | The ollama image (4.8 GB on disk) finishes pulling; the container starts and immediately begins downloading models |
 | ~13min | llama3.1:8b (4.9 GB) and nomic-embed-text (274 MB) finish; ollama passes its healthcheck and api, ui and nginx start |
 
 **Total first run: roughly 15–25 minutes**, dominated by downloads rather than CPU. The ollama health check waits up to 30 minutes for the first download (enough down to about 23 Mbps), so api, ui and nginx simply start later on a slow link. Only a slower download makes `docker compose up` stop with ollama unhealthy; the download carries on, so wait for it in `docker compose logs -f ollama`, then run `docker compose up -d` again.
@@ -125,7 +139,7 @@ Endpoint by endpoint (paths under `/api`):
 | nothing | `GET /health`, `GET /auth/status`, `POST /auth/login`, `POST /auth/login/mfa` |
 | any logged-in user | `GET /auth/me`, `POST /auth/logout`, `POST /auth/password`; their own two-step verification (`GET /auth/mfa`, `POST /auth/mfa/enroll`, `/enroll/confirm`, `/recovery-codes`, `/disable`) |
 | End User | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
-| Developer | creating a collection; ingest (upload, job status, settings); document preparation (`POST /prepare/upload`; `GET /prepare/documents`; `GET` and `DELETE /prepare/documents/{document_id}`; `GET /prepare/documents/{document_id}/raw`; `GET` and `DELETE /prepare/documents/{document_id}/prepared`; `POST` and `GET /prepare/jobs`; `GET /prepare/job/{job_id}`; `POST /prepare/job/{job_id}/cancel`; `POST /prepare/import`); saving retrieval settings; gold standard (generate, sessions, pairs, regenerate, save, download); export, import, their job status, `GET /packages`, downloading a package (`GET /packages/{filename}`), `GET /help/transfer`; `GET /tune/{collection}`; the full health report, `GET /health/details` |
+| Developer | creating a collection; ingest (upload, job status, settings); document preparation (`POST /prepare/upload`; `GET /prepare/documents`; `GET` and `DELETE /prepare/documents/{document_id}`; `GET /prepare/documents/{document_id}/raw`; `GET` and `DELETE /prepare/documents/{document_id}/prepared`; `POST` and `GET /prepare/jobs`; `GET /prepare/job/{job_id}`; `POST /prepare/job/{job_id}/cancel`; `POST /prepare/import`); saving retrieval settings; a collection's answer settings (`GET /answer/config/{collection}`, `POST /answer/config`); gold standard (generate, sessions, pairs, regenerate, save, download); export, import, their job status, `GET /packages`, downloading a package (`GET /packages/{filename}`), `GET /help/transfer`; `GET /tune/{collection}`; the full health report, `GET /health/details` |
 | AI Engineer | `DELETE /collections/{name}`; `POST /tune/rechunk`, `/tune/reembed`, `/tune/reindex` and `GET /tune/job/{id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; the API docs (`/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`); account management (`GET` and `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `/role`, `/disable`, `/enable`, `/reset-mfa`; `POST /auth/mfa/policy`); service keys (`GET` and `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `/disable`, `/enable`, `/keys`, `/keys/{key_id}/revoke`); the audit log (`GET /audit`, `GET /audit.csv`), in a browser session only; who may use a collection (`GET` and `PUT /collections/{name}/access`), in a browser session only; groups (`GET` and `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`), in a browser session only |
 
 Without a session the API answers `401 AUTH_REQUIRED`; with a role that is too
@@ -240,8 +254,11 @@ password-change page counts the same way. Every failure answers the same
 publishing every browser on the host may reach the API from the same address,
 so in practice the throttle is per username. The proxy also allows at most 10 logins a minute from one
 address, with a burst of 5 (`429 LOGIN_RATE_LIMITED`, "Too many login attempts. Wait a minute and try
-again."). A change (POST, PATCH, DELETE) sent with the cookie must
-come from this same origin, or it is refused `403 CROSS_ORIGIN_REFUSED`. Each
+again."). A change (POST, PUT, PATCH, DELETE) sent with the cookie must
+come from this same origin, or it is refused `403 CROSS_ORIGIN_REFUSED`. So is a
+download of a package (`GET /packages/{filename}`; a full download removes a
+package this instance exported) sent with the cookie from another site, as the browser's
+`Sec-Fetch-Site` header says. Each
 login, success or failure, is one line in `docker compose logs api`, with the
 username and address and never the password.
 
@@ -266,8 +283,10 @@ curl -H "Authorization: Bearer $RAG_KEY" http://localhost:8080/api/collections
 
 - A key can do what its principal's role allows at the time of each request: a
   role change applies at once. It can't manage accounts, principals or keys,
-  log out or change a password, whatever the role (`403 KEY_NOT_ALLOWED`), so a
-  leaked key can't mint new credentials. `GET /auth/me` tells a program which
+  groups or collection access, set up or manage two-step verification, read
+  the audit log, log out or change a password, whatever the role
+  (`403 KEY_NOT_ALLOWED`), so a leaked key can't mint new credentials or open a
+  collection to someone else. `GET /auth/me` tells a program which
   principal and role its key has.
 - Every key expires. Choose its lifetime in whole days when issuing it, 1 to
   365, 90 by default. It can't be extended.
@@ -304,8 +323,8 @@ recorded too.
 **What is recorded.** Logins (successful, failed and throttled; repeated
 failures for one username from one address within a minute are one record and
 then one more with their count), logouts and
-password changes; queries; creating and deleting collections; saving ingest
-and retrieval settings; ingest, export, import and tuning jobs, once when
+password changes; queries; creating and deleting collections; saving ingest,
+retrieval and answer settings (never the text of the answer settings); ingest, export, import and tuning jobs, once when
 started and once when they end (succeeded, failed or interrupted by a
 restart); saving and downloading gold-standard files; downloading an export
 package (`package.download`, with `completed` true or false; a header check,
@@ -377,7 +396,7 @@ Log in once with a cookie jar only you can read, then send the jar, and an
 
 ```bash
 umask 077
-read -rs -p 'Password: ' RAG_PW; echo
+printf 'Password: '; read -rs RAG_PW; echo
 # printf is a shell builtin, so the password never appears in the process list.
 # (A password containing " or \ needs JSON escaping.)
 printf '{"username": "alice", "password": "%s"}' "$RAG_PW" \
@@ -518,7 +537,16 @@ docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
 ```
 
 Use the same two `-f` options for every `docker compose` command while in LAN
-mode (or `export COMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml`).
+mode. Easier: put this line in `.env`, next to `docker-compose.yml`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.lan.yml
+```
+
+Plain `docker compose` commands then use LAN mode, in every Terminal window. If
+you have a `docker-compose.override.yml`, list it between the two, or it isn't
+read ([Local settings](#local-settings)).
+
 Clients open `https://office-mac.local/` (one of your names). Port 443 taken?
 Set `RAG_LAN_PORT=8443` the same way as the names and open
 `https://office-mac.local:8443/`.
@@ -527,6 +555,9 @@ Allow incoming connections to Docker in the host firewall if it asks; the
 firewall, not this project, decides which networks can reach the port.
 
 ### Going back to the default
+
+If you put `COMPOSE_FILE` in `.env`, remove that line first, or the plain
+`docker compose up -d` starts LAN mode again.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml down
@@ -572,14 +603,18 @@ It is opt-in, with `docker-compose.query-only.yml` next to the base file:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.query-only.yml up -d
-# and to share it with your office, with LAN mode's file too (#26):
+```
+
+To share it with your office too, add LAN mode's file (#26) and use this instead:
+
+```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml up -d
 ```
 
 **What it refuses.** With `RAG_QUERY_ONLY=true` the API answers `403 QUERY_ONLY`
 to every route that creates, changes or deletes a collection or its data:
 creating and deleting collections, ingest, document preparation, saving the
-chunking and retrieval settings, gold standard generation, edits and saves,
+chunking, retrieval and answer settings, gold standard generation, edits and saves,
 re-chunking, re-embedding and re-indexing, and importing a package through the
 API. Whoever may not use a route at all is still refused as before (`401`,
 `FORBIDDEN`). The UI shows a **Query-only** tag and hides the Import, Prepare,
@@ -682,7 +717,9 @@ what to pull.
 
 Tested with Ollama v0.40.18, the release the CI job pins: on Linux by that
 job; on macOS the stack's relay (step 3) was checked against v0.40.18, and a
-full verify run on macOS is still to come. Older than 0.3.14, the version the
+full verify run in this mode passed, with some checks skipped in it
+([details](scripts/verify/README.md)). Test it on your own machine before
+others rely on it. Older than 0.3.14, the version the
 contained stack runs, isn't supported. The Windows steps below are **not yet
 verified**.
 
@@ -829,8 +866,18 @@ Otherwise its `ollama` container keeps running next to the relay, the name
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.external-ollama.yml up -d
-# with LAN mode or query-only mode, their files first and this one last:
+```
+
+With LAN mode and query-only mode too, use this instead: their files first and
+this one last. With only one of them, leave the other's file out.
+
+```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.query-only.yml -f docker-compose.external-ollama.yml up -d
+```
+
+Then check it:
+
+```bash
 bash scripts/check-external-ollama.sh
 ```
 
@@ -885,9 +932,91 @@ the overlay.
   `bash scripts/check-external-ollama.sh`.
 - **Back to the contained default:** `docker compose -f docker-compose.yml -f
   docker-compose.external-ollama.yml down`, then `docker compose up -d`
-  without the overlay. The `ollama` container pulls its models into the
+  without the overlay. If your `.env` has a `COMPOSE_FILE` line, take the
+  overlay out of it first, or the plain `up -d` uses it again. The `ollama` container pulls its models into the
   `ollama_models` volume on its first start (about 5.2 GB). Your collections
   keep working: both modes reach Ollama as `http://ollama:11434`.
+
+## Hosted Claude (Anthropic API)
+
+By default the answer model runs on your machine. You can have a Claude model
+answer questions through the Anthropic API instead (#1105). It is opt-in:
+without the overlay below, nothing changes and nothing is sent.
+
+> **Your questions and passages leave this machine.** With this option, each
+> question, the passages retrieved from your documents to answer it (with
+> their file names, in the `engineer` format), and the collection's
+> [answer instructions](#rules-for-a-collections-answers), if it has any, are
+> sent to Anthropic. Anthropic bills your account for each question. How long Anthropic keeps the data, and what
+> it may do with it, is set by its terms, not by this platform: read
+> [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+> and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
+> first, and tell the people who ask questions here.
+
+What stays here: your document files, embeddings, the vector store, retrieval,
+document preparation and gold standard pairs. So you still need Ollama, with the
+embedding model and the build model.
+
+**Turn it on.** You need an Anthropic API key, and the machine needs outbound
+HTTPS to `api.anthropic.com`.
+
+1. Put the key, and nothing else, in a file outside this folder that only you
+   can read. Typing it at the prompt keeps it out of your shell history:
+
+   ```bash
+   mkdir -p ~/.config/rag-docker
+   (umask 077; read -rs KEY && printf '%s\n' "$KEY" > ~/.config/rag-docker/anthropic_api_key)
+   ```
+
+2. Start the stack with the overlay. In `.env`, write the file's full path, not `~`:
+
+   ```bash
+   export ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key
+   docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+   ```
+
+   Use the same `-f` files, and the same variable, with every later
+   `docker compose` command. With LAN mode, query-only mode or an external
+   Ollama, add this overlay to their `-f` list.
+
+3. Check it: `docker compose ... logs api` has a line starting `Questions are
+   answered by the Anthropic API`, and the Health page shows the answer LLM as
+   hosted. Then ask a question: nothing else tests the key.
+
+`ANTHROPIC_MODEL` picks another Claude model, by its exact ID, such as
+`claude-sonnet-5-5`. The default is `claude-opus-5-5`.
+
+**Change the key:** write the new one to the file, then run the same `up -d`
+with `--force-recreate api`. The API reads the key only when it starts.
+
+**Turn it off:** run `docker compose up -d` without the overlay. Collections
+aren't affected, in either direction.
+
+Good to know:
+
+- **The key** is mounted in the api container as a Compose secret. The API keeps
+  it in memory and sends it only to Anthropic. It isn't in logs, the audit log,
+  telemetry, backups, packages or any API response. You can set
+  `ANTHROPIC_API_KEY` itself on the api service instead, with
+  `ANSWER_LLM_PROVIDER: anthropic`, in your own `docker-compose.override.yml`
+  and without the overlay, but then `docker inspect` and `docker compose config`
+  show the key.
+- **A missing or malformed key stops the API** with a `Settings refused:` line in
+  its log, which never shows the key.
+- **If Anthropic can't answer, the question fails** with a message that says why
+  (rate limit, refused key, billing, an unknown model, no connection). It never
+  falls back to the local model, so you always know which model answered. Each
+  call is tried at most three times, within 140 seconds.
+- **The health check never calls Anthropic,** since each call costs money. The
+  Health page shows the model as "Hosted (Anthropic API), not checked".
+- **Only the answer model is hosted.** It rewrites the question and writes the
+  answer. The local answer model isn't used, though the contained Ollama still
+  downloads it. Packages still name and bundle the local one.
+- **A collection's [answer settings](#rules-for-a-collections-answers) apply to
+  Claude too,** except `temperature`: current Claude models refuse one, so it
+  isn't sent. It stays saved, and applies again when the local model answers.
+- **An air-gapped machine can't use it:** the API starts, and each question
+  answers `503 SERVICE_UNAVAILABLE`. The offline bundle needs nothing extra.
 
 ## Workflow
 
@@ -939,6 +1068,45 @@ Navigate to **Q&A**, select a collection, type your question, and press **Ask** 
 
 Navigate to **Tune → Gold Standard**, choose a collection and sample size, and click **Generate Pairs**. The platform samples chunks and uses the build LLM (`BUILD_LLM_MODEL`) to generate question/answer pairs. The page shows how the generation ended, including pairs that failed and why. Review each pair (approve, edit, reject, or regenerate), then export to a RAGAS-compatible JSON file.
 
+### Rules for a collection's answers
+
+A collection can have its own answer settings: house rules, what it may be asked about, set replies, topics to hand to a person, and a temperature. They apply to every answer from that collection, whoever asks, and to no other collection. Without them a collection answers as it always has. There is no page for them yet; a Developer or AI Engineer who may use the collection saves them through the API ([log in first](#calling-the-api-from-the-command-line)):
+
+```bash
+curl -b ~/.rag-session -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/answer/config \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "collection": "Policies",
+    "rules": "Answer in at most five sentences.\nName the policy the answer comes from.",
+    "scope": "Our office policies",
+    "out_of_scope_reply": "I can only answer questions about our office policies.",
+    "no_answer_reply": "I could not find that in the policies. Please ask the office manager.",
+    "handoff_topics": ["complaints", "pay"],
+    "handoff_reply": "Please talk to the office manager about this.",
+    "temperature": 0
+  }'
+
+# read them back
+curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
+```
+
+| Setting | What it does | Limit |
+|---|---|---|
+| `rules` | added to the built-in instructions, for tone, length or format | 2000 characters |
+| `scope`, `out_of_scope_reply` | what may be answered, and the reply to anything else. The reply needs a scope | 500 characters each |
+| `no_answer_reply` | the reply when the documents don't hold the answer | 500 characters |
+| `handoff_topics`, `handoff_reply` | topics not to answer, and the reply to them. Each needs the other | 10 topics of 100 characters; 500 characters |
+| `temperature` | how much answers may vary; leave it out for the model's own. Not sent to [hosted Claude](#hosted-claude-anthropic-api), which refuses one | 0 to 0.2 |
+
+Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
+
+- **The model follows them, not the code.** They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
+- **No secrets in them.** An answer can repeat any of the text to whoever asks.
+- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)). It is the local model's setting: hosted Claude doesn't use it.
+- **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature are sent to Anthropic with each question to the collection.
+- **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
+- **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
+
 ## Health check
 
 Navigate to **Admin → Health** (AI Engineer role) to see live status and latency for Weaviate, the answer LLM and the build LLM (one card when they are the same model), and the embedding model. Latency charts populate after the first few Q&A queries.
@@ -989,9 +1157,6 @@ docker compose up -d
 # Stop
 docker compose down
 
-# Stop and wipe all data (volumes)
-docker compose down -v
-
 # View logs for a specific service
 docker compose logs -f api
 docker compose logs -f ollama
@@ -1011,9 +1176,106 @@ replaces a changed file instead of rewriting it, so a running proxy keeps readin
 `POST /api/goldstandard/regenerate` (regenerating a gold-standard pair) keeps the old configuration's generic
 300 s read timeout and can end in a 504 from the proxy (#278).
 
+### Deleting all data
+
+**This deletes every collection, account, upload and downloaded model, and can't be undone.** To keep a copy, [back up](#backing-up-and-restoring) first.
+
+```bash
+docker compose down -v
+```
+
+This removes Docker's volumes only. Two things stay on disk and must be removed by hand: the `exports/` folder in the checkout (export packages, which can hold original documents) and the backups (by default in `~/rag-docker-backups`, or the folder you gave `scripts/backup.sh` with `--dir`).
+
+### Local settings
+
+Put your own changes in a file named `docker-compose.override.yml`, next to `docker-compose.yml`, instead of editing `docker-compose.yml`. Git ignores the file, so an update doesn't touch it or stop on it. For example, to use port 9090:
+
+```yaml
+services:
+  proxy:
+    ports: !override
+      - "127.0.0.1:9090:80"
+```
+
+Keep `!override`: without it, Compose adds the port and still publishes 8080.
+
+To use another LLM, set it on both services:
+
+```yaml
+services:
+  ollama:
+    environment:
+      LLM_MODEL: llama3.2
+  api:
+    environment:
+      LLM_MODEL: llama3.2
+```
+
+For both changes, put them under one `services:` line. Apply them with `docker compose up -d`.
+
+Compose reads this file by itself only when you give no `-f` option and set no `COMPOSE_FILE`. Otherwise list it yourself, after `docker-compose.yml` and before the LAN and external Ollama files: listed after the LAN file, the port above would replace LAN mode's. "Your own override file" in [external Ollama's step 7](#7-turn-it-on-and-check) has one more rule for that mode.
+
+### A second install on the same computer
+
+Two installs would build and use the same image names (`rag-docker-api:latest` and `rag-docker-ui:latest`), so rebuilding one changes the other, and both want port 8080. Before the second one's first `docker compose up -d`, clone it into a folder of its own and give it its own names and port:
+
+1. In its `.env` file (create it next to `docker-compose.yml`):
+
+   ```bash
+   COMPOSE_PROJECT_NAME=rag-docker-second
+   ```
+
+2. In its `docker-compose.override.yml`:
+
+   ```yaml
+   services:
+     api:
+       image: rag-docker-second-api:latest
+     ui:
+       image: rag-docker-second-ui:latest
+     proxy:
+       ports: !override
+         - "127.0.0.1:9090:80"
+   ```
+
+Then:
+
+- **Data and models are separate.** The second install has its own volumes, so it downloads the models again (about 5.2 GB).
+- **Memory:** if both run at once, Docker needs enough for both models.
+- **Open them under different names:** the first at `http://localhost:8080`, the second at `http://127.0.0.1:9090`. Browsers share cookies between ports of one name, so with the same name, logging in to one logs you out of the other.
+- **Backups:** `scripts/backup.sh` and `scripts/restore.sh` find the project from `COMPOSE_PROJECT_NAME` in this install's `.env`, so they need no option. Add `--prefix rag-docker-second` only with `--yes`, which both scripts refuse without it.
+- **LAN mode:** if both use it, set another `RAG_LAN_PORT` in the second one's `.env`. LAN mode's `tls-init` service uses the api image too, so name it in a further file, `docker-compose.second-lan.local.yml`:
+
+  ```yaml
+  services:
+    tls-init:
+      image: rag-docker-second-api:latest
+  ```
+
+  and list the files in this order in `.env`:
+
+  ```bash
+  COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.lan.yml:docker-compose.second-lan.local.yml
+  ```
+
 ## Updating to a newer version
 
 Run these commands in the `rag-docker` folder. Your collections, accounts and downloaded models are kept: they live in Docker volumes that these steps don't touch. There are two ways to get the new code: the latest release, for normal use, or `develop`, for testing.
+
+**These steps need a git checkout.** A folder unpacked from a release zip, or from a zip made by `package.sh`, has no git history, so `git fetch` fails in it. Replace it with a clone once:
+
+1. Stop the stack with `docker compose down` (never add `-v`), with the same `-f` options you started it with.
+2. Rename the old folder, for example to `rag-docker-old`.
+3. Clone the latest release into a folder with the **old folder's name** (here `rag-docker`). Compose names the project, and so your data volumes, after the folder: with another name the stack starts empty.
+
+   ```bash
+   git clone --branch main https://github.com/mikesilvers/rag-docker.git rag-docker
+   ```
+
+4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/` and `exports/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
+5. Continue at [step 2](#2-rebuild-and-restart), in the new folder.
+
+**Edited `docker-compose.yml` yourself?** Then `git switch` or `git pull` can stop with "Your local changes to the following files would be overwritten". See your changes with `git diff docker-compose.yml`, move them to [`docker-compose.override.yml`](#local-settings), then run `git restore docker-compose.yml`, which discards them from `docker-compose.yml`. Later updates then go through.
 
 Back up first: [Backing up and restoring](#backing-up-and-restoring) makes an encrypted copy of your data that you can restore if the update goes wrong.
 
@@ -1032,7 +1294,7 @@ Pick one of the two.
 ```bash
 # Download the newest branches and release tags
 git fetch origin --tags
-# Switch to the release branch (a fresh clone starts on develop)
+# Switch to the release branch (a clone made without --branch main starts on develop)
 git switch main
 # Bring it up to date
 git pull
@@ -1121,7 +1383,7 @@ Optional, to also remove old versions of the ollama, weaviate and nginx images: 
 docker image prune -a
 ```
 
-With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads about 3.8 GB again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
+With the stack stopped (`docker compose down`), it deletes the stack's own images too: the next start downloads the ollama, weaviate and nginx images again and rebuilds api and ui. It also removes the images of any other project that has no container at the time.
 
 ### Don't run these
 
@@ -1183,7 +1445,7 @@ Follow these steps once, to move an instance from 1.1.0 to 1.2.0. The first star
 
 **Update**
 
-4. **Get the new code.** The block downloads the newest branches and release tags, switches to the release branch `main` (a fresh clone starts on `develop`), brings it up to date, and prints the release this folder is on.
+4. **Get the new code.** The block downloads the newest branches and release tags, switches to the release branch `main` (a clone made without `--branch main` starts on `develop`), brings it up to date, and prints the release this folder is on.
 
    ```bash
    git fetch origin --tags
@@ -1429,6 +1691,10 @@ The API's settings are environment variables. Most are set in the api service's 
 | `LLM_MODEL` | `llama3.1:8b` | Ollama model name for the LLM: the default for both `BUILD_LLM_MODEL` and `ANSWER_LLM_MODEL` |
 | `BUILD_LLM_MODEL` | empty | The LLM that prepares documents and writes gold standard pairs. Empty means `LLM_MODEL` |
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
+| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends questions and passages to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | The Claude model's ID. Used only with `anthropic` |
+| `ANTHROPIC_API_KEY_FILE` | empty | The file that holds the Anthropic API key. With `docker-compose.anthropic.yml`, its path on the host; in the api container, the mounted secret's. Used only with `anthropic`, which needs this or `ANTHROPIC_API_KEY`, not both |
+| `ANTHROPIC_API_KEY` | empty | The key itself, instead of a file. `docker inspect` shows it, so prefer the file |
 | `EMBED_MODEL` | `nomic-embed-text` | Ollama model name for embeddings |
 | `WEAVIATE_HOST` | `weaviate` | Weaviate hostname (internal) |
 | `WEAVIATE_PORT` | `8080` | Weaviate port (internal) |
@@ -1468,7 +1734,7 @@ LAN mode reads two more settings from your shell or a `.env` file next to `docke
 | `RAG_LAN_HOSTNAMES` | empty | The names and IP addresses clients use to reach this machine, comma-separated. The self-signed certificate names them plus `localhost`. Required unless `proxy/certs/` holds your own `cert.pem` and `key.pem` |
 | `RAG_LAN_PORT` | `443` | The host port LAN mode publishes HTTPS on, on every interface |
 
-To swap the LLM (e.g. to `llama3.2`), set `LLM_MODEL`, or `BUILD_LLM_MODEL` or `ANSWER_LLM_MODEL` for one task only, in the ollama service's `environment` in `docker-compose.yml`, then `docker compose up -d`. That is the one place they are set: the api reads the same three through the `llm-models` anchor, and Ollama pulls each distinct model when it starts.
+To swap the LLM (e.g. to `llama3.2`), set `LLM_MODEL`, or `BUILD_LLM_MODEL` or `ANSWER_LLM_MODEL` for one task only, in `docker-compose.override.yml`, under both the `ollama` and the `api` service ([Local settings](#local-settings) has the example), then `docker compose up -d`. Both need it because the `llm-models` anchor that shares the three values works only inside `docker-compose.yml`. Ollama pulls each distinct model when it starts.
 
 **Upload size limit.** One upload (all files in it together, or one ZIP) can be at most **512 MB**. The proxy enforces it with `client_max_body_size` in `proxy/locations.conf`. To change it, edit that value and `MAX_UPLOAD_MB` in `ui/src/api/client.ts` (the Import page uses it to warn before sending), then rebuild the UI and recreate the proxy:
 
@@ -1487,20 +1753,27 @@ Six named Docker volumes persist data across restarts:
 |---|---|
 | `weaviate_data` | Vector index and all ingested chunks |
 | `ollama_models` | Downloaded model weights |
-| `ingest_uploads` | Ingest configs, gold standard sessions, exported gold-standard JSON files (`goldstandard_exports/`), metrics ring buffer (`metrics.jsonl`, bounded to 1,000 lines), the audit log (`audit/`, #29) |
+| `ingest_uploads` | Ingest, retrieval and answer settings, gold standard sessions, exported gold-standard JSON files (`goldstandard_exports/`), metrics ring buffer (`metrics.jsonl`, bounded to 1,000 lines), the audit log (`audit/`, #29) |
 | `rag_sources` | Original uploaded documents, content-addressed per collection. Grows with your corpus |
 | `rag_preparation` | The preparation area (#638): raw documents uploaded on **Data → Prepare** and their prepared parts, until deleted. At most `MAX_PREPARATION_BYTES`. Not part of collection export packages |
 | `auth_data` | Accounts, password hashes, sessions and the login throttle (`auth.db`, SQLite, #25); two-step verification (#607): sealed TOTP secrets, recovery-code hashes and the switch in `auth.db`, and the sealing key `mfa.key` |
 
 LAN mode adds a seventh, `lan_certs`: the certificate and key it serves ([Sharing with your office](#sharing-with-your-office)).
 
-Run `docker compose down -v` to delete all volumes and start fresh. Updating keeps every volume; see [Don't run these](#dont-run-these) for the commands that delete them. To keep a copy of them, see [Backing up and restoring](#backing-up-and-restoring).
+To delete all volumes and start fresh, see [Deleting all data](#deleting-all-data). Updating keeps every volume; see [Don't run these](#dont-run-these) for the commands that delete them. To keep a copy of them, see [Backing up and restoring](#backing-up-and-restoring).
 
 ## Backing up and restoring
 
 `scripts/backup.sh` makes an encrypted backup of the stack's data, and `scripts/restore.sh` puts it back. Run them in the `rag-docker` folder.
 
 **What is backed up.** Every named volume except `ollama_models`, which holds only models the stack downloads again: `weaviate_data`, `ingest_uploads`, `rag_sources`, `rag_preparation`, `auth_data`, and `lan_certs` if you have used LAN mode. A volume that doesn't exist is skipped, with a message.
+
+**What isn't backed up.** Copy these yourself: a rebuild on a new computer needs them.
+
+- `.env`, your settings. It can hold secrets, so keep the copy as safe as the keys.
+- Your own certificate and key in `proxy/certs/`, if you put them there.
+- Your edits to `docker-compose.yml`, or your `docker-compose.override.yml`.
+- `./exports/`, if you want to keep the export packages in it.
 
 ### Making a backup
 
@@ -1510,16 +1783,21 @@ scripts/backup.sh
 
 The script:
 
-1. finds the volume prefix: the compose project name, usually the folder name (`rag-docker`, so the volumes are `rag-docker_weaviate_data` and so on). If no volume has that prefix, it stops and lists the prefixes that have rag-docker volumes; pass the right one with `--prefix <name>`;
+1. finds the volume prefix: the project name Docker Compose uses in this folder. It is usually the folder name (`rag-docker`, so the volumes are `rag-docker_weaviate_data` and so on), unless a `name:` in a compose file or `COMPOSE_PROJECT_NAME` sets another. If Compose can't say, for example because of a mistake in `.env`, the script stops and asks for `--prefix <name>`; `docker compose config -q` shows the mistake. If no volume has that prefix, it stops and lists the prefixes that have rag-docker volumes; pass the right one with `--prefix <name>`;
 2. lists each volume it found with the number of files and folders in it (`(empty)` for an empty one: if a volume should hold data, the prefix is wrong) and asks you to confirm;
 3. stops the stack's running containers. It never removes a container or a volume;
 4. writes each volume to `<volume>-<timestamp>.tgz.age` in a new folder, `~/rag-docker-backups/<prefix>-<timestamp>/`, encrypted with [age](https://age-encryption.org) to **a new key pair for that volume alone**. The secret key goes in `<volume>-<timestamp>.key` beside it. Nothing unencrypted is written: tar and age run in a container, and only the encrypted stream reaches the disk. Each archive is decrypted and read back once before the script counts it as done;
-5. leaves the stack stopped and prints the command to start it again (`docker compose up -d`, or with the two `-f` options in LAN mode).
+5. leaves the stack stopped and prints the command to start it again, with the same `-f` files it was started with. If it can't tell which files those were, it says so and gives examples: use the `-f` files you started the stack with. With `--restart` it starts the stack again itself.
 
 Options:
 
 - `--dir <folder>` puts the backup folder somewhere else, for example an external disk. A folder inside the `rag-docker` checkout is refused, except under its `backups/` folder, which git ignores.
-- `--prefix <name> --yes` runs without asking, for a scheduled backup. `--yes` works only with `--prefix`, so a detected prefix is always confirmed.
+- `--restart` starts the services it stopped again after the backup, also when the backup fails or is interrupted. A service that was already stopped stays stopped, unless one of the others needs it. The script checks first that it can start them again, and otherwise stops before it changes anything. After a switch of modes (another set of `-f` files) it can refuse because some containers still carry the old files: start the stack once with its `-f` files and `up -d --force-recreate`.
+- `--prefix <name> --yes` runs without asking, for a scheduled backup. `--yes` works only with `--prefix`, so a detected prefix is always confirmed. **Add `--restart`, or the stack stays stopped until you start it.** For example, this crontab line makes a backup every night at 3:00 (set the folder and the project name, and the `PATH` that finds your `docker`):
+
+  ```
+  0 3 * * * cd /path/to/rag-docker && PATH=/usr/local/bin:/usr/bin:/bin scripts/backup.sh --prefix rag-docker --yes --restart >> "$HOME/rag-docker-backup.log" 2>&1
+  ```
 
 The backup folder is created readable by you only (mode 0700), and every file in it 0600.
 
@@ -1529,11 +1807,38 @@ The backup folder is created readable by you only (mode 0700), and every file in
 
 ### Restoring
 
-Give each archive followed by its own key file:
+First list the archives in the backup folder, so you restore all of them:
 
 ```bash
-scripts/restore.sh ~/rag-docker-backups/rag-docker-20261120T153000Z/weaviate_data-20261120T153000Z.tgz.age /path/to/weaviate_data-20261120T153000Z.key ~/rag-docker-backups/rag-docker-20261120T153000Z/auth_data-20261120T153000Z.tgz.age /path/to/auth_data-20261120T153000Z.key
+ls ~/rag-docker-backups/rag-docker-20261120T153000Z
 ```
+
+Then give each archive followed by its own key file. This restores the five volumes every install has. Set `T` to the backup's timestamp, `B` to its folder and `K` to the folder where you keep the keys:
+
+```bash
+T=20261120T153000Z
+B=~/rag-docker-backups/rag-docker-$T
+K=/path/to/keys
+scripts/restore.sh \
+  "$B/weaviate_data-$T.tgz.age" "$K/weaviate_data-$T.key" \
+  "$B/ingest_uploads-$T.tgz.age" "$K/ingest_uploads-$T.key" \
+  "$B/rag_sources-$T.tgz.age" "$K/rag_sources-$T.key" \
+  "$B/rag_preparation-$T.tgz.age" "$K/rag_preparation-$T.key" \
+  "$B/auth_data-$T.tgz.age" "$K/auth_data-$T.key"
+```
+
+If the backup has a `lan_certs` archive (LAN mode), add it and its key the same way.
+
+**A volume you leave out is not restored.** It keeps what it holds now, and on a new machine it stays empty. What you would be missing:
+
+| Left out | What is missing |
+|---|---|
+| `weaviate_data` | The search index and all ingested chunks |
+| `ingest_uploads` | Ingest, retrieval and answer settings, gold standard sessions, metrics and the audit log |
+| `rag_sources` | The original documents you uploaded |
+| `rag_preparation` | Documents uploaded on **Data → Prepare** and their prepared parts |
+| `auth_data` | Accounts, passwords, sessions and two-step verification |
+| `lan_certs` | The LAN certificate and key |
 
 Each archive restores the volume its name starts with. The script first decrypts every archive with its key and reads it to the end. A missing key file, a wrong key, or a damaged or incomplete archive stops it there, with `Nothing was stopped, emptied or restored.` Only then does it list the volumes that will be **emptied and replaced**, ask you to confirm (or take `--prefix <name> --yes`), stop the stack's running containers, and restore each volume, decrypting as it reads. What changed in those volumes since the backup is lost. Each archive is first extracted into a staging folder inside its volume, and the volume's old contents are replaced only once that has succeeded, so a restore whose extraction fails (a full disk, an archive changed since the check) stops at that volume and leaves it unchanged. That needs free Docker disk space for the volume's old and restored contents together. Volumes restored before it stay restored. The archives are unchanged, so fix the cause and run it again. A restore that is interrupted (Ctrl-C, a killed container) can leave a hidden `.rag-docker-restore.*` folder in the volume: backups skip it, and the next restore removes it.
 
@@ -1602,6 +1907,7 @@ rag-docker/
 ├── docker-compose.lan.yml # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
 └── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
 ```
 
@@ -1841,9 +2147,11 @@ this way; export the collection again.
 Evaluation-session metadata is also validated before importing models or
 changing a collection. Invalid session JSON, identities or schemas fail the
 import with `PACKAGE_CORRUPT`, naming the sidecar; they are not silently skipped.
-The package's retrieval and chunking settings are checked at the same point:
+The package's retrieval, chunking and answer settings are checked at the same point:
 settings the API wouldn't save fail the import with `PACKAGE_CORRUPT`, naming
-`retrieval_config.json` or `ingest_config.json`. Chunk sizes saved before the
+`retrieval_config.json`, `ingest_config.json` or `answer_config.json`. A rag-docker
+version from before answer settings imports such a package and ignores them, so
+the collection answers there without its rules. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
 
 ### Carrying the models too
@@ -1895,9 +2203,11 @@ curl -b ~/.rag-session -H 'Origin: http://localhost:8080' -X POST http://localho
 `GET /api/tune/<collection>` says which of these the collection can do — a
 `chunks-only` collection cannot be re-chunked, because the originals are not
 there to re-split. Nor can a collection where a stored file has no single
-retained original (a file uploaded more than once under the same name, or the
-same content uploaded under a second name), or where a retained original is
-missing from disk.
+retained original (a name uploaded more than once before re-ingesting replaced
+its chunks, or a name whose chunks repeat a `chunk_index`), where a retained
+original is missing from disk, or where no retained original has stored chunks,
+so there is nothing to rebuild (#328). The same content uploaded under a second
+name is re-chunked too, once for each name (#22).
 
 Each rebuild verifies a staging copy before cutover. A failure before cutover
 leaves the original collection, and the stale markers of its gold-standard
@@ -1919,9 +2229,15 @@ replacing a collection marks its sessions `orphaned` and reports how many.
 ## Verifying a change
 
 ```bash
-bash scripts/verify/stack.sh run                  # everything, ~20 min plus start-up
+bash scripts/verify/stack.sh run                  # everything, about 73 min plus start-up
 RAG_SKIP_SLOW=1 bash scripts/verify/stack.sh run  # skip LLM work, ~8 min, start-up included
 ```
+
+The plain run skips 15 checks and says so: 11 that restart containers (set
+`RAG_ALLOW_RESTART=1` to run them) and 4 of optional modes, one each for
+`--telemetry`, `--lan`, `--query-only` and `--external-ollama`. Run it in a full
+clone: the Weaviate upgrade suite (25) reads the last release from
+`origin/main`, which a `git clone --depth 1` of `develop` doesn't have.
 
 Runs the acceptance criteria in this project's specifications — ingest,
 retrieval, gold standard, export/import, tuning, and the UI in a real headless
@@ -1980,8 +2296,9 @@ needs a session or a service key, so its other calls would be refused
 `401 AUTH_REQUIRED`. Bringing it back also needs a code change so that the
 client authenticates ([Service keys](#service-keys)).
 
-`./ingest-inbox/` is kept for the same reason — it is the read-only mount the MCP
-server uses for file ingestion, and is otherwise unused.
+`./ingest-inbox/` is kept for the same reason: the MCP server's compose service
+in `MCP_IMPLEMENTATION.md` §7 mounts it read-only for file ingestion. No compose
+file in the stack mounts it now, and nothing else uses it.
 
 
 ## Moving to another Mac
@@ -1995,7 +2312,7 @@ internet access.
 | Contains | source only | source + all 5 images + the backup scripts' age image + model weights |
 | Target needs internet | **yes** (~11–13 GB downloaded) | **no** |
 | First-run time on target | 15–25 min (downloads + build) | a few min (decompress + load only) |
-| Docker disk on target | 20 GB | ~15 GB (no build cache needed) |
+| Docker disk on target | 20 GB, plus the size of your document corpus | about 15 GB used (allow 20 GB; no build cache needed), plus the size of your document corpus |
 
 Use the offline bundle for an air-gapped machine, a slow link, or to guarantee the
 target gets byte-identical images rather than rebuilding them.
@@ -2027,7 +2344,7 @@ does not depend on its own executable bit.
 |---|---|
 | Hardware | Apple Silicon (arm64) |
 | Docker Desktop | installed and running, Engine 28.0.0+ |
-| Docker disk | 20 GB minimum, 32 GB recommended |
+| Docker disk | 20 GB minimum, 32 GB recommended, plus the size of your document corpus ([Storage requirements](#storage-requirements)) |
 | Docker memory | 12 GB, plus 2 GB swap (llama3.1:8b is ~6 GB resident) |
 | Free host port | 8080 |
 | Network | ~11–13 GB downloaded on first run |
@@ -2092,8 +2409,8 @@ bash install-offline.sh
 project's volume, and runs `docker compose up -d --no-build`. Nothing is pulled
 and nothing is compiled. The target needs only Docker Desktop, running with Engine 28.0.0 or newer.
 
-**Requirements on the target:** Apple Silicon, Docker Desktop with Engine 28.0.0+, ~15 GB of Docker
-disk, ~16 GB of free space on the host filesystem for the archive plus its
+**Requirements on the target:** Apple Silicon, Docker Desktop with Engine 28.0.0+, about 15 GB of Docker
+disk used (allow 20 GB) plus the size of your document corpus, ~16 GB of free space on the host filesystem for the archive plus its
 extraction, and port 8080 free. No Python, Node, compiler or network needed.
 
 The bundle deliberately omits the Weaviate index and uploaded files — those are
@@ -2113,7 +2430,7 @@ confirms the weights came from the bundle rather than the network.
 
 ## Troubleshooting
 
-**UI shows "no collections" after ingest** — The collection must exist before ingesting. AI Engineers can create one on the Collections page; Developers can use the **+ New** button on the Import page.
+**UI shows "no collections" after ingest** — The collection must exist before ingesting. AI Engineers can create one on the Collections page; Developers can use the **+ New** button on the Import page. The list shows only the collections your account may use, so one that another account created can be missing: an AI Engineer grants access with **Access** on the Collections page ([Who may use each collection](#accounts-and-roles)).
 
 **`docker compose up -d` hangs on "Pulling" with no progress** — Docker's image pull has no built-in timeout; a dropped or stalled TCP connection sits silently with only a timer incrementing and no download bars. This is a Docker-level pull that happens before any application code runs, so the retry logic in `entrypoint.sh` cannot help here.
 
@@ -2156,14 +2473,15 @@ If this fails after Docker restarts, Docker's internal networking is broken — 
 
 **LLM answers are garbage or time out** — Answers come back in mixed scripts or as fragments of unrelated instructions, run to thousands of characters, or time out, while `/api/health/details` still reports the LLM as ok. Ollama's model runner has degraded; it does not recover on its own. Restart it with `docker compose restart ollama`; with an [external Ollama](#external-ollama-native), restart it on the host (the app, `brew services restart ollama` or `sudo systemctl restart ollama`). `scripts/verify/all.sh` checks for this before its LLM suites and stops with the same advice.
 
-**Port 8080 already in use** — The proxy publishes on host loopback port 8080 (`docker-compose.yml`, the `proxy` service: `"127.0.0.1:8080:80"`). Change the middle number to any free port, for example `"127.0.0.1:9090:80"`, then access the UI at `http://localhost:9090`. Keep the `127.0.0.1` host address and container port 80. In LAN mode the port is 443 on every interface instead; set `RAG_LAN_PORT` to use another (see [Sharing with your office](#sharing-with-your-office)).
+**Port 8080 already in use** — The proxy publishes on host loopback port 8080 (`docker-compose.yml`, the `proxy` service: `"127.0.0.1:8080:80"`). Set any free port in `docker-compose.override.yml`, for example `"127.0.0.1:9090:80"`, as [Local settings](#local-settings) shows, then run `docker compose up -d` and access the UI at `http://localhost:9090`. Keep the `127.0.0.1` host address and container port 80. In LAN mode the port is 443 on every interface instead; set `RAG_LAN_PORT` to use another (see [Sharing with your office](#sharing-with-your-office)).
 
 **Other computers can't reach the workbench** — By default it answers only on the Docker host (`127.0.0.1`). To share it on your network, use LAN mode: see [Sharing with your office](#sharing-with-your-office).
 
 **LAN mode doesn't start** — `docker compose -f docker-compose.yml -f docker-compose.lan.yml logs api tls-init` says why in one line: no enabled AI Engineer yet (create one in the default mode first), `AUTH_COOKIE_SECURE` not `true`, `RAG_LAN_HOSTNAMES` empty or holding something that isn't a name or address, or a `proxy/certs` key that doesn't match its certificate.
+
 **Upload fails with "larger than the 512 MB limit" or HTTP 413** — The upload is over the proxy's limit (see [Configuration](#configuration)). The limit covers the whole request, so split a large batch into several uploads, or raise the limit. Before issue #21 the proxy used nginx's 1 MB default, so a 413 on an ordinary PDF means the proxy is running an old configuration: run `docker compose up -d --force-recreate proxy`.
 
-**Build fails with `ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device`** — Docker's virtual disk is full, not your host disk — the two are reported separately, and `df -h` on the host will look fine. A virtual disk of 8 GB or so cannot hold ~6.5 GB of images plus build cache, so the build runs out of room partway through `pip install`. Check the real numbers with:
+**Build fails with `ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device`** — Docker's virtual disk is full, not your host disk — the two are reported separately, and `df -h` on the host will look fine. A virtual disk of 8 GB or so cannot hold about 9.5 GB of images plus build cache, so the build runs out of room partway through `pip install`. Check the real numbers with:
 
 ```bash
 docker system df                  # what Docker is holding
@@ -2180,11 +2498,19 @@ cd ui && npm install --package-lock-only
 
 Commit the resulting lockfile — it is what makes UI builds reproducible.
 
-**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 and later (the pinned 1.40.2 too) store Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it:
+**Weaviate exits immediately with `could not open cloud meta store: bootstrap: context deadline exceeded`** — Weaviate 1.25 and later (the pinned 1.40.2 too) store Raft cluster state in the `weaviate_data` volume keyed by node identity. If that identity changes between runs, bootstrap fails and the container exits 1, which in turn aborts `docker compose up` with "dependency failed to start". `docker-compose.yml` pins `CLUSTER_HOSTNAME: 'node1'` to prevent this. If you have a volume created *before* that setting existed, its recorded identity no longer matches and you must reset it.
+
+Resetting deletes the vector index, so make a backup first with `scripts/backup.sh` ([Backing up and restoring](#backing-up-and-restoring)). Then find the volume's real name: it is the project name, then `_weaviate_data`. This prints the project name (and only that: the full output of `docker compose config` can show secrets from `.env`):
+
+```bash
+docker compose config | grep '^name:'
+```
+
+Put that name in place of `<name>`. If you start the stack with `-f` files (LAN mode, for example), give the same ones to each `docker compose` command here:
 
 ```bash
 docker compose down
-docker volume rm rag-docker_weaviate_data   # deletes the vector index
+docker volume rm <name>_weaviate_data
 docker compose up -d
 ```
 
@@ -2222,6 +2548,8 @@ Raise it in **Docker Desktop → Settings → Resources → Memory**, then resta
 | reference `MYDOCS` | **404 `COLLECTION_NOT_FOUND`** |
 
 So a lowercase first letter is fine, but `mydocs` will not find `MyDocs`. The API applies the same rule to every collection name it receives, so the collection's settings, retained originals, gold-standard sessions and query metrics are all kept under `MyDocs` whichever of the two spellings you use (#372). State saved under a lowercase-first spelling before that change is not migrated: re-ingest the documents and save the settings again to put them under the stored name. If you get a 404 for a collection you are sure exists, run `curl -b ~/.rag-session http://localhost:8080/api/collections` (logged in as in "Calling the API from the command line") and copy the name exactly as listed.
+
+A collection your account may not use answers the same **404 `COLLECTION_NOT_FOUND`** and isn't in that list. An AI Engineer grants access with **Access** on the Collections page ([Who may use each collection](#accounts-and-roles)).
 
 To check the behaviour yourself without waiting on the LLM, use the ingest endpoint — it validates the collection name and returns immediately:
 
@@ -2379,6 +2707,10 @@ jobs keep separate contexts, and thread context is restored after execution.
 Application job/session IDs are not exported. Caught and partial failures mark
 safe outcomes without changing existing responses or durable job accounting.
 
+For HTTP requests, `http.status_class` uses only an observed response start. A
+4xx still records `rag.outcome=error` but leaves the server span status unset;
+a 5xx records the error outcome and sets the server span status to `ERROR`.
+
 Tracing preserves existing shutdown and cancellation behavior. Cancelling a
 waiter does not stop a running thread; that thread's span ends when its actual
 work exits. Async cancellation and existing timeouts close their spans. The API
@@ -2419,11 +2751,21 @@ as errors. Dependency errors exclude cancellation; their error type is
 `timeout`, `connection`, `validation` or `internal`. Jobs cover ingest, export,
 import, tuning and evaluation generation. Dependency operations are the finite
 `ollama.*` and `weaviate.*` names in the same source registry. Iterator duration
-covers its entire consumption lifetime, including time between pulls; premature
-close is cancellation. Iterator construction captures the originating runtime,
-parent span and job token; factory execution and pulls remain lazy and rebind
-that context without leaking it across yields. An unconsumed iterator emits
+for `weaviate.iterate` is the sum of time spent inside the underlying `next()`
+pulls; it excludes caller processing between yields. One iterator contributes
+one call count, while its `weaviate.iterate` trace span may cover the entire
+consumption lifetime. Premature close is cancellation. Iterator construction
+captures the originating runtime, parent span and job token; factory execution
+and pulls remain lazy and rebind that context without leaking it across yields.
+An unconsumed iterator emits
 nothing. Model token usage is not available and is not invented.
+
+Request status classes reflect only an observed `http.response.start`. An
+exception before response start leaves the status class `unknown` while the
+outcome is `error`; an exception after a 2xx response start retains that observed
+2xx class and records the error outcome. A 4xx error leaves server-span status
+unset, while a 5xx response sets it to `ERROR`; exceptions are not inferred to
+be 5xx responses.
 
 Histograms use explicit boundaries in seconds: 0.005, 0.01, 0.025, 0.05, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300 (plus the implicit overflow bucket).
