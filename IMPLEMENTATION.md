@@ -33561,6 +33561,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
 | `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
@@ -40588,6 +40589,95 @@ rm -f /tmp/vfy_qo_key.txt
 curl -s -o /dev/null -m 600 "$API/packages/$kpkg"
 
 summary
+```
+
+### scripts/verify/anthropic_config.py
+
+```python
+"""The hosted answer model's overlay, resolved without starting it (#1105). Host-side, standard library, Python 3.9+.
+
+    python3 anthropic_config.py CHECKOUT
+
+Resolves CHECKOUT's docker-compose.yml, alone and with each other mode file, with
+and without docker-compose.anthropic.yml through `docker compose config` (which
+creates no container, volume or network), under a project name that is neither
+rag-docker nor rag-verify, with no .env file and none of the caller's COMPOSE_*,
+RAG_* or ANTHROPIC_* variables. Checks that the overlay adds only the api's three
+settings and the key file's secret, and that Compose refuses it without
+ANTHROPIC_API_KEY_FILE. The key file is a made-up path that is never read.
+Prints each problem; exits 0 or 1.
+"""
+import json
+import os
+import subprocess
+import sys
+
+PROJECT = "rag-anthropic-config"
+KEY_FILE = "/nonexistent/anthropic_api_key"
+OVERLAY = "docker-compose.anthropic.yml"
+MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml")
+SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
+
+
+def compose(checkout, files, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_"))}
+    args = [arg for name in files if name for arg in ("-f", os.path.join(checkout, name))]
+    return subprocess.run(
+        ["docker", "compose", "--env-file", os.devnull, "-p", PROJECT, *args, "config", "--format", "json"],
+        cwd=checkout, env={**env, **extra}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+
+
+def resolve(checkout, files, **extra):
+    result = compose(checkout, files, **extra)
+    if result.returncode != 0:
+        raise RuntimeError("docker compose config failed: " + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def problems(base, hosted):
+    """What the overlay changes other than its own settings and secret."""
+    found = []
+    changed = json.loads(json.dumps(hosted))
+    api = changed["services"]["api"]
+    added = {name: api["environment"].pop(name, None) for name in SETTINGS}
+    if added != SETTINGS:
+        found.append("the api's settings must be {}, not {}".format(SETTINGS, added))
+    mounts = [(m.get("source"), m.get("target")) for m in api.pop("secrets", [])]
+    if mounts not in ([("anthropic_api_key", SETTINGS["ANTHROPIC_API_KEY_FILE"])], [("anthropic_api_key", None)]):
+        found.append("the api must mount only the key's secret, not {}".format(mounts))
+    files = {name: secret.get("file") for name, secret in changed.pop("secrets", {}).items()}
+    if files != {"anthropic_api_key": KEY_FILE}:
+        found.append("the only secret must be the host's key file, not {}".format(files))
+    if changed != base:
+        found.append("the overlay changes more than the api's three settings and its secret")
+    return found
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    checkout = os.path.realpath(argv[1])
+    found = []
+    try:
+        for mode in MODES:
+            files = ["docker-compose.yml", mode]
+            pair = resolve(checkout, files), resolve(checkout, files + [OVERLAY], ANTHROPIC_API_KEY_FILE=KEY_FILE)
+            found += ["{}: {}".format(mode or "docker-compose.yml alone", p) for p in problems(*pair)]
+        refused = compose(checkout, ["docker-compose.yml", OVERLAY])
+        if refused.returncode == 0 or "ANTHROPIC_API_KEY_FILE" not in refused.stderr:
+            found.append("without ANTHROPIC_API_KEY_FILE, Compose must refuse the overlay and name it")
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        found.append(str(exc))
+    for problem in found:
+        print("    " + problem, file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
 ```
 
 ### scripts/verify/query_only_config.py
@@ -64072,6 +64162,8 @@ check "test_settings_validation.py registered regression checks" $?
 section "Hosted answer model, the API mocked (#1105)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py)
 check "test_anthropic_answer.py registered regression checks" $?
+python3 ./anthropic_config.py "$(cd ../.. && pwd)"
+check "docker-compose.anthropic.yml adds only the api's three settings and the key's secret, with each mode file" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
@@ -68721,6 +68813,15 @@ async function runHealthPageTests(browser, base, reporter) {
       assert.equal(await cards(page), 'Weaviate=green, Answer=green, Build=green, Embed=green');
       const t = await text(page);
       assert.ok(t.includes('44ms') && t.includes('22ms'), t.slice(0, 300));
+    }],
+    ['a hosted answer model (#1105) is named, and shown as not checked', async page => {
+      const body = healthBody('ok', { status: 'ok', model: 'phi3.5' });
+      body.services.ollama.llm = { status: 'ok', latency_ms: null, model: 'claude-opus-5-5', provider: 'anthropic' };
+      await load(page, 1, { status: 200, body }, { body: metricsBody(1) });
+      assert.deepEqual(await labels(page), ['Weaviate', 'Answer LLM (claude-opus-5-5)', 'Build LLM (phi3.5)', 'Embed (nomic-embed-text)']);
+      const t = await text(page);
+      assert.ok(t.includes('Hosted (Anthropic API), not checked'), t.slice(0, 300));
+      assert.ok(!t.includes('nullms') && t.includes('44ms'), t.slice(0, 300));
     }],
     ['a missing build model (503) shows only the build card red', async page => {
       await load(page, 1, { status: 503, body: healthBody('ok', { status: 'error', model: 'qwen2.5:0.5b' }) }, { body: metricsBody(1) });
@@ -80875,6 +80976,48 @@ def all_logs():
 
 def ask(system="System text", user=QUESTION):
     return asyncio.run(anthropic_client.chat(system, user))
+
+
+# ── Start-up ─────────────────────────────────────────────────────────────────
+
+class StartupTests(unittest.TestCase):
+    SCRIPT = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+
+    def start(self, **extra):
+        """What the API logs while it starts, in a process of its own."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if k not in NAMES}
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    def test_the_hosted_mode_warns_that_questions_leave_the_host(self):
+        logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
+        self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
+        self.assertIn("leave this host", logged)
+        self.assertNotIn(KEY, logged)
+
+    def test_the_local_mode_says_nothing_about_it(self):
+        self.assertNotIn("Anthropic", self.start())
 
 
 # ── Settings ─────────────────────────────────────────────────────────────────

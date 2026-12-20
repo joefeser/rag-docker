@@ -120,6 +120,48 @@ def ask(system="System text", user=QUESTION):
     return asyncio.run(anthropic_client.chat(system, user))
 
 
+# ── Start-up ─────────────────────────────────────────────────────────────────
+
+class StartupTests(unittest.TestCase):
+    SCRIPT = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+
+    def start(self, **extra):
+        """What the API logs while it starts, in a process of its own."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if k not in NAMES}
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    def test_the_hosted_mode_warns_that_questions_leave_the_host(self):
+        logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
+        self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
+        self.assertIn("leave this host", logged)
+        self.assertNotIn(KEY, logged)
+
+    def test_the_local_mode_says_nothing_about_it(self):
+        self.assertNotIn("Anthropic", self.start())
+
+
 # ── Settings ─────────────────────────────────────────────────────────────────
 
 class SettingsTests(unittest.TestCase):
