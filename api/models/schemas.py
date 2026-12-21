@@ -266,6 +266,10 @@ def _answer_topic(value):
 AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
 AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
 AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+# The file <name>.json in the references folder (#1107). Whether it is there and
+# usable is checked when it is saved and used, not here: a package can name one.
+ReferenceSourceName = Annotated[
+    Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
 AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
 
 
@@ -283,6 +287,7 @@ class SaveAnswerConfigBody(BaseModel):
     handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
     handoff_reply: AnswerText = None
     temperature: Optional[AnswerTemperature] = None
+    reference_source: ReferenceSourceName = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
@@ -608,6 +613,9 @@ class QueryResponse(BaseModel):
     retrieval_latency_ms: int
     llm_latency_ms: int
     chunks_retrieved: int
+    # The start of `answer` that code wrote from the collection's reference
+    # source (#1107), to show as it is. None when no reference was asked for.
+    reference_text: Optional[str] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────

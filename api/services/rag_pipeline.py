@@ -7,8 +7,9 @@ from typing import Any
 
 import httpx
 
+from config import settings
 from models.schemas import QueryRequest
-from services import answer_config
+from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
 from services import origins, subtitles
 from services import weaviate_client as wc
@@ -64,6 +65,15 @@ async def _from_ollama(call):
         raise ServiceUnavailable("Ollama") from exc
 
 
+async def _answer_llm(system: str, user: str, **options) -> str:
+    """The answer model's reply: the local one's, or with ANSWER_LLM_PROVIDER=anthropic
+    the Anthropic API's (#1105). `options` are Ollama's only: every current Claude
+    model refuses a temperature."""
+    if settings.hosted_answers:
+        return await anthropic_client.chat(system, user)
+    return await _from_ollama(ollama.chat(system, user, **options))
+
+
 async def _from_weaviate(call, embedder: str | None = None):
     """Await a Weaviate query; any error from it is ServiceUnavailable."""
     try:
@@ -107,6 +117,11 @@ def _answer_system(base: str, config: dict | None) -> str:
                      f"reply with exactly this text and nothing else:\n{config['no_answer_reply']}")
     if config.get("rules"):
         parts.append(f"When you answer, also follow these rules:\n{config['rules']}")
+    if config.get("shown_references"):
+        references = "\n".join(f"- {reference}" for reference in config["shown_references"])
+        parts.append("The exact text of these references is already shown to the user above your answer:\n"
+                     f"{references}\n"
+                     "Do not quote, repeat or restate that text. Answer the question from the context.")
     if not parts:
         return base
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
@@ -143,6 +158,11 @@ def _citation_origin(chunk: dict) -> dict[str, Any]:
     return found
 
 
+def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
+    """The text of the references in `question`, from the source `name` (#1107)."""
+    return reference_lookup.look_up(question, reference_source.load(name))
+
+
 @telemetry.traced("rag.query")
 async def run_query(
     question: str,
@@ -161,11 +181,28 @@ async def run_query(
     # The named collection's own answer settings (#1106), read once, before any
     # model or retrieval call: settings that can't be used refuse the question.
     answer_settings = await asyncio.to_thread(answer_config.load, config.collection)
+    # Text asked for by its reference (#1107) is written here, by code. The models
+    # get the names of what is shown, never the text.
+    found = None
+    if (answer_settings or {}).get("reference_source"):
+        found = await asyncio.to_thread(_reference, question, answer_settings["reference_source"])
+        if found and not found.complete:
+            # Something wasn't found or isn't certain: no model may fill it in.
+            return {
+                "answer": found.text,
+                "reference_text": found.text,
+                "citations": [] if include_citations else None,
+                "retrieval_latency_ms": 0,
+                "llm_latency_ms": 0,
+                "chunks_retrieved": 0,
+            }
+        if found:
+            answer_settings = {**answer_settings, "shown_references": found.shown}
     temperature = (answer_settings or {}).get("temperature")
     answer_options = {} if temperature is None else {"temperature": temperature}
     with telemetry.span("rag.reformulate"):
-        reformulated = await _from_ollama(
-            ollama.chat(REFORMULATE_SYSTEM, f"Original question: {question}"))
+        reformulated = await _answer_llm(
+            REFORMULATE_SYSTEM, f"Original question: {question}")
         reformulated = reformulated.strip()
 
     t0 = time.monotonic()
@@ -185,14 +222,14 @@ async def run_query(
     with telemetry.span("rag.synthesis"):
         if response_format == "engineer":
             context = _build_context_engineer(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_ENGINEER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
         else:
             context = _build_context_end_user(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_END_USER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
     llm_ms = int((time.monotonic() - t1) * 1000)
 
     citations = None
@@ -208,8 +245,12 @@ async def run_query(
             for c in chunks
         ]
 
+    answer = answer.strip()
+    if found:
+        answer = f"{found.text}\n\n{reference_lookup.ANSWER_LINE}\n\n{answer}"
     return {
-        "answer": answer.strip(),
+        "answer": answer,
+        "reference_text": found.text if found else None,
         "citations": citations,
         "retrieval_latency_ms": retrieval_ms,
         "llm_latency_ms": llm_ms,

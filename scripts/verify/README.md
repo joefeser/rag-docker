@@ -610,7 +610,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -752,7 +754,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -1255,7 +1260,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | File | Covers |
 |---|---|
 | `all.sh` | entry point; runs the suites and aggregates |
-| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a line starting with `#`, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
+| `llm_sanity.py` | the LLM pre-check (#119): `all.sh` pipes it into the api container before the suites when a selected suite is in its `LLM_SUITES` (the suites that make real model calls; `15_telemetry` only with `RAG_VERIFY_TELEMETRY=1`) and `RAG_SKIP_SLOW` isn't 1. It asks one question with a known answer and calls the reply degraded when it is empty, over 600 characters, mostly non-ASCII, holds prompt-template fragments (a `#` heading named Instruction, Solution, Response or Input, a `<\|...\|>` token), runs over 3 lines or lacks the word "manager"; a degraded reply stops the run with the restart advice. Tested by `../tests/test_llm_sanity.py` |
 | `lib.sh` | shared helpers: checks, job polling, cleanup |
 | `07_settings.sh` | registered live settings validation suite; invokes the standalone helper |
 | `settings_validation.py` | standalone, on the verify project after `stack.sh up`: `RAG_API=http://localhost:8081/api python3 scripts/verify/settings_validation.py`; invalid settings, valid defaults and saved round trips on a unique disposable collection; no LLM work |
@@ -1338,7 +1343,10 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -1598,7 +1606,7 @@ make no backend calls; like the other modules, the file runs standalone with
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
 API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
@@ -1606,6 +1614,10 @@ and latency) and an error already shown; after the switch Ask is enabled at once
 an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
 B awaited; and changing the collection keeps the question and the citations toggle. All but the
 last fail on the code before #511.
+
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
 
 Three more cases cover an account that can use no collection (#1128): an empty list shows "No
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
