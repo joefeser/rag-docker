@@ -45,6 +45,7 @@ REGISTERED = (
     ('scripts/verify/query_embedding.py', '03_query.sh', False),
     ('scripts/tests/test_llm_sanity.py', '01_infrastructure.sh', True),
     ('scripts/tests/test_retrieval_import.py', '01_infrastructure.sh', True),
+    ('scripts/tests/test_anonymous_qa.py', '17_auth.sh', True),
 )
 
 

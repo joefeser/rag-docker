@@ -21,6 +21,8 @@ section "Auth units: passwords, store, policy, middleware, routes, operator comm
 check "test_auth.py registered regression checks" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_collection_access.py)
 check "test_collection_access.py: per-collection access (#606) in the store, the routes and the audit log" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anonymous_qa.py)
+check "test_anonymous_qa.py: anonymous questions to one collection (#1109)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_auth_enforcement.py)
 check "test_auth_enforcement.py: every protected route refuses a request without a session" $?
 python3 "$REPO_ROOT/scripts/tests/test_verify_auth.py"
