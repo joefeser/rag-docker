@@ -299,8 +299,9 @@ export interface SaveRetrievalConfigBody {
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
 }
+// `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
-  answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
+  answer: string; reference_text: string | null; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
 }
 export interface GenerateBody { collection: string; sample_size: number; seed?: number }
 export interface GenerateResult { session_id: string; status: string; pairs_total: number; pairs_completed: number }

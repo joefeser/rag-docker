@@ -529,7 +529,8 @@ class CollectionRulesTests(rules.RouteCase):
         for fields in cases:
             if fields is not None:
                 self.put("Corpus", **fields)
-            texts = [text for name, value in (fields or {}).items() if name != "temperature"
+            # Code uses these two; no model gets the source's name (#1107).
+            texts = [text for name, value in (fields or {}).items() if name not in ("temperature", "reference_source")
                      for text in (value if isinstance(value, list) else [value])]
             for response_format, base in rules.BASES.items():
                 with self.subTest(fields=fields, response_format=response_format):
@@ -546,6 +547,8 @@ class CollectionRulesTests(rules.RouteCase):
                         self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
                         for text in texts:
                             self.assertIn(text, claude[1]["system"])
+                        if "reference_source" in fields:
+                            self.assertNotIn(fields["reference_source"], json.dumps(claude))
                     else:
                         self.assertEqual(claude[1]["system"], base)
                     # The local model still gets the temperature, with the answer only.

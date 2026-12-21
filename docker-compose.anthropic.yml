@@ -8,9 +8,11 @@
 # and after any of the other mode files, when you use one of them too.
 #
 # DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
-# file names, in the engineer format) and the collection's answer instructions
-# (its saved rules, scope, set replies and hand-off topics) are sent to Anthropic,
-# and Anthropic bills your account for them. A saved temperature isn't sent.
+# file names, in the engineer format), the collection's answer instructions (its
+# saved rules, scope, set replies and hand-off topics) and the names of the exact
+# references shown above the answer ("Rivers 4:8") are sent to Anthropic, and
+# Anthropic bills your account for them. A saved temperature and the references'
+# text aren't sent.
 # Embeddings, retrieval, document preparation and gold standard pairs stay on
 # this host.
 #

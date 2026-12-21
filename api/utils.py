@@ -38,6 +38,11 @@ def answer_settings_invalid(name: str, outcome: str) -> JSONResponse:
                      detail={"collection": name})
 
 
+def reference_source_invalid(name: str, message: str) -> JSONResponse:
+    """The reference source a collection names, or is to name, can't be used (#1107)."""
+    return api_error(409, "REFERENCE_SOURCE_INVALID", message, detail={"collection": name})
+
+
 async def usable_collection(request, name: str, outcome: str) -> JSONResponse | None:
     """For the settings routes (#606): None when the caller may use the
     collection and it exists; otherwise the answer to send, the same 404 for a

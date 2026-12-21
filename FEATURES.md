@@ -67,8 +67,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   `docker-compose.external-ollama.yml`, `proxy/ollama-relay.conf.template`,
   `scripts/check-external-ollama.sh`, `api/ollama_check.py`.
 - **Hosted Claude as the answer model:** an overlay makes a Claude model answer questions through the
-  Anthropic API, with the key from a file. **Each question, the passages retrieved for it and the
-  collection's answer instructions leave the host.** A collection's saved temperature isn't sent: Claude
+  Anthropic API, with the key from a file. **Each question, the passages retrieved for it, the
+  collection's answer instructions and the names of the exact references shown leave the host.** The
+  references' text is never sent. A collection's saved temperature isn't sent: Claude
   models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
   Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
   Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
@@ -175,6 +176,12 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   `GET /api/answer/config/{collection}`, `POST /api/answer/config` (Developer and above; no page in
   the UI). Saved settings that can't be used refuse the question with `409 ANSWER_SETTINGS_INVALID`.
   Where: `api/routers/answer_config.py`, `api/services/answer_config.py`, `api/services/rag_pipeline.py`.
+- **Exact references, opt-in:** a collection can name a reference source, a JSON file in
+  `references/`. The text of a reference in a question ("Rivers 4:8", "Example Code § 12-301") is
+  then put in front of the answer by code, word for word, with the source's name; an unknown or
+  ambiguous one gets a "not found" reply and no model call. No text comes with rag-docker, and the
+  operator is responsible for the right to show it. Where: `docker-compose.references.yml`,
+  `api/services/reference_source.py`, `api/services/reference_lookup.py`, `api/services/rag_pipeline.py`.
 - **Errors:** an Ollama or Weaviate failure during a query is `503 SERVICE_UNAVAILABLE` naming the
   service; the cause is logged, not sent. With hosted Claude, its other failures (rate limit, refused
   key, billing, unknown model, declined or cut-off answer) are `ANSWER_MODEL_ERROR` with a `reason`,

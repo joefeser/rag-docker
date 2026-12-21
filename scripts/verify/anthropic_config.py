@@ -19,7 +19,8 @@ import sys
 PROJECT = "rag-anthropic-config"
 KEY_FILE = "/nonexistent/anthropic_api_key"
 OVERLAY = "docker-compose.anthropic.yml"
-MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml")
+MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
+         "docker-compose.references.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
             "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
 
