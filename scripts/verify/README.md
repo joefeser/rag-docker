@@ -610,7 +610,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -752,7 +754,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
