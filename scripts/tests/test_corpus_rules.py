@@ -245,12 +245,15 @@ class CorpusRulesTests(unittest.TestCase):
                 self.assertEqual(compose.get(name), zip_default(name))
         # The upload limit (/api/) is the UI's. The login location has its own
         # 16k limit (#663, also asserted in test_lan_mode.py), and so does the
-        # login's code step (#607); no other location sets one.
+        # login's code step (#607), and the anonymous question (#1109, 64k); no
+        # other location sets one.
         limits = proxy_body_limits()
-        self.assertEqual(set(limits), {'/api/', '= /api/auth/login', '= /api/auth/login/mfa'}, limits)
+        self.assertEqual(set(limits), {'/api/', '= /api/auth/login', '= /api/auth/login/mfa',
+                                       '= /api/anonymous-qa/query'}, limits)
         self.assertEqual(proxy_upload_mb(), client_upload_mb(), limits)
         self.assertEqual(limits['= /api/auth/login'], '16k', limits)
         self.assertEqual(limits['= /api/auth/login/mfa'], '16k', limits)
+        self.assertEqual(limits['= /api/anonymous-qa/query'], '64k', limits)
 
 
 def language_count(text, size, overlap):

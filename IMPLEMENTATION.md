@@ -211,6 +211,9 @@ services:
       # loaded with `python -m loader` and can't change them. Exactly true or
       # false; the overlay docker-compose.query-only.yml sets it true.
       RAG_QUERY_ONLY: "false"
+      # Anonymous questions to one collection (#1109). Exactly true or false;
+      # the overlay docker-compose.anonymous-qa.yml sets it true, with its limits.
+      RAG_ANONYMOUS_QA: "false"
       # The audit log (#29), in the ingest_uploads volume under audit/ and read
       # on the AI Engineer's Audit page. Whether a query's question text is
       # recorded: exactly true or false, off by default. audit.jsonl is rotated
@@ -915,6 +918,23 @@ location @login_rate_limited {
     return 429 '{"error":{"code":"LOGIN_RATE_LIMITED","message":"Too many login attempts. Wait a minute and try again.","detail":null}}';
 }
 
+# Anonymous questions to one collection (#1109): a public route, answered only
+# when docker-compose.anonymous-qa.yml is on and an Engineer opened a
+# collection. No access log, so client addresses aren't written for it; the
+# API counts its limits by X-Real-IP. A 64k body holds a question of the
+# largest allowed length (4000 characters) even as JSON \u escapes. The same
+# headers and timeouts as the login.
+location = /api/anonymous-qa/query {
+    access_log off;
+    client_max_body_size 64k;
+    proxy_pass http://api/anonymous-qa/query;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 300s;
+    proxy_connect_timeout 10s;
+}
+
 location /api/ {
     # nginx's default request-body limit is 1 MB, which rejected most
     # real PDFs with a 413 before the API saw them (issue #21). 512 MB
@@ -1501,6 +1521,14 @@ from pydantic_settings import BaseSettings
 DEFAULT_LLM_MODEL = "llama3.1:8b"
 # The Claude model when ANTHROPIC_MODEL isn't set (#1105).
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+# Each anonymous Q&A limit's allowed range (#1109).
+_ANONYMOUS_LIMITS = {
+    "anonymous_qa_per_address_per_minute": (1, 1000),
+    "anonymous_qa_per_minute": (1, 10000),
+    "anonymous_qa_per_day": (0, 1000000),
+    "anonymous_qa_max_running": (1, 32),
+    "anonymous_qa_max_question_chars": (1, 4000),
+}
 
 
 class Settings(BaseSettings):
@@ -1593,6 +1621,20 @@ class Settings(BaseSettings):
     # collection or its data (auth/policy.py QUERY_ONLY_REFUSED) with
     # 403 QUERY_ONLY; collections are loaded on the host with `python -m loader`.
     rag_query_only: bool = False
+    # Anonymous questions to one collection (#1109), set to true only by
+    # docker-compose.anonymous-qa.yml. Then an Engineer opens one collection
+    # with PUT /anonymous-qa/settings, and POST /anonymous-qa/query answers
+    # questions on it without an account (routers/anonymous_qa.py).
+    rag_anonymous_qa: bool = False
+    # Its limits (#1109), also set by the overlay: questions admitted from one
+    # client address and from all addresses in any 60 seconds, per UTC day
+    # (0 = no daily cap, refused with the hosted model), answered at once, and
+    # the characters in a question.
+    anonymous_qa_per_address_per_minute: int = 5
+    anonymous_qa_per_minute: int = 20
+    anonymous_qa_per_day: int = 500
+    anonymous_qa_max_running: int = 2
+    anonymous_qa_max_question_chars: int = 1000
     # The audit log (#29): append-only JSON Lines in the ingest_uploads volume,
     # rotated by size (services/audit.py). The folder is its own setting so
     # tests that point upload_dir elsewhere don't find an audit/ folder there.
@@ -1614,7 +1656,7 @@ class Settings(BaseSettings):
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
     @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
-                     "audit_log_questions", mode="before")
+                     "audit_log_questions", "rag_anonymous_qa", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -1681,6 +1723,15 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
+                     "anonymous_qa_max_running", "anonymous_qa_max_question_chars")
+    @classmethod
+    def _anonymous_limits(cls, value, info):
+        low, high = _ANONYMOUS_LIMITS[info.field_name]
+        if not low <= value <= high:
+            raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
     @field_validator("answer_llm_provider", mode="before")
     @classmethod
     def _provider(cls, value):
@@ -1717,6 +1768,14 @@ class Settings(BaseSettings):
             raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
                              "printable ASCII characters, without spaces")
         self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @model_validator(mode="after")
+    def _anonymous_cap(self):
+        # Each anonymous question may be billed with the hosted model (#1109).
+        if self.rag_anonymous_qa and self.hosted_answers and self.anonymous_qa_per_day == 0:
+            raise ValueError("RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
+                             "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions")
         return self
 
     @property
@@ -3129,6 +3188,37 @@ class QueryResponse(BaseModel):
     # The start of `answer` that code wrote from the collection's reference
     # source (#1107), to show as it is. None when no reference was asked for.
     reference_text: Optional[str] = None
+
+
+# ── Anonymous questions (#1109) ───────────────────────────────────────────────
+
+class AnonymousQaSettingsRequest(BaseModel):
+    """The one collection open to anonymous questions; null closes it."""
+    model_config = ConfigDict(extra="forbid")
+    collection: Optional[CollectionName] = None
+    show_sources: bool = False
+    confirm_public: bool = False
+
+
+class AnonymousQaSettingsResponse(BaseModel):
+    enabled: bool
+    collection: Optional[str]
+    show_sources: bool
+    state: Literal["closed", "open", "unavailable"]
+    limits: dict[str, int]
+    today: dict[str, Any]
+
+
+class AnonymousQuestion(BaseModel):
+    """A question without an account: no collection, mode or format to choose."""
+    model_config = ConfigDict(extra="forbid")
+    question: str
+
+
+class AnonymousAnswer(BaseModel):
+    answer: str
+    reference_text: Optional[str] = None
+    citations: Optional[list[Citation]] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────
@@ -6067,6 +6157,7 @@ from services import collection_writes, collection_recovery
 from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
 from services import answer_config
+from services import anonymous_qa
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -6221,6 +6312,11 @@ def _delete_collection_sync(name: str) -> int:
         answer_config.delete(canonical_name)
     except OSError:
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
+    # A deleted collection is no longer open to anonymous questions (#1109).
+    try:
+        anonymous_qa.forget(canonical_name)
+    except OSError:
+        log.exception("Could not remove the anonymous Q&A setting of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
     # surfaced nowhere in the UI, so a leak here would be invisible.
@@ -20300,7 +20396,7 @@ from models.schemas import (
     CollectionsResponse,
     CreateCollectionRequest,
 )
-from services import answer_config, audit, collection_writes
+from services import anonymous_qa, answer_config, audit, collection_writes
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
 from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
@@ -20629,6 +20725,17 @@ async def set_collection_access(name: CollectionName, body: CollectionAccessRequ
     audit.note(restricted_before=before.restricted, restricted_after=after.restricted,
                added={"users": added_users, "service_principals": added_svc, "groups": added_groups},
                removed={"users": removed_users, "service_principals": removed_svc, "groups": removed_groups})
+    if after.restricted:
+        # Only some accounts may use it now: it is no longer open to anonymous
+        # questions (#1109). A failure here still leaves it closed, since
+        # every anonymous question checks the access again.
+        try:
+            closed = await asyncio.to_thread(anonymous_qa.forget, name)
+        except OSError:
+            _log.exception("Could not close anonymous questions on restricted collection %r", name)
+            closed = False
+        if closed:
+            audit.note(anonymous_qa_closed=True)
     actor = getattr(access.principal_of(request), "username", "?")
     _log.warning("Admin %r set the access of collection %r: %s, %d people, %d service principals and %d groups "
                  "granted", actor, name, "restricted" if after.restricted else "open", len(after.users),
@@ -23468,6 +23575,10 @@ ACCESS: dict[tuple[str, str], str] = {
     ("POST", "/auth/mfa/enroll/confirm"): MFA,
     ("POST", "/auth/mfa/recovery-codes"): MFA,
     ("POST", "/auth/mfa/disable"): MFA,
+    # A question without an account, on the one collection an Engineer opened
+    # (#1109). The only public route that answers questions; it answers 404
+    # unless docker-compose.anonymous-qa.yml turned it on.
+    ("POST", "/anonymous-qa/query"): PUBLIC,
     # What the Q&A page needs (Q4).
     ("GET", "/collections"): END_USER,
     ("POST", "/query"): END_USER,
@@ -23522,6 +23633,9 @@ ACCESS: dict[tuple[str, str], str] = {
     # Who may use a collection (#606): Engineers, in a browser session only.
     ("GET", "/collections/{name}/access"): ENGINEER,
     ("PUT", "/collections/{name}/access"): ENGINEER,
+    # Anonymous questions (#1109): which one collection, if any, is open to them.
+    ("GET", "/anonymous-qa/settings"): ENGINEER,
+    ("PUT", "/anonymous-qa/settings"): ENGINEER,
     ("POST", "/tune/rechunk"): ENGINEER,
     ("POST", "/tune/reembed"): ENGINEER,
     ("POST", "/tune/reindex"): ENGINEER,
@@ -23570,11 +23684,13 @@ ACCESS: dict[tuple[str, str], str] = {
 # read who did what, or question text when that is recorded. And two-step
 # verification (#607): service keys are unchanged and have no second factor.
 # And per-collection access (#606), and groups (#784), so a leaked key can't
-# open a collection to another principal.
+# open a collection to another principal. And the anonymous Q&A setting
+# (#1109), so a leaked key can't open a collection to everyone.
 HUMAN_ONLY = frozenset(path for _, path in ACCESS
                        if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa",
                                            "/auth/groups"))) | {
-    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access"}
+    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access",
+    "/anonymous-qa/settings"}
 
 
 # GET routes that change state (#794): a full download of a package exported
@@ -26337,6 +26453,7 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/ingest/config"): "ingest.config",
     ("POST", "/retrieval/config"): "retrieval.config",
     ("POST", "/answer/config"): "answer.config",                      # #1106
+    ("PUT", "/anonymous-qa/settings"): "anonymous-qa.settings",       # #1109
     ("POST", "/export"): "export",
     ("POST", "/import"): "import",
     ("POST", "/tune/rechunk"): "tune.rechunk",
@@ -27096,6 +27213,11 @@ async def lifespan(app: FastAPI):
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted answer settings writes failed")
         try:
+            from services import anonymous_qa
+            await asyncio.to_thread(anonymous_qa.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted anonymous Q&A settings writes failed")
+        try:
             from services import sources
             await asyncio.to_thread(sources.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
@@ -27272,6 +27394,7 @@ app.add_middleware(AuditMiddleware)
 app.add_middleware(RequestTracing)
 
 from routers import answer_config as answer_config_router
+from routers import anonymous_qa as anonymous_qa_router
 from routers import audit as audit_router
 from routers import auth as auth_router, help as help_router, health, collections, ingest, prepare, query, goldstandard, metrics, retrieval_config, transfer, tuning
 
@@ -27286,6 +27409,7 @@ app.include_router(goldstandard.router)
 app.include_router(metrics.router)
 app.include_router(retrieval_config.router)
 app.include_router(answer_config_router.router)
+app.include_router(anonymous_qa_router.router)
 app.include_router(transfer.router)
 app.include_router(tuning.router)
 app.include_router(audit_router.router)
@@ -33024,7 +33148,8 @@ const ACTIONS = [
   'admin.group.create', 'admin.group.delete', 'admin.group.members', 'admin.group.rename',
   'admin.key.issue', 'admin.key.revoke', 'admin.mfa.policy', 'admin.principal.create', 'admin.principal.disable',
   'admin.principal.enable', 'admin.principal.set-role', 'admin.user.create', 'admin.user.disable',
-  'admin.user.enable', 'admin.user.reset-mfa', 'admin.user.reset-password', 'admin.user.set-role', 'answer.config', 'audit.download',
+  'admin.user.enable', 'admin.user.reset-mfa', 'admin.user.reset-password', 'admin.user.set-role',
+  'anonymous-qa.settings', 'answer.config', 'audit.download',
   'audit.view', 'auth.login', 'auth.logout', 'auth.mfa', 'auth.mfa.disable', 'auth.mfa.enroll',
   'auth.mfa.recovery-codes', 'auth.password', 'collection.access', 'collection.access.refused', 'collection.create',
   'collection.delete', 'export',
@@ -41643,7 +41768,7 @@ PROJECT = "rag-anthropic-config"
 KEY_FILE = "/nonexistent/anthropic_api_key"
 OVERLAY = "docker-compose.anthropic.yml"
 MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
-         "docker-compose.references.yml")
+         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
             "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
 
@@ -42909,9 +43034,9 @@ class NginxTests(unittest.TestCase):
         lines = directives(self.locations)
         self.assertEqual([l for l in lines if l.startswith("location")],
                          ["location = /api/goldstandard/regenerate {", "location = /api/auth/login {",
-                          "location = /api/auth/login/mfa {", "location @login_rate_limited {", "location /api/ {",
-                          "location / {"])
-        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 4)
+                          "location = /api/auth/login/mfa {", "location @login_rate_limited {",
+                          "location = /api/anonymous-qa/query {", "location /api/ {", "location / {"])
+        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 5)
 
     def test_only_listed_hosts_are_served(self):
         # #664: a map of the accepted hosts, and a server-level 421 for any other.
@@ -43124,6 +43249,8 @@ KEPT = {
     # Groups for collection access (#784): /auth routes, like account administration.
     ("POST", "/auth/groups"), ("POST", "/auth/groups/{name}/rename"), ("PUT", "/auth/groups/{name}/members"),
     ("POST", "/auth/groups/{name}/delete"),
+    # Anonymous questions (#1109): the setting changes no collection data, and a question is a question.
+    ("PUT", "/anonymous-qa/settings"), ("POST", "/anonymous-qa/query"),
 }
 
 
@@ -45548,7 +45675,7 @@ class PolicyTests(unittest.TestCase):
         counts = {}
         for access in policy.ACCESS.values():
             counts[access] = counts.get(access, 0) + 1
-        self.assertEqual(counts, {"public": 4, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 35})
+        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 37})
         self.assertEqual(policy.ACCESS[("GET", "/health")], "public")
         self.assertEqual(policy.ACCESS[("GET", "/health/details")], "developer")   # #750
         self.assertEqual(policy.ACCESS[("DELETE", "/collections/{name}")], "engineer")
@@ -45602,7 +45729,7 @@ class PolicyTests(unittest.TestCase):
                  if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa", "/auth/groups"))}
         self.assertTrue({"/auth/groups", "/auth/groups/{name}/members"} <= admin)
         self.assertEqual(policy.HUMAN_ONLY, admin | {"/auth/logout", "/auth/password", "/audit", "/audit.csv",
-                                                     "/collections/{name}/access"})
+                                                     "/collections/{name}/access", "/anonymous-qa/settings"})
         self.assertNotIn("/auth/me", policy.HUMAN_ONLY)
 
     def test_each_template_resolves_to_itself(self):
@@ -51695,6 +51822,8 @@ PROTECTED = (
     ("GET", "/auth/mfa"), ("POST", "/auth/mfa/enroll"), ("POST", "/auth/mfa/enroll/confirm"),
     ("POST", "/auth/mfa/recovery-codes"), ("POST", "/auth/mfa/disable"), ("POST", "/auth/mfa/policy"),
     ("POST", "/auth/users/nobody/reset-mfa"),
+    # The anonymous Q&A setting (#1109); its question route is public.
+    ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
 )
 
 
@@ -74071,7 +74200,7 @@ ENUMS = {
 SPAN_NAMES = frozenset("rag." + v for v in ENUMS["rag.operation"])
 
 # Explicit code-owned vocabulary. Raw URL/path values never enter this schema.
-ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
+ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /anonymous-qa/settings', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /anonymous-qa/query', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /anonymous-qa/settings', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
 ENUMS.update({"http.route": ROUTES | {"unmatched"},
               "rag.tuning_operation": frozenset(("rechunk", "reembed", "reindex")),
               "http.status_class": frozenset(("1xx", "2xx", "3xx", "4xx", "5xx"))})
