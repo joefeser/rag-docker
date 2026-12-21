@@ -159,8 +159,15 @@ class Collector:
 
     def __init__(self) -> None:
         self.entries: dict[str, dict[str, str]] = {}
+        self.size = 0                       # bytes of every metadata file added
 
     def add(self, data: bytes, folder: str = "") -> None:
+        # One limit for the whole upload, so the entries kept stay bounded however
+        # many folders hold a file. One file over it keeps parse's own reason.
+        self.size += len(data)
+        if len(data) <= MAX_METADATA_BYTES < self.size:
+            raise ValueError(f"this upload's {FILE_NAME} files are over "
+                             f"{MAX_METADATA_BYTES // 1_000_000} MB together")
         for name, value in parse(data, folder).items():
             if self.entries.setdefault(name, value) != value:
                 raise ValueError(f"{_quoted(name)} has different values in another {FILE_NAME}")

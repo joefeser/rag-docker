@@ -1068,8 +1068,9 @@ files of the upload their public URL and their own date, which citations show (Â
 - `url` is `http` or `https`, at most 2,048 characters, with no user name or password, space,
   control character or backslash. `date` is a real `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
 - A file over 5,000,000 bytes, not UTF-8 JSON, with a repeated or unknown key, a bad value or a
-  name outside its folder, or two files that give one document different values, refuse the
-  upload with `METADATA_INVALID`: no job starts and nothing is stored.
+  name outside its folder, two files that give one document different values, or an upload
+  whose metadata files are over 5,000,000 bytes together, refuse the upload with
+  `METADATA_INVALID`: no job starts and nothing is stored.
 - An entry that names no uploaded document is listed in the job's `skipped`: the first 10, then
   how many more. An upload with nothing but metadata files is refused with `NO_SUPPORTED_FILES`.
 - The values are stored with the document's chunks and in the retained source index, so a

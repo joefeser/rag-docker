@@ -276,6 +276,23 @@ class UploadTests(unittest.TestCase):
         self.assertIn("'docs.zip:sub/rag-metadata.json' can't be used: 'a.txt': the url",
                       self.refused(("docs.zip", data)))
 
+    def test_the_metadata_files_of_one_upload_share_one_limit(self):
+        # Each file is small, but one ZIP can hold thousands in separate folders (#1176).
+        entry = meta(a__txt={"date": "2001"})
+        folders = {f"d{i}/a.txt": "one" for i in range(4)}
+        many = {**folders, **{f"d{i}/rag-metadata.json": entry for i in range(4)}}
+        with patch.object(origins, "MAX_METADATA_BYTES", 4 * len(entry)):
+            found, _ = self.started(("docs.zip", zip_bytes(**many)))
+            self.assertEqual(found, {name: {"date": "2001"} for name in folders})
+            self.job.reset_mock()
+            self.assertIn("files are over 0 MB together", self.refused(
+                ("docs.zip", zip_bytes(**many)), ("rag-metadata.json", entry), ("a.txt", b"text")))
+            self.assertIn("files are over 0 MB together", self.refused(
+                ("docs.zip", zip_bytes(**{**many, "d4/rag-metadata.json": entry}))))
+            # One file over the limit keeps its own reason.
+            self.assertIn("it is over 0 MB", self.refused(
+                ("a.txt", b"text"), ("rag-metadata.json", b" " * (4 * len(entry) + 1))))
+
     def test_the_added_date_cannot_be_given(self):
         self.refused(("a.txt", b"a"), ("rag-metadata.json", meta(a__txt={"date": "2024", "added": ADDED})))
 
@@ -750,6 +767,23 @@ class SubtitleTests(unittest.TestCase):
         text = "1\n00:00:01,000 --> 00:00:02,000\nfirst\n\nsecond\n\n2\n00:00:02,000 --> 00:00:03,000\nthird\n"
         self.assertEqual(self.read(text), [("first second", 1.0, 2.0), ("third", 2.0, 3.0)])
 
+    def test_a_cue_line_with_digits_and_an_arrow_is_text(self):
+        # Only where a time line is expected is it read as one written wrong (#1176).
+        srt = "1\n00:00:01,000 --> 00:00:02,000\nScore went\n3 -> 4 today\n\n2\n00:00:02,000 --> 00:00:03,000\nok\n"
+        self.assertEqual(self.read(srt), [("Score went 3 -> 4 today", 1.0, 2.0), ("ok", 2.0, 3.0)])
+        vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nScore went\n3 -> 4 today\n"
+        self.assertEqual(self.read(vtt, ".vtt"), [("Score went 3 -> 4 today", 1.0, 2.0)])
+
+    def test_a_cue_that_ends_with_digits_keeps_them(self):
+        # Without counters, digits with a blank line after them are text, not a counter (#1176).
+        text = "00:00:01,000 --> 00:00:02,000\nThe answer is\n42\n\n00:00:02,000 --> 00:00:03,000\nnext\n"
+        self.assertEqual(self.read(text), [("The answer is 42", 1.0, 2.0), ("next", 2.0, 3.0)])
+        # A counter right before its time line, after a blank line or not, is still dropped.
+        text = "00:00:01,000 --> 00:00:02,000\nThe answer is\n42\n\n7\n00:00:02,000 --> 00:00:03,000\nnext\n"
+        self.assertEqual(self.read(text), [("The answer is 42", 1.0, 2.0), ("next", 2.0, 3.0)])
+        text = "00:00:01,000 --> 00:00:02,000\n00:00:02,000 --> 00:00:03,000\nnext\n"
+        self.assertEqual(self.read(text), [("next", 2.0, 3.0)])
+
     def test_vtt(self):
         text = ("WEBVTT - talk\nKind: captions\n\nNOTE a comment\n00:01.000 is no cue\n\nSTYLE\n::cue { color: red }\n\n"
                 "intro\n00:01.500 --> 00:04.000 align:start\n<v Ana>Good <c.loud>morning</c>.</v>\n\n"
@@ -765,6 +799,8 @@ class SubtitleTests(unittest.TestCase):
                 ("Just text", ".srt", "at line 1"),
                 (cue + "\n2\n00:00:03 --> 00:00:04\nmore\n", ".srt", "at line 6"),
                 (cue + "\n2\n00:00:03,000 -> 00:00:04,000\nmore\n", ".srt", "at line 6"),
+                (cue + "\n00:00:03,000 -> 00:00:04,000\nmore\n", ".srt", "at line 5"),
+                ("WEBVTT\n\nintro\n00:01.000 -> 00:02.000\ntext\n", ".vtt", "at line 4"),
                 ("1\n00:00:02,000 --> 00:00:01,000\ntext\n", ".srt", "ends before it starts, at line 2"),
                 (cue, ".vtt", "WEBVTT"), ("WEBVTTX\n", ".vtt", "WEBVTT"),
                 ("WEBVTT\n\n00:01 --> 00:02\ntext\n", ".vtt", "at line 3")):

@@ -64,12 +64,13 @@ def parse(path: Path) -> list[Cue]:
     current: list[str] | None = None        # the open cue's text lines
     skipping = False                        # inside a VTT comment, style or region
     fresh = True                            # at a block's start: a blank line, or its counter, came before
+    previous_counter = False                # the line just read was digits, added to the open SRT cue
     for number, line in enumerate(lines, 1):
         if vtt and number == 1:
             fresh = False
             continue
         if not line.strip():
-            fresh, skipping = True, False
+            fresh, skipping, previous_counter = True, False, False
             if vtt:
                 current = None
             continue
@@ -80,22 +81,27 @@ def parse(path: Path) -> list[Cue]:
             continue
         match = cue_line.fullmatch(line) if "-->" in line else None
         if match:
-            # An SRT counter was read as the last line of the cue before it.
-            if not vtt and current and current[-1].strip().isdecimal():
+            # An SRT counter, right before its time line, was read as the last
+            # line of the cue before it. Digits with a blank line after them are text.
+            if previous_counter:
                 current.pop()
             start, end = _seconds(*match.groups()[:4]), _seconds(*match.groups()[4:])
             if end < start:
                 raise ValueError(f"has a subtitle that ends before it starts, at line {number}")
             current = []
             found.append((start, end, current))
-            fresh = False
+            fresh = previous_counter = False
             continue
         counter = not vtt and fresh and line.strip().isdecimal()
-        if not counter and (("-->" in line and (vtt or fresh)) or _ALMOST.match(line)
+        # A time line written wrong counts only where a time line is expected;
+        # inside a cue, `3 -> 4 today` is text.
+        expected = fresh or current is None
+        if not counter and (("-->" in line and (vtt or fresh)) or (expected and _ALMOST.match(line))
                             or (not vtt and current is None)):
             raise ValueError(f"has no valid time line where one is expected, at line {number}")
         if current is not None:
             current.append(line)
+        previous_counter = not vtt and current is not None and line.strip().isdecimal()
         fresh = counter
 
     cues = [Cue(text, start, end) for start, end, kept in found if (text := _plain(kept))]

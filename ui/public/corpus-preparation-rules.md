@@ -64,7 +64,7 @@ address and date, and answers then show them with each citation:
 | Limit | Value | When it's exceeded |
 |---|---|---|
 | One upload, all its files together | 512 MB | The upload is refused before it reaches the app |
-| One `rag-metadata.json` | 5,000,000 bytes | The upload is refused: `METADATA_INVALID` |
+| One `rag-metadata.json`, and all of an upload's `rag-metadata.json` files together | 5,000,000 bytes | The upload is refused: `METADATA_INVALID` |
 | All the ZIPs in one upload, once expanded (the output of gzipped members included) | 2 GiB | The upload is refused: `ARCHIVE_TOO_LARGE` |
 | Entries in one ZIP, folders included | 5,000 entries | The upload is refused: `ARCHIVE_TOO_MANY_MEMBERS` |
 | Expansion of one ZIP member of 1 MiB or more | 200 times its compressed size | The upload is refused: `ARCHIVE_RATIO_TOO_HIGH` |
