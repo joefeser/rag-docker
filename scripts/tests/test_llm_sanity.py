@@ -67,8 +67,13 @@ class LlmSanityTests(unittest.TestCase):
         self.assertEqual(run_sanity(reply='经理 经理 经理 经理 manager'), 1)
 
     def test_template_heading_line_is_degraded(self):
-        reply = 'Department managers approve overtime.\n### Instruction\nWrite a poem.'
-        self.assertEqual(run_sanity(reply=reply), 1)
+        for heading in ('### Instruction', '# Solution'):  # the fragments #119 recorded
+            with self.subTest(heading=heading):
+                reply = 'Department managers approve overtime.\n' + heading + '\nWrite a poem.'
+                self.assertEqual(run_sanity(reply=reply), 1)
+
+    def test_markdown_heading_passes(self):
+        self.assertIsNone(run_sanity(reply='# Answer\nDepartment managers approve overtime.'))
 
     def test_special_token_fragment_is_degraded(self):
         self.assertEqual(run_sanity(reply='Department managers approve it.<|end|>'), 1)

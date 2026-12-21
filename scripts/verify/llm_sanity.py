@@ -23,8 +23,9 @@ TIMEOUT_S = 120
 MAX_CHARS = 600
 MAX_LINES = 3
 # Pieces of a prompt template that a degraded runner echoes (#119: "### Instruction",
-# "# Solution"), or a special token such as <|end|>.
-TEMPLATE = re.compile(r"^\s*#|<\|[^|\n]*\|>", re.M)
+# "# Solution"), or a special token such as <|end|>. Any other "#" heading is
+# ordinary Markdown (#1100).
+TEMPLATE = re.compile(r"^\s*#+\s*(Instruction|Solution|Response|Input)\b|<\|[^|\n]*\|>", re.M)
 KEYWORD = re.compile(r"\bmanagers?\b", re.I)
 
 try:
