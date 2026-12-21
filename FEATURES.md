@@ -73,6 +73,16 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
   Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
   Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
+- **Anonymous questions to one collection:** an overlay sets `RAG_ANONYMOUS_QA=true`; an AI Engineer
+  then opens one collection that every account may use (`PUT /anonymous-qa/settings`, with
+  `confirm_public`), and `POST /anonymous-qa/query` answers it without an account, in the End User
+  format with the collection's saved settings, sources only if the Engineer chose them. Limits per
+  client address and per minute (in memory), per UTC day (on disk; required with hosted Claude) and on
+  questions running at once, each `429` with `Retry-After`. Cross-site browser requests are refused;
+  questions, answers and addresses aren't audited, logged or stored, and the proxy's access log is off
+  for the route. Restricting or deleting the collection closes it. Office network only.
+  Where: `docker-compose.anonymous-qa.yml`, `api/routers/anonymous_qa.py`, `api/services/anonymous_qa.py`,
+  `proxy/locations.conf`.
 
 ## Architecture and components
 
