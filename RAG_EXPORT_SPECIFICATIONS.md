@@ -271,7 +271,9 @@ JSON included, fail the export before any chunk is read: a package without them 
 import as a collection that answers without its rules. The job error names the fields
 at fault, never their text. `package_format` stays 1: an older version imports the
 package and ignores the file. `retrieve.py` asks `POST /query`, so the settings of the
-collection it asks apply to its answers too.
+collection it asks apply to its answers too. A `reference_source` in them (#1107) is the name of a
+file on the exporting machine: the package holds no text of it, and an import saves the name
+without checking that the file is there.
 
 `ingest_config.json` holds the collection's saved chunking settings as import
 check 4c (§6.2) would restore them (#515): checked with the `POST /ingest/config`

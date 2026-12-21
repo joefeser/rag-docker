@@ -510,9 +510,11 @@ services:
 # and after any of the other mode files, when you use one of them too.
 #
 # DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
-# file names, in the engineer format) and the collection's answer instructions
-# (its saved rules, scope, set replies and hand-off topics) are sent to Anthropic,
-# and Anthropic bills your account for them. A saved temperature isn't sent.
+# file names, in the engineer format), the collection's answer instructions (its
+# saved rules, scope, set replies and hand-off topics) and the names of the exact
+# references shown above the answer ("Rivers 4:8") are sent to Anthropic, and
+# Anthropic bills your account for them. A saved temperature and the references'
+# text aren't sent.
 # Embeddings, retrieval, document preparation and gold standard pairs stay on
 # this host.
 #
@@ -536,6 +538,28 @@ services:
 secrets:
   anthropic_api_key:
     file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"
+```
+
+### docker-compose.references.yml
+
+```yaml
+# Reference sources (#1107): the folder of text files from which the API shows a
+# text asked for by its reference ("Rivers 4:8", "Example Code § 12-301"), word
+# for word. Opt-in, and only together with the base file (and any other overlay
+# you use, in the same command):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+#
+# What this changes: ./references is mounted into the API, read-only. Nothing is
+# looked up until a collection names a source in its answer settings. No text
+# comes with rag-docker: you supply the files, and you are responsible for the
+# right to use and show them.
+#
+# See README "Exact references".
+services:
+  api:
+    volumes:
+      - ./references:/app/references:ro
 ```
 
 ### docker-compose.lan.verify.yml
@@ -1441,6 +1465,11 @@ def answer_settings_invalid(name: str, outcome: str) -> JSONResponse:
                      detail={"collection": name})
 
 
+def reference_source_invalid(name: str, message: str) -> JSONResponse:
+    """The reference source a collection names, or is to name, can't be used (#1107)."""
+    return api_error(409, "REFERENCE_SOURCE_INVALID", message, detail={"collection": name})
+
+
 async def usable_collection(request, name: str, outcome: str) -> JSONResponse | None:
     """For the settings routes (#606): None when the caller may use the
     collection and it exists; otherwise the answer to send, the same 404 for a
@@ -1502,7 +1531,8 @@ class Settings(BaseSettings):
     # Who answers questions (#1105): `ollama`, the local answer model above, or
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
-    # format) and the collection's answer instructions leave this host. The three settings below are used, and
+    # format), the collection's answer instructions and the names of the
+    # references shown (#1107) leave this host. The three settings below are used, and
     # checked, only then. The key comes from exactly one of the last two and is
     # read once, at start; code reads `hosted_answers` below, never the provider.
     answer_llm_provider: str = "ollama"
@@ -1518,6 +1548,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.
@@ -2754,6 +2787,10 @@ def _answer_topic(value):
 AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
 AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
 AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+# The file <name>.json in the references folder (#1107). Whether it is there and
+# usable is checked when it is saved and used, not here: a package can name one.
+ReferenceSourceName = Annotated[
+    Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
 AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
 
 
@@ -2771,6 +2808,7 @@ class SaveAnswerConfigBody(BaseModel):
     handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
     handoff_reply: AnswerText = None
     temperature: Optional[AnswerTemperature] = None
+    reference_source: ReferenceSourceName = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
@@ -3088,6 +3126,9 @@ class QueryResponse(BaseModel):
     retrieval_latency_ms: int
     llm_latency_ms: int
     chunks_retrieved: int
+    # The start of `answer` that code wrote from the collection's reference
+    # source (#1107), to show as it is. None when no reference was asked for.
+    reference_text: Optional[str] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────
@@ -4290,6 +4331,7 @@ DEFAULTS = {
     "handoff_topics": [],
     "handoff_reply": None,
     "temperature": None,
+    "reference_source": None,
 }
 
 _FOLDER = "answer_configs"
@@ -4407,6 +4449,923 @@ def delete(collection: str) -> None:
 def exists(collection: str) -> bool:
     """Whether a settings file is there, usable or not."""
     return os.path.lexists(_path(collection))
+```
+
+### api/services/reference_source.py
+
+```python
+"""The text sources of exact references (#1107): one JSON file per source in the
+operator's read-only references folder.
+
+A collection names its source in its answer settings (`reference_source`). The
+text a reply shows for a reference comes only from that file, so a file that
+can't be used is refused, never read as "nothing there".
+
+The texts can be somebody's licensed property: no error and no log line repeats one.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import stat
+import threading
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import settings
+
+log = logging.getLogger(__name__)
+
+MAX_BYTES = 32 * 1024 * 1024
+MAX_NAMES = 2000
+MAX_NAME = 100
+MAX_LABEL = 200
+MAX_TEXT = 20000
+MAX_NUMBER = 64
+_MAX_PROBLEMS = 5
+_MAX_CACHED = 4
+_FIELDS = ("version", "label", "format", "names", "texts")
+
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# What the parser can read in a question, so an entry it could never find is refused.
+NUMBERS = {
+    "chapter_verse": re.compile(r"[1-9][0-9]{0,2}:[1-9][0-9]{0,2}"),
+    "section": re.compile(r"[0-9][0-9A-Za-z]*(?:[.\-:/][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\))*"),
+}
+# Control characters except a line break and a tab, and lone surrogates.
+_UNUSABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+_TOKEN = re.compile(r"""[,;:!?()\[\]{}]|[^\s,;:!?()\[\]{}"“”„«»]+""")
+_DASHES = "-‐‑‒–—−"
+_DASH = re.compile(f"[{_DASHES}]")
+_EDGES = ".*_'`’‘"
+
+
+class InvalidReferenceSource(Exception):
+    """A reference source can't be used. `problems` says why, by field and entry,
+    never with a text from the file."""
+
+    def __init__(self, name: str, problems: str):
+        super().__init__(f"The reference source '{name}' can't be used: {problems}.")
+        self.name = name
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class Source:
+    """One checked source. Shared between questions, so never changed."""
+    label: str
+    format: str
+    texts: dict[str, dict[str, str]]                  # full name -> number -> text, in the file's order
+    spellings: dict[tuple[str, ...], tuple[str, ...]]  # words() of a spelling -> the names that have it
+    longest: int                                      # words in the longest spelling
+    last_verse: dict[str, dict[int, int]]             # chapter_verse: name -> chapter -> last verse
+
+
+def word_key(word: str) -> str:
+    """A word as it is compared: without case, kind of dash or apostrophe, and
+    without a dot, quote or Markdown mark at its edge."""
+    word = _DASH.sub("-", unicodedata.normalize("NFC", word)).replace("’", "'")
+    return unicodedata.normalize("NFC", word.strip(_EDGES).casefold())
+
+
+def tokens(text: str) -> list[tuple[str, int, int]]:
+    """(key, start, end) of each word and punctuation mark of `text`. A dash at a
+    word's end is a mark of its own ("Rivers-4:8")."""
+    found = []
+    for match in _TOKEN.finditer(text):
+        raw, start, end = match.group(), match.start(), match.end()
+        body = raw.rstrip(_DASHES)
+        if body and body != raw:
+            found.append((word_key(body), start, start + len(body)))
+            found.append(("-", start + len(body), end))
+        else:
+            found.append((word_key(raw) if body else "-", start, end))
+    return [token for token in found if token[0]]
+
+
+def words(text: str) -> tuple[str, ...]:
+    """The comparable words of a name. Commas don't count."""
+    return tuple(key for key, _, _ in tokens(text) if key != ",")
+
+
+def _one_line(text, limit: int) -> bool:
+    return (isinstance(text, str) and 1 <= len(text) <= limit and bool(text.strip())
+            and not any(unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in text))
+
+
+def _is_name(text) -> bool:
+    return _one_line(text, MAX_NAME) and any(char.isalpha() for char in text)
+
+
+def _no_repeats(pairs: list) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _Refused("the same key appears twice in one JSON object")
+    return found
+
+
+class _Refused(Exception):
+    """What is wrong with a file, as text for InvalidReferenceSource."""
+
+
+def _parse(data: bytes) -> Source:
+    try:
+        saved = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeats)
+    except UnicodeDecodeError:
+        raise _Refused("the file is not UTF-8 text") from None
+    except (ValueError, RecursionError):
+        raise _Refused("the file is not valid JSON") from None
+    if not isinstance(saved, dict):
+        raise _Refused("the file is not a JSON object")
+    problems = [f"{field}: missing" for field in _FIELDS if field not in saved]
+    if set(saved) - set(_FIELDS):
+        problems.append(f"there is a field that isn't one of {', '.join(_FIELDS)}")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    if type(saved["version"]) is not int or saved["version"] != 1:
+        problems.append("version: must be 1")
+    if not _one_line(saved["label"], MAX_LABEL):
+        problems.append(f"label: must be one line of 1 to {MAX_LABEL} characters")
+    number = NUMBERS.get(saved["format"]) if isinstance(saved["format"], str) else None
+    if number is None:
+        problems.append("format: must be chapter_verse or section")
+    names, texts = saved["names"], saved["texts"]
+    if not isinstance(names, dict) or not 1 <= len(names) <= MAX_NAMES:
+        problems.append(f"names: must be an object with 1 to {MAX_NAMES} names")
+    if not isinstance(texts, dict):
+        problems.append("texts: must be an object")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    for place, (name, others) in enumerate(names.items(), 1):
+        if not _is_name(name) or not isinstance(others, list) or not all(map(_is_name, others)):
+            problems.append(f"names, entry {place}: must be a name and a list of its other spellings, each one line "
+                            f"of 1 to {MAX_NAME} characters with a letter")
+        elif name not in texts:
+            problems.append(f"names, entry {place}: has no texts")
+        if len(problems) >= _MAX_PROBLEMS:
+            raise _Refused("; ".join(problems))
+    for place, (name, entries) in enumerate(texts.items(), 1):
+        if name not in names:
+            problems.append(f"texts, entry {place}: its name isn't in names")
+        elif not isinstance(entries, dict) or not entries:
+            problems.append(f"texts, entry {place}: must be an object with at least one number and its text")
+        else:
+            for row, (key, text) in enumerate(entries.items(), 1):
+                if len(key) > MAX_NUMBER or not number.fullmatch(key):
+                    problems.append(f"texts, entry {place}, number {row}: isn't a number of the format "
+                                    f"{saved['format']}")
+                elif not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT or not text.strip():
+                    problems.append(f"texts, entry {place}, number {row}: the text must be 1 to {MAX_TEXT} "
+                                    "characters and not blank")
+                elif _UNUSABLE.search(text):
+                    problems.append(f"texts, entry {place}, number {row}: the text must not hold control characters "
+                                    "(a line break is \\n alone) or lone surrogates")
+                if len(problems) >= _MAX_PROBLEMS:
+                    break
+        if len(problems) >= _MAX_PROBLEMS:
+            break
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    spellings: dict[tuple[str, ...], list[str]] = {}
+    last_verse: dict[str, dict[int, int]] = {}
+    for name, others in names.items():
+        for spelling in (name, *others):
+            having = spellings.setdefault(words(spelling), [])
+            if name not in having:
+                having.append(name)
+        if saved["format"] == "chapter_verse":
+            last = last_verse.setdefault(name, {})
+            for key in texts[name]:
+                chapter, verse = map(int, key.split(":"))
+                last[chapter] = max(verse, last.get(chapter, 0))
+    return Source(label=saved["label"].strip(), format=saved["format"], texts=texts,
+                  spellings={key: tuple(having) for key, having in spellings.items()},
+                  longest=max(map(len, spellings)), last_verse=last_verse)
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _path(name: str) -> Path:
+    if not NAME.fullmatch(name):
+        raise _Refused("its name is not valid")
+    return Path(settings.references_dir) / f"{name}.json"
+
+
+# The last sources used, by path: what the file was, and the Source or what is
+# wrong with it. The lock is held while a file is read, so questions that arrive
+# together read it once.
+_cache: dict[str, tuple[tuple, Source | str]] = {}
+_lock = threading.Lock()
+
+
+def _load(name: str) -> Source:
+    path = _path(name)
+    try:
+        # A link is refused, not followed, and a pipe can't hold the request.
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise _Refused(f"there is no {name}.json in the references folder") from None
+    except OSError as exc:
+        if path.is_symlink():
+            raise _Refused("the file is not a regular file") from None
+        raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+    info = os.fstat(handle)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle)                   # before fdopen, which fails on a folder
+        raise _Refused("the file is not a regular file")
+    with os.fdopen(handle, "rb") as file:
+        known = _cache.get(str(path))
+        if known is None or known[0] != _identity(info):
+            if info.st_size > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                data = file.read(MAX_BYTES + 1)
+            except OSError as exc:
+                raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+            if len(data) > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                result: Source | str = _parse(data)
+            except _Refused as exc:
+                result = str(exc)
+            known = (_identity(info), result)
+            _cache.pop(str(path), None)
+            if _identity(os.fstat(file.fileno())) == known[0] and len(data) == info.st_size:
+                while len(_cache) >= _MAX_CACHED:
+                    del _cache[next(iter(_cache))]
+                _cache[str(path)] = known
+    if isinstance(known[1], str):
+        raise _Refused(known[1])
+    return known[1]
+
+
+def load(name: str) -> Source:
+    """The source `name`, read again only when its file changed.
+
+    Raises InvalidReferenceSource. Blocking: call it in a worker thread.
+    """
+    try:
+        with _lock:
+            return _load(name)
+    except _Refused as exc:
+        problems = str(exc)
+    log.warning("The reference source %r can't be used: %s", name, problems)
+    raise InvalidReferenceSource(name, problems)
+```
+
+### api/services/reference_lookup.py
+
+```python
+"""Exact references in a question, and their text (#1107): "Rivers 4:8" or
+"Example Code § 12-301", found by fixed rules in a collection's reference source.
+
+Code writes the text, from the source and character for character; no model sees
+or repeats it. What can't be matched for certain is refused, never guessed: a
+spelling that could be two names, a number that isn't there, a name that only
+looks like one of the source's.
+
+Nothing here logs: a question and a source's text belong in no log line.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from services.reference_source import Source, tokens
+
+MAX_REFERENCES = 20
+MAX_ENTRIES = 50
+MAX_CHARACTERS = 20000
+_MAX_STARTS = 1000        # numbers looked at in one question
+_MAX_CANDIDATES = 5       # names offered for an ambiguous reference
+_MAX_ECHO = 80            # characters of the question repeated in a reply
+_REACH = 200              # characters looked at on either side of a number
+
+ANSWER_LINE = "Answer from the documents:"
+_TOO_LONG = "This question asks for more text than can be shown at once. Please ask for fewer references."
+_ASK_AGAIN = "Please check the reference and ask again."
+
+# ── Words ─────────────────────────────────────────────────────────────────────
+#
+# English only. Words that are not part of a name when they stand next to one or
+# in front of a number. One that is missing here costs a refusal ("Paraphrase
+# Rivers 4:8" is read as an unknown name), never a wrong text; a word that could
+# begin or be a name must not be added.
+_COMMON = frozenset("""
+a about above according across after again against all almost along also although always am among an and another any
+anyone anything apply applies are around as ask at away based be because become been before begin begins being below
+beneath beside besides between beyond both bring but by call called can cannot can't check cite cited clarify
+compare compared complete concerning consider contain contains could define describe did didn't difference discuss
+display do does doesn't doing don't done down due during each either else equal even ever every exact exactly example
+examine except explain explains extract few fetch find finally first-class follow following follows for found from full
+fully further get get's give given gives go going good got had has have having he hello help her here hers hey hi him
+his how however i i'd i'll i'm i've if in including indeed instead interpret into is isn't it its it's just keep kindly
+know last let let's like list locate look lookup made make makes many may maybe me mean meaning means mention mentions
+might more most much must my near need needs neither never next no nor not note nothing now of off often ok okay on once
+one only onto open or other our out over paraphrase per perhaps please point print provide provides put question quick
+quickly quotation quote quoted quotes read reading reads recite refer reference references regarding related repeat
+reply require requires response retrieve right said same say saying says search see seen send shall share she should
+show showing shows similar simply since so some something start state stated states still study such sum summarise
+summarize summary sure take tell text than thank thanks that that's the their them then there there's therefore these
+they thing things think this those though through thus till to together too toward towards translate translation try
+turn two type under understand unless until up upon us use used uses using verify versus very via view vs want wants
+was we well were what what's whatever when where where's whereas whether which while who who's whole whom whose why will
+with within without wonder word wording words would write wrong yes yet you you're your yours answer answers
+monday tuesday wednesday thursday friday saturday sunday january february march april june july august september
+october november december today tomorrow yesterday tonight morning afternoon evening noon midnight night day days week
+weeks weekly weekday weekdays weekend month months year years daily time times hour hours minute minutes second-hand
+opens opened opening closes closed closing close starts started starting ends ended ending end arrive arrives arrived
+leave leaves left depart departs meeting meet meets appointment schedule scheduled o'clock approximately approx roughly
+nearly exceed least
+ratio ratios odds score scores scored proportion mix mixed split scale dilution dilute aspect won win wins lost lose
+beat tied tie
+english spanish french german italian portuguese latin greek hebrew
+""".split())
+# Words for a kind of text, not for one text: "the Code" is not a name.
+_GENERIC = frozenset("law laws code codes statute statutes act acts book books document documents source rule rules "
+                     "regulation regulations".split())
+_OWNED = frozenset("our my your their his her its this that these those each any a an".split())
+_ORDINALS = frozenset("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth one two three "
+                      "four five six seven eight nine ten".split())
+_ORDINAL = re.compile(r"[0-9]+(?:st|nd|rd|th)")
+_ROMAN = re.compile(r"(?=[ivxlc])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})")
+_VERSE_WORDS = frozenset("verse verses v vv chapter chapters ch chap chs".split())
+_LIST_WORDS = frozenset("and or & also then".split())
+
+# ── Numbers ───────────────────────────────────────────────────────────────────
+
+_D = r"[0-9]{1,12}"
+_DASH = r"[-‐‑‒–—−]"
+_HYPHEN = r"[-‐‑‒–−]"                     # a section number has no em dash: "§ 5—what is it?"
+_VERSE = r"(?:verses?|vv?)(?![^\W\d_])\.?"
+_CHAPTER = r"(?:chapters?|chaps?|chs?)(?![^\W\d_])\.?"
+_WITH_VERSE = (rf"(?:(?<![^\W_]){_CHAPTER}\s{{0,3}})?(?P<c3>{_D})\s{{0,3}}[,:]?\s{{0,3}}"
+               rf"(?P<word>{_VERSE})\s{{0,3}}(?P<v3>{_D})")
+_CV_START = re.compile(
+    rf"(?<![0-9])(?P<junk>(?:{_D}(?:[./]|{_DASH})){{1,4}}){_D}:{_D}"      # 4-5:8, 10.0.0.1:80: no reference in it
+    rf"|{_WITH_VERSE}"
+    rf"|(?<![0-9])(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})"
+    rf"|(?<![0-9])(?<![0-9][.:/])(?P<c2>{_D})\.(?P<v2>{_D})", re.IGNORECASE)
+_CV_NEXT = re.compile(
+    rf"(?P<mark>(?:(?:{_VERSE}|{_CHAPTER})\s{{0,3}}){{0,2}})"
+    rf"(?:{_WITH_VERSE}|(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})|(?P<c2>{_D})\.(?P<v2>{_D})|(?P<v>{_D}))",
+    re.IGNORECASE)
+# What makes a number another one than it seems: 4:8a, 4:8:2, 4:8ff.
+_CV_BAD_END = re.compile(r"(?:[^\W\d]|[.:/][0-9]|\s?ff?\b)[\w:./]{0,40}", re.IGNORECASE)
+
+_GROUP = r"\([0-9A-Za-z]{1,10}(?:[.\-][0-9A-Za-z]{1,10}){0,3}\)"
+_LATER_GROUP = r"\s\((?:[A-Za-z]|[0-9]{1,3}|[ivxlc]{1,6}|[IVXLC]{1,6})\)"
+_SECTION_NUMBER = (rf"[0-9][0-9A-Za-z]{{0,30}}(?:(?:[.:/]|{_HYPHEN})[0-9A-Za-z]{{1,30}}){{0,10}}"
+                   rf"(?:{_GROUP}){{0,10}}(?:{_LATER_GROUP}){{0,10}}")
+_MARK = r"(?:§§?|(?<![^\W_])(?:sections?|secs?)\b\.?)"
+_SECTION_START = re.compile(
+    rf"(?P<mark>{_MARK})\s{{0,3}}(?P<marked>{_SECTION_NUMBER})"
+    rf"|(?<![0-9])(?<![0-9][.:/\-])(?P<plain>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_NEXT = re.compile(rf"(?P<mark>(?:{_MARK}\s{{0,3}})?)(?P<number>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_BAD_END = re.compile(
+    rf"(?:\w|[.:/(][0-9A-Za-z]|{_HYPHEN}[0-9A-Za-z]|—[0-9])[\w.:/()\-]{{0,40}}"
+    rf"|\s{{0,2}},?\s{{0,2}}et\.?\s{{0,2}}seq\b\.?"
+    rf"|\s{{1,3}}{_DASH}\s{{1,3}}(?:{_MARK}\s{{0,3}})?{_SECTION_NUMBER}", re.IGNORECASE)
+# "12-301(a) and (b)": a part of a section that is named without its number.
+_SECTION_PART = re.compile(rf"(?:{_GROUP}){{1,5}}")
+
+_RANGE = re.compile(rf"\s{{0,3}}(?:{_DASH}|\b(?:to|through|thru)\b)\s{{0,3}}", re.IGNORECASE)
+_RANGE_WORD = re.compile(r"\s{0,3}\b(?:to|through|thru)\b\s{0,3}", re.IGNORECASE)
+_MORE = re.compile(r"\s{0,3}(?:[,;]\s{0,3}(?:(?:and|or)\b|&)?|(?:and|or)\b|&)\s{0,3}", re.IGNORECASE)
+# A number with no mark of its own belongs to the list only when no word follows it.
+_LIST_GOES_ON = re.compile(rf"\s*(?:$|[.,;:?!)\]}}\"'”’*_]|(?:and|or|to|through|thru)\b|&|{_DASH})", re.IGNORECASE)
+
+_CLOCK = re.compile(r"\s{0,2}(?:[ap]\.?\s?m\b|o['’]?clock\b)", re.IGNORECASE)
+_AMOUNT = re.compile(r"\s{0,2}(?:%|percent\b|(?:hundred|thousand|million|billion|trillion)\b)", re.IGNORECASE)
+_MEASURE = re.compile(
+    r"\s{0,2}(?:%|h(?:ou)?rs?\b|h\b|min(?:ute)?s?\b|sec(?:ond)?s\b|noon\b|[ecmp][sd]?t\b|utc\b|gmt\b"
+    r"|ratio\b|odds\b|split\b|mix\b|scale\b|score\b|win\b|lead\b|victory\b|majority\b|proportions?\b|dilution\b)",
+    re.IGNORECASE)
+_AFTER = re.compile(r"\s{0,3}(?P<comma>[,(]?)\s{0,3}(?:(?P<link>of|in|from|under)\b\s{0,3})?", re.IGNORECASE)
+
+
+# ── What was found ────────────────────────────────────────────────────────────
+
+@dataclass
+class _Entry:
+    """One number or range of a reference, as the question has it."""
+    start: int
+    end: int
+    first: str | None                  # None: can't be a number of the source
+    last: str | None = None            # the end of a range
+    bad: bool = False
+
+
+@dataclass
+class _Reference:
+    names: tuple[str, ...]             # the names it could mean; none: one the source doesn't have
+    entry: _Entry
+    echo: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """`text` is written by code: the found texts, or with `complete` False the
+    whole reply. `shown` names what it shows, for the model's instructions."""
+    text: str
+    complete: bool
+    shown: tuple[str, ...] = field(default=())
+
+
+class _TooMany(Exception):
+    """Over a limit: more references, entries or characters than one reply shows."""
+
+
+# ── Names ─────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class _Word:
+    key: str
+    raw: str
+    start: int
+    end: int
+
+    @property
+    def mark(self) -> bool:
+        """Punctuation, or a word without a letter or digit."""
+        return not any(char.isalnum() for char in self.key)
+
+    @property
+    def capital(self) -> bool:
+        return next((char.isupper() for char in self.raw if char.isalpha()), False)
+
+    @property
+    def common(self) -> bool:
+        return self.key.removesuffix("'s") in _COMMON or (self.key == "may" and not self.capital)
+
+    @property
+    def number(self) -> bool:
+        """A number or ordinal, as in "2 Rivers" and "Second Rivers"."""
+        if self.key == "i":
+            return False
+        roman = _ROMAN.fullmatch(self.key) and (len(self.key) > 1 or self.capital)
+        return bool(self.key.isdigit() or self.key in _ORDINALS or _ORDINAL.fullmatch(self.key) or roman)
+
+    @property
+    def ends_sentence(self) -> bool:
+        """A dot after a longer word ends a sentence; after a short one it may be an abbreviation."""
+        return self.raw.endswith(".") and len(self.key) > 4
+
+    @property
+    def distinctive(self) -> bool:
+        """Next to a known name it makes another one of it."""
+        return not self.mark and (self.number or (self.capital and not self.common))
+
+
+def _words(text: str, start: int, end: int) -> list[_Word]:
+    return [_Word(key, text[start + a:start + b], start + a, start + b) for key, a, b in tokens(text[start:end])]
+
+
+def _words_before(text: str, floor: int, end: int) -> list[_Word]:
+    start = max(floor, end - _REACH)
+    found = _words(text, start, end)
+    # The first word may be the end of a longer one, which was cut off.
+    return found[1:] if start > floor else found
+
+
+def _words_after(text: str, start: int) -> list[_Word]:
+    end = min(len(text), start + _REACH)
+    found = _words(text, start, end)
+    return found[:-1] if end < len(text) else found
+
+
+def _known_before(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that ends `found`: its names, and the place of its first word."""
+    best, key = None, ()
+    for place in range(len(found) - 1, -1, -1):
+        if found[place].key == ",":
+            if place == len(found) - 1:
+                return None
+            continue
+        key = (found[place].key, *key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place
+    return best
+
+
+def _known_after(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that begins `found`: its names, and the place after its last word."""
+    best, key = None, ()
+    for place, word in enumerate(found):
+        if word.key == ",":
+            if place == 0:
+                return None
+            continue
+        key = (*key, word.key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place + 1
+    return best
+
+
+# What the words around a number say about its name.
+_NAMELESS = "nameless"
+_NO_REFERENCE = "no reference"
+
+
+@dataclass(frozen=True)
+class _Name:
+    names: tuple[str, ...]
+    start: int
+    end: int
+    near: bool = False                      # a known name, made another one by the word in front of it
+
+
+def _unknown_start(found: list[_Word], place: int) -> int:
+    """Where an unknown name that ends at `place` starts, for the reply: the
+    capitalized words and numbers in front belong to it."""
+    while place > 0 and found[place - 1].distinctive and not found[place - 1].ends_sentence:
+        place -= 1
+    return found[place].start
+
+
+def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | str:
+    """The name in front of a number, from the words in front of it. `marked`: the
+    number has a word or sign of its own (verse, section, §)."""
+    verses = source.format == "chapter_verse"
+    end = found[-1].end if found else 0
+    gap = False                             # punctuation between the name and the number
+    while found:
+        known = _known_before(source, found)
+        if known:
+            names, place = known
+            before = found[place - 1] if place else None
+            if before and before.distinctive and not before.ends_sentence:
+                return _Name((), _unknown_start(found, place - 1), end, near=True)
+            return _Name(names, found[place].start, end)
+        last = found[-1]
+        if verses and last.key in _VERSE_WORDS:
+            marked = True
+        elif last.mark and last.key in (",", ":", "(", "-") and not gap:
+            gap = True
+        else:
+            break
+        found = found[:-1]
+    if not found or (gap and not marked):
+        return _NAMELESS
+    last = found[-1]
+    if last.mark or (last.ends_sentence and not verses):
+        return _NAMELESS
+    place = len(found) - 1
+    if last.key in _GENERIC:
+        # "the Code § 5" names nothing; "Water Code § 5" names another one.
+        before = found[place - 1] if place else None
+        if before and before.distinctive:
+            return _Name((), _unknown_start(found, place - 1), end)
+        return _NAMELESS
+    if last.common:
+        return _NAMELESS
+    if not any(char.isalpha() for char in last.key):
+        year = last.key.isdigit() and len(last.key) == 4
+        return _Name((), _unknown_start(found, place), end) if marked and not year else _NAMELESS
+    if verses or last.capital or last.number:
+        return _Name((), _unknown_start(found, place), end)
+    return _NO_REFERENCE                    # "our lease, section 5"
+
+
+def _name_after(source: Source, text: str, position: int, only_linked: bool = False) -> _Name | str:
+    """The name behind a number: "section 12-301 of the Example Code"."""
+    match = _AFTER.match(text, position)
+    link = (match["link"] or "").lower()
+    if only_linked and not link:
+        return _NAMELESS
+    found = _words_after(text, match.end())
+    owned = the = False
+    while found and found[0].key in _OWNED | {"the"} and not _known_after(source, found):
+        owned, the = owned or found[0].key in _OWNED, the or found[0].key == "the"
+        found = found[1:]
+    if not found or found[0].mark:
+        return _NAMELESS
+
+    def unknown(place: int) -> _Name:
+        while place < len(found) and found[place].distinctive:
+            place += 1
+        return _Name((), position, found[max(place, 1) - 1].end)
+
+    known = _known_after(source, found)
+    if known:
+        names, place = known
+        behind = found[place] if place < len(found) else None
+        if not link and behind and (behind.number or behind.key in ("§", "§§", "section", "chapter", "verse")):
+            return _NAMELESS                # the next reference's name: "verse 4:8, Rivers 5:1"
+        if behind and not found[place - 1].ends_sentence:
+            if behind.distinctive:
+                return unknown(place)
+            if behind.key == "of" and place + 1 < len(found) and found[place + 1].distinctive:
+                return unknown(place + 1)  # "section 5 of the Example Code of Elsewhere"
+        return _Name(names, position, found[place - 1].end)
+    first = found[0]
+    if first.key in _GENERIC:
+        behind = found[1:3]
+        if behind and (behind[0].distinctive
+                       or (behind[0].key == "of" and len(behind) > 1 and behind[1].distinctive)):
+            return unknown(1 if behind[0].distinctive else 2)
+        return _NO_REFERENCE if owned and not the else _NAMELESS
+    if first.distinctive and (link or the or not match["comma"] or not first.number):
+        return unknown(0)
+    if first.capital or first.common:
+        return _NAMELESS
+    if link == "of" or (link and (owned or the)):
+        return _NO_REFERENCE                # "section 5 of our lease"
+    return _NAMELESS
+
+
+# ── Numbers of each format ────────────────────────────────────────────────────
+
+def _verse(chapter: str, verse: str) -> str | None:
+    """The number as a source has it; leading zeros don't count."""
+    chapter, verse = chapter.lstrip("0"), verse.lstrip("0")
+    return f"{chapter}:{verse}" if 1 <= len(chapter) <= 3 and 1 <= len(verse) <= 3 else None
+
+
+def _verse_of(match: re.Match, chapter: str | None = None) -> str | None:
+    for c, v in (("c3", "v3"), ("c1", "v1"), ("c2", "v2")):
+        if match[c] is not None:
+            return _verse(match[c], match[v])
+    return _verse(chapter or "", match["v"])
+
+
+def _section(number: str) -> str | None:
+    number = re.sub(_HYPHEN, "-", re.sub(r"\s", "", number))
+    return number if len(number) <= 64 else None
+
+
+def _finish(text: str, entry: _Entry, bad_end: re.Pattern) -> bool:
+    """Marks `entry` when what follows makes another number of it."""
+    tail = bad_end.match(text, entry.end)
+    if tail:
+        entry.end, entry.bad = tail.end(), True
+    return entry.bad
+
+
+def _verse_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    """The entry that starts at `start`, and those listed after it."""
+    dotted = start["c2"] is not None
+    entry = _Entry(start.start(), start.end(), None if start["junk"] else _verse_of(start), bad=bool(start["junk"]))
+    entries = [entry]
+    while True:
+        chapter = entry.first.split(":")[0] if entry.first else None
+        if _finish(text, entry, _CV_BAD_END):
+            break
+        link = _RANGE.match(text, entry.end)
+        until = _CV_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _verse_of(until, chapter)
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if entry.last:
+                chapter = entry.last.split(":")[0]
+            if _finish(text, entry, _CV_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        following = _CV_NEXT.match(text, link.end()) if link else None
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if following["v"] is not None and not following["mark"] and not _LIST_GOES_ON.match(text, following.end()) \
+                and not re.match(r"[a-z]\b", text[following.end():following.end() + 2]):
+            break
+        if following["c2"] is not None and not dotted and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break                          # "Rivers 4:8 and verse 5:1 of Lakes"
+        entry = _Entry(following.start(), following.end(), _verse_of(following, chapter))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _section_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    entry = _Entry(start.start(), start.end(), _section(start["marked"] or start["plain"]))
+    entries = [entry]
+    while not _finish(text, entry, _SECTION_BAD_END):
+        link = _RANGE_WORD.match(text, entry.end)
+        until = _SECTION_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _section(until["number"])
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if _finish(text, entry, _SECTION_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        if not link:
+            break
+        part = _SECTION_PART.match(text, link.end())
+        if part:
+            entry = _Entry(part.start(), part.end(), None, bad=True)
+            entries.append(entry)
+            break
+        following = _SECTION_NEXT.match(text, link.end())
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if not following["mark"] and following["number"].isalnum() and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break
+        entry = _Entry(following.start(), following.end(), _section(following["number"]))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _joined(text: str, start: int, end: int) -> bool:
+    """Only a comma, "and" or the like between two references."""
+    return all(word.key in _LIST_WORDS or word.key in (",", ";") or word.key in _VERSE_WORDS
+               for word in _words(text, start, end))
+
+
+def _is_time(text: str, match: re.Match, entries: list[_Entry]) -> bool:
+    """10:05, 4:30:15, 3:1 odds, 10.0.0.1:80: with no known name these are no references."""
+    if match["junk"] or match["c1"] is None:
+        return bool(match["junk"])
+    return (match["v1"].startswith("0") or bool(re.match(r":[0-9]{2}", text[match.end():match.end() + 3]))
+            or any(_CLOCK.match(text, end) or _MEASURE.match(text, end)
+                   for end in (match.end(), *(entry.end for entry in entries))))
+
+
+def _references(question: str, source: Source) -> list[_Reference]:
+    """Every reference in `question`, in its order. Raises _TooMany."""
+    verses = source.format == "chapter_verse"
+    starts = _CV_START if verses else _SECTION_START
+    read = _verse_entries if verses else _section_entries
+    found: list[_Reference] = []
+    # `floor`: what is before it belongs to another number, so no name starts there.
+    position = floor = seen = 0
+    previous: _Name | None = None
+    while match := starts.search(question, position):
+        seen += 1
+        if seen > _MAX_STARTS:
+            raise _TooMany
+        position = match.end()
+        if not verses and match["plain"] and match["plain"].isalnum():
+            continue                       # "Example Code 5": no section mark, so no reference
+        before = _words_before(question, floor, match.start())
+        floor = position
+        if _CLOCK.match(question, position):
+            continue
+        # Kinds of numbers that are references only with a known name, and those
+        # with a word or sign of their own, which can do without one.
+        if verses:
+            needs_name = match["c2"] is not None or (
+                match["c3"] is not None and match[0][0].isdigit() and not match["word"].lower().startswith("verse"))
+            marked = not needs_name and (match["c3"] is not None or (bool(before) and before[-1].key in _VERSE_WORDS))
+        else:
+            needs_name, marked = match["plain"] is not None, match["plain"] is None
+        name = _name_before(source, before, marked)
+        known = isinstance(name, _Name) and (bool(name.names) or name.near)
+        if name == _NO_REFERENCE or (needs_name and not known):
+            continue
+        if verses and match["c2"] is not None and _AMOUNT.match(question, position):
+            continue
+        entries = read(source, question, match, isinstance(name, _Name))
+        if verses and not known and not marked and (
+                name == _NAMELESS or _is_time(question, match, entries) or _one_letter(before, match.start())):
+            continue
+        behind = False
+        start = _mark_start(before, match.start()) if verses else match.start()
+        if name == _NAMELESS:
+            name = _name_after(source, question, entries[-1].end)
+            behind = isinstance(name, _Name)
+            if name == _NO_REFERENCE:
+                floor = position = entries[-1].end
+                continue
+            if not behind:
+                since = before[0].start if before else start
+                name = previous if previous and _joined(question, since, match.start()) \
+                    else _Name(tuple(source.texts), start, start)
+        for place, entry in enumerate(entries):
+            shown = question[entry.start:entry.end]
+            if behind:
+                shown = question[start:entry.end] if place == 0 else shown
+                shown += question[name.start:name.end]
+            elif place == 0 and name is not previous:
+                shown = question[name.start:entry.end]
+            elif name.start < name.end:
+                shown = f"{question[name.start:name.end]} {shown}"
+            found.append(_Reference(name.names, entry, _echo(shown)))
+            if len(found) > MAX_REFERENCES:
+                raise _TooMany
+        previous = name
+        floor = position = max(entries[-1].end, name.end)
+    return found
+
+
+def _mark_start(before: list[_Word], start: int) -> int:
+    """Where "chapter" or "verse" in front of a number starts, for the reply."""
+    for word in reversed(before):
+        if word.key not in _VERSE_WORDS:
+            break
+        start = word.start
+    return start
+
+
+def _one_letter(before: list[_Word], end: int) -> bool:
+    """T14:30, 2026-12-16T14:30: a letter written against the number is no name."""
+    return bool(before) and before[-1].end == end and (
+        len(before[-1].key) == 1 or any(char.isdigit() for char in before[-1].key))
+
+
+def _echo(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= _MAX_ECHO else text[:_MAX_ECHO - 1].rstrip() + "…"
+
+
+# ── The source's texts ────────────────────────────────────────────────────────
+
+def _verses_between(source: Source, name: str, first: str, last: str) -> list[str] | None:
+    """Every verse from `first` to `last`, or None when one is missing."""
+    texts, lasts = source.texts[name], source.last_verse[name]
+    (chapter, verse), (end_chapter, end_verse) = (tuple(map(int, number.split(":"))) for number in (first, last))
+    if (end_chapter, end_verse) < (chapter, verse) or first not in texts or last not in texts:
+        return None
+    found: list[str] = []
+    while chapter <= end_chapter:
+        if chapter not in lasts:
+            return None
+        for number in range(verse, (end_verse if chapter == end_chapter else lasts[chapter]) + 1):
+            if f"{chapter}:{number}" not in texts:
+                return None
+            found.append(f"{chapter}:{number}")
+        chapter, verse = chapter + 1, 1
+    return found
+
+
+def _numbers(source: Source, name: str, entry: _Entry) -> list[str] | None:
+    """The numbers of `name` that `entry` asks for, or None: not found."""
+    texts = source.texts[name]
+    if entry.bad or entry.first not in texts:
+        return None
+    if entry.last is None:
+        return [entry.first]
+    if entry.last not in texts:
+        return None
+    if source.format == "chapter_verse":
+        return _verses_between(source, name, entry.first, entry.last)
+    order = list(texts)
+    first, last = order.index(entry.first), order.index(entry.last)
+    return order[first:last + 1] if first <= last else None
+
+
+def _label(name: str, numbers: list[str]) -> str:
+    return f"{name} {numbers[0]}" if len(numbers) == 1 else f"{name} {numbers[0]} to {numbers[-1]}"
+
+
+def look_up(question: str, source: Source) -> Lookup | None:
+    """The text of every reference in `question`, or what stands in the way of it.
+    None when the question has no reference."""
+    blocks: dict[tuple[str, str], str] = {}
+    problems: list[str] = []
+    missing = False
+    try:
+        references = _references(question, source)
+        if not references:
+            return None
+        characters = 0
+        for reference in references:
+            having = {name: numbers for name in reference.names
+                      if (numbers := _numbers(source, name, reference.entry)) is not None}
+            if not having:
+                missing = True
+                problems.append(f'"{reference.echo}" was not found in {source.label}.')
+                continue
+            if len(reference.names) > 1:
+                candidates = ", ".join(_label(name, having[name]) for name in list(having)[:_MAX_CANDIDATES])
+                problems.append(f'"{reference.echo}" could mean more than one text in {source.label}: {candidates}. '
+                                "Please name the one you mean.")
+                continue
+            (name, numbers), = having.items()
+            for number in numbers:
+                if (name, number) in blocks:
+                    continue
+                text = source.texts[name][number]
+                characters += len(text)
+                if len(blocks) >= MAX_ENTRIES or characters > MAX_CHARACTERS:
+                    raise _TooMany
+                blocks[name, number] = f"{name} {number} (source: {source.label})\n{text}"
+    except _TooMany:
+        return Lookup(_TOO_LONG, False)
+    if not problems:
+        return Lookup("\n\n".join(blocks.values()), True, tuple(f"{name} {number}" for name, number in blocks))
+    lines = list(dict.fromkeys(problems)) + ([_ASK_AGAIN] if missing else [])
+    return Lookup("\n\n".join([*blocks.values(), "\n".join(lines)]), False)
 ```
 
 ### api/services/batch_write.py
@@ -6011,8 +6970,9 @@ async def check_health(with_version: bool = True) -> dict:
 
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
 (its rewrite and its answer). Each question, the passages retrieved for it
-(with their source file names in the engineer format) and the collection's
-answer instructions (#1106) leave this host; embeddings and every other model call stay with Ollama.
+(with their source file names in the engineer format), the collection's
+answer instructions (#1106) and the names of the references shown (#1107, never
+their text) leave this host; embeddings and every other model call stay with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.
@@ -11342,7 +12302,7 @@ import httpx
 
 from config import settings
 from models.schemas import QueryRequest
-from services import answer_config, anthropic_client
+from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
 from services import weaviate_client as wc
 
@@ -11449,9 +12409,19 @@ def _answer_system(base: str, config: dict | None) -> str:
                      f"reply with exactly this text and nothing else:\n{config['no_answer_reply']}")
     if config.get("rules"):
         parts.append(f"When you answer, also follow these rules:\n{config['rules']}")
+    if config.get("shown_references"):
+        references = "\n".join(f"- {reference}" for reference in config["shown_references"])
+        parts.append("The exact text of these references is already shown to the user above your answer:\n"
+                     f"{references}\n"
+                     "Do not quote, repeat or restate that text. Answer the question from the context.")
     if not parts:
         return base
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
+
+
+def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
+    """The text of the references in `question`, from the source `name` (#1107)."""
+    return reference_lookup.look_up(question, reference_source.load(name))
 
 
 @telemetry.traced("rag.query")
@@ -11472,6 +12442,23 @@ async def run_query(
     # The named collection's own answer settings (#1106), read once, before any
     # model or retrieval call: settings that can't be used refuse the question.
     answer_settings = await asyncio.to_thread(answer_config.load, config.collection)
+    # Text asked for by its reference (#1107) is written here, by code. The models
+    # get the names of what is shown, never the text.
+    found = None
+    if (answer_settings or {}).get("reference_source"):
+        found = await asyncio.to_thread(_reference, question, answer_settings["reference_source"])
+        if found and not found.complete:
+            # Something wasn't found or isn't certain: no model may fill it in.
+            return {
+                "answer": found.text,
+                "reference_text": found.text,
+                "citations": [] if include_citations else None,
+                "retrieval_latency_ms": 0,
+                "llm_latency_ms": 0,
+                "chunks_retrieved": 0,
+            }
+        if found:
+            answer_settings = {**answer_settings, "shown_references": found.shown}
     temperature = (answer_settings or {}).get("temperature")
     answer_options = {} if temperature is None else {"temperature": temperature}
     with telemetry.span("rag.reformulate"):
@@ -11518,8 +12505,12 @@ async def run_query(
             for c in chunks
         ]
 
+    answer = answer.strip()
+    if found:
+        answer = f"{found.text}\n\n{reference_lookup.ANSWER_LINE}\n\n{answer}"
     return {
-        "answer": answer.strip(),
+        "answer": answer,
+        "reference_text": found.text if found else None,
         "citations": citations,
         "retrieval_latency_ms": retrieval_ms,
         "llm_latency_ms": llm_ms,
@@ -20232,10 +21223,11 @@ from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
 from services.answer_config import InvalidAnswerSettings
+from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
 from services import weaviate_client as wc
 from services.anthropic_client import AnswerModelError
-from utils import answer_settings_invalid, api_error, collection_check_unavailable
+from utils import answer_settings_invalid, api_error, collection_check_unavailable, reference_source_invalid
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -20326,14 +21318,22 @@ async def run_query(body: QueryRequest, request: Request = None):
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).
         return answer_settings_invalid(body.collection, "The question was not answered")
+    except InvalidReferenceSource:
+        # Also logged where it was read. Without the source a model would write
+        # the text of a reference itself (#1107).
+        return reference_source_invalid(
+            body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
+                             "answered. The API's log says what is wrong with it.")
 
-    await metrics.record(
-        collection=body.collection,
-        retrieval_mode=body.retrieval_mode,
-        retrieval_ms=result["retrieval_latency_ms"],
-        llm_ms=result["llm_latency_ms"],
-        chunks_retrieved=result["chunks_retrieved"],
-    )
+    # A reply without a model call has no latency to count (#1107).
+    if result["answer"] != result.get("reference_text"):
+        await metrics.record(
+            collection=body.collection,
+            retrieval_mode=body.retrieval_mode,
+            retrieval_ms=result["retrieval_latency_ms"],
+            llm_ms=result["llm_latency_ms"],
+            chunks_retrieved=result["chunks_retrieved"],
+        )
 
     return QueryResponse(**result)
 ```
@@ -20395,8 +21395,8 @@ import asyncio
 from fastapi import APIRouter, Request
 
 from models.schemas import AnswerConfigResponse, CollectionName, SaveAnswerConfigBody
-from services import answer_config, audit
-from utils import answer_settings_invalid, usable_collection
+from services import answer_config, audit, reference_source
+from utils import answer_settings_invalid, reference_source_invalid, usable_collection
 
 router = APIRouter(prefix="/answer")
 
@@ -20420,6 +21420,12 @@ async def save_answer_config(body: SaveAnswerConfigBody, request: Request = None
     refusal = await usable_collection(request, body.collection, "No settings were saved")
     if refusal is not None:
         return refusal
+    if body.reference_source:
+        # Checked now, so a mistake shows here and not at the next question (#1107).
+        try:
+            await asyncio.to_thread(reference_source.load, body.reference_source)
+        except reference_source.InvalidReferenceSource as exc:
+            return reference_source_invalid(body.collection, f"{exc} No settings were saved.")
     cfg = body.model_dump()
     await asyncio.to_thread(answer_config.save, cfg)
     return AnswerConfigResponse(is_default=False, **cfg)
@@ -26178,7 +27184,8 @@ async def lifespan(app: FastAPI):
         if settings.hosted_answers:
             # A warning, so the default log level shows it (#1105).
             log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
-                        "retrieved for it and the collection's answer instructions leave this host.",
+                        "retrieved for it, the collection's answer instructions and the names of the "
+                        "exact references shown leave this host.",
                         settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
@@ -27196,8 +28203,9 @@ export interface SaveRetrievalConfigBody {
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
 }
+// `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
-  answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
+  answer: string; reference_text: string | null; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
 }
 export interface GenerateBody { collection: string; sample_size: number; seed?: number }
 export interface GenerateResult { session_id: string; status: string; pairs_total: number; pairs_completed: number }
@@ -28201,6 +29209,8 @@ export default function QAPage() {
   const [question, setQuestion] = useState('')
   const [loading, setLoading] = useState(false)
   const [answer, setAnswer] = useState('')
+  // What `answer` begins with when code, not a model, wrote it (#1107).
+  const [referenceText, setReferenceText] = useState('')
   const [citations, setCitations] = useState<Citation[] | null>(null)
   const [showCitations, setShowCitations] = useState(false)
   const [latency, setLatency] = useState<{ ret: number; llm: number } | null>(null)
@@ -28241,6 +29251,7 @@ export default function QAPage() {
     setLoading(true)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     try {
@@ -28255,6 +29266,7 @@ export default function QAPage() {
       })
       if (ticket !== generation.current) return
       setAnswer(result.answer)
+      setReferenceText(result.reference_text ?? '')
       setCitations(result.citations)
       setLatency({ ret: result.retrieval_latency_ms, llm: result.llm_latency_ms })
     } catch (e: unknown) {
@@ -28273,6 +29285,7 @@ export default function QAPage() {
     setLoading(false)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     setCollection(name)
@@ -28284,6 +29297,9 @@ export default function QAPage() {
       submit()
     }
   }
+
+  // The rest of the answer is a model's. Empty when no model was asked.
+  const modelAnswer = answer.slice(referenceText.length)
 
   return (
     <div className="max-w-3xl mx-auto">
@@ -28331,15 +29347,21 @@ export default function QAPage() {
       {error && <p className="text-red-600 text-sm mb-3">{error}</p>}
       {answer && (
         <div className="bg-white border rounded p-4">
-          <div className="prose prose-sm max-w-none">
-            <ReactMarkdown>{answer}</ReactMarkdown>
-          </div>
-          {latency && (
+          {/* Exact text: shown as it is, never read as Markdown (#1107). */}
+          {referenceText && (
+            <div data-testid="reference-text" className="text-sm whitespace-pre-wrap break-words mb-3">{referenceText}</div>
+          )}
+          {modelAnswer && (
+            <div className="prose prose-sm max-w-none">
+              <ReactMarkdown>{modelAnswer}</ReactMarkdown>
+            </div>
+          )}
+          {modelAnswer && latency && (
             <p className="text-xs text-gray-400 mt-3">
               Retrieved in {latency.ret}ms · Generated in {latency.llm}ms
             </p>
           )}
-          {showCitations && citations && <CitationsPanel citations={citations} />}
+          {modelAnswer && showCitations && citations && <CitationsPanel citations={citations} />}
         </div>
       )}
     </div>
@@ -33563,6 +34585,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
 | `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -33822,7 +34845,7 @@ make no backend calls; like the other modules, the file runs standalone with
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
 API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
@@ -33830,6 +34853,10 @@ and latency) and an error already shown; after the switch Ask is enabled at once
 an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
 B awaited; and changing the collection keeps the question and the citations toggle. All but the
 last fail on the code before #511.
+
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
 
 Three more cases cover an account that can use no collection (#1128): an empty list shows "No
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
@@ -40615,7 +41642,8 @@ import sys
 PROJECT = "rag-anthropic-config"
 KEY_FILE = "/nonexistent/anthropic_api_key"
 OVERLAY = "docker-compose.anthropic.yml"
-MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml")
+MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
+         "docker-compose.references.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
             "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
 
@@ -64198,6 +65226,9 @@ check "docker-compose.anthropic.yml adds only the api's three settings and the k
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
+section "Exact text for references in a question, backends mocked (#1107)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_reference_lookup.py)
+check "test_reference_lookup.py registered regression checks" $?
 section "Damaged answer settings on the running API (#1106)"
 ANSWERS="${PREFIX}Answers"
 # Also release the verify lock: this trap replaces the one lock.sh set.
@@ -64218,6 +65249,17 @@ check_eq "a question is refused, not answered without the rules" \
 check_eq "reading the damaged settings is refused" "$(api_code "$API/answer/config/$ANSWERS")" 409
 check_eq "saving them again repairs them" "$(api_post_code /answer/config "$SAVE")" 201
 check_eq "the repaired settings are read back" "$(api_get "/answer/config/$ANSWERS" | jfield "['rules']")" "Be brief."
+# Exact references (#1107) in the built image, without docker-compose.references.yml:
+# the folder isn't there, so no source can be named or used.
+REF_SAVE="{\"collection\":\"$ANSWERS\",\"rules\":\"Other.\",\"reference_source\":\"absent\"}"
+check_eq "a save naming a reference source that isn't there is refused (#1107)" \
+  "$(api_post /answer/config "$REF_SAVE" | answer_error)" REFERENCE_SOURCE_INVALID
+check_eq "the refused save changed nothing (#1107)" \
+  "$(api_get "/answer/config/$ANSWERS" | jfield "['rules'], d['reference_source']")" "Be brief. None"
+answer_file "import json; d = json.loads(p.read_text()); d['reference_source'] = 'absent'; p.write_text(json.dumps(d))"
+check "the saved settings name a reference source that isn't there" $?
+check_eq "a question is refused, not answered without the source (#1107)" \
+  "$(api_post /query "$ASK" | answer_error)" REFERENCE_SOURCE_INVALID
 drop_collection "$ANSWERS"
 answer_file "assert not p.exists()"
 check "deleting the collection removes its answer settings" $?
@@ -72472,6 +73514,29 @@ function qaCases() {
     await choose(s.page, B);
     const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
     assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
+  });
+  // T12: the exact text for references is never read as Markdown or HTML, the model's part is (#1107).
+  add('The exact text for references is shown as written, and the latency only when a model answered', async (s, held) => {
+    const exact = 'Rivers 4:8 (Invented edition):\n# The *first* line\n  <b>and</b> the [second](http://x.invalid) _line_';
+    const exactShown = () => s.page.evaluate(() => {
+      const block = document.querySelector('[data-testid=reference-text]');
+      return block && { text: block.innerText, elements: block.children.length };
+    });
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'What does Rivers 4:8 say?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply(exact + '\n\nAnswer from the documents:\n\nIt is *about* water.', { reference_text: exact })), 'What does Rivers 4:8 say?');
+    assert.deepEqual(await exactShown(), { text: exact, elements: 0 }, 'the exact text was changed');
+    let got = await shown(s.page);
+    assert.deepEqual([got.answer.replace(/\s+/g, ' '), got.latency, got.sources], ['Answer from the documents: It is about water.', true, true]);
+    const missing = '"Rivers 9:9" was not found in Invented edition.';
+    await ask(s.page, 'What does Rivers 9:9 say?');
+    await untilQueries(s, 2);
+    await release(s, held[1], json(200, reply(missing, { reference_text: missing, citations: [], retrieval_latency_ms: 0, llm_latency_ms: 0, chunks_retrieved: 0 })), 'What does Rivers 9:9 say?');
+    assert.deepEqual(await exactShown(), { text: missing, elements: 0 });
+    got = await shown(s.page);
+    assert.deepEqual([got.answer, got.latency, got.sources], [null, false, false], 'a reply no model wrote shows a latency, Sources or Markdown part');
   });
   return cases;
 }
@@ -81451,7 +82516,8 @@ class CollectionRulesTests(rules.RouteCase):
         for fields in cases:
             if fields is not None:
                 self.put("Corpus", **fields)
-            texts = [text for name, value in (fields or {}).items() if name != "temperature"
+            # Code uses these two; no model gets the source's name (#1107).
+            texts = [text for name, value in (fields or {}).items() if name not in ("temperature", "reference_source")
                      for text in (value if isinstance(value, list) else [value])]
             for response_format, base in rules.BASES.items():
                 with self.subTest(fields=fields, response_format=response_format):
@@ -81468,6 +82534,8 @@ class CollectionRulesTests(rules.RouteCase):
                         self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
                         for text in texts:
                             self.assertIn(text, claude[1]["system"])
+                        if "reference_source" in fields:
+                            self.assertNotIn(fields["reference_source"], json.dumps(claude))
                     else:
                         self.assertEqual(claude[1]["system"], base)
                     # The local model still gets the temperature, with the answer only.

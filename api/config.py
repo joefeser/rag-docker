@@ -38,7 +38,8 @@ class Settings(BaseSettings):
     # Who answers questions (#1105): `ollama`, the local answer model above, or
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
-    # format) and the collection's answer instructions leave this host. The three settings below are used, and
+    # format), the collection's answer instructions and the names of the
+    # references shown (#1107) leave this host. The three settings below are used, and
     # checked, only then. The key comes from exactly one of the last two and is
     # read once, at start; code reads `hosted_answers` below, never the provider.
     answer_llm_provider: str = "ollama"
@@ -54,6 +55,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.
