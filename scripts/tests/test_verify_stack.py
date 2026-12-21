@@ -7,6 +7,10 @@ to do, and that they refuse before asking anything.
 
 Run: python3 scripts/tests/test_verify_stack.py
 """
+import contextlib
+import http.server
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -15,10 +19,14 @@ import shutil
 import signal
 import shlex
 import subprocess
+import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+import unittest.mock
+import urllib.error
 
 try:
     import yaml  # PyYAML: only the two docker-compose.yml tests need it
@@ -2469,6 +2477,48 @@ class CraftedPackageWriteTests(unittest.TestCase):
                 self.assertEqual(len(opened), count, opened)
                 self.assertEqual(set(opened), {var}, 'written straight to the final name')
                 self.assertEqual(source.count(var + '.replace('), count)
+
+
+class RetrievalSettingsRequestTests(unittest.TestCase):
+    """#1161: a request the API refuses shows which one and why, and is not
+    sent again, so a refusal the suite meets is never hidden by a retry."""
+
+    def test_a_refused_request_prints_the_response_and_fails(self):
+        seen = []
+        body = json.dumps({'detail': {'error_code': 'IMPORT_IN_PROGRESS', 'message': 'Already running.'}})
+
+        class Refuse(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.command, self.path))
+                self.send_response(409)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Refuse)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        spec = importlib.util.spec_from_file_location('retrieval_settings', VERIFY / 'retrieval_settings.py')
+        module = importlib.util.module_from_spec(spec)
+        self.addCleanup(setattr, sys, 'path', list(sys.path))
+        spec.loader.exec_module(module)
+        errors = io.StringIO()
+        with unittest.mock.patch.object(module.auth_headers, 'headers',
+                                        return_value={'Cookie': 'rag_session=not-for-the-log'}), \
+             contextlib.redirect_stderr(errors), \
+             self.assertRaises(urllib.error.HTTPError) as raised:
+            module.run(f'http://127.0.0.1:{server.server_port}', 'VFY_Any', 'unused.tar.gz')
+        raised.exception.close()
+        self.assertEqual(raised.exception.code, 409)
+        self.assertEqual(seen, [('GET', '/retrieval/config/VFY_Any')])
+        self.assertEqual(errors.getvalue(), f'GET /retrieval/config/VFY_Any: HTTP 409: {body}\n')
 
 
 @unittest.skipUnless(shutil.which('sha256sum'), 'needs sha256sum (it runs in the ollama image)')

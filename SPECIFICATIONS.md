@@ -2952,7 +2952,9 @@ job record, logged, attached to telemetry or returned. The job reports
 
 **409 `IMPORT_IN_PROGRESS`** if the same package file is already being imported:
 the file's name in `./exports` is compared, so `x.tar.gz`, `./x.tar.gz` and
-`a/../x.tar.gz` are one file (#391).
+`a/../x.tar.gz` are one file (#391). The file is free again by the time its job
+reads `completed` or `failed`: the job reads `running` until its cleanup is done,
+so a client that sees it end can import the package again at once (#1161).
 
 Everything else — unreadable archive, a wrong passphrase or a damaged encrypted
 package (`DECRYPT_FAILED`, with `error_detail.reason` `key`, `passphrase`, `header`,
@@ -2964,7 +2966,8 @@ package. One import runs per target collection, whatever its `on_conflict`: a se
 import into a collection another import is building fails with `error_code`
 `IMPORT_IN_PROGRESS` and `error_detail` `{"collection": "<target>"}`, and changes
 nothing. A `rename` that moves to a new name competes for that name, not the
-original (#391).
+original (#391). The target too is free again by the time the job that held it
+reads `completed` or `failed` (#1161).
 
 A package's ingest settings (`ingest_config.json`, optional) are checked before the
 import changes anything, like its retrieval settings (#510). They must be a JSON
@@ -5109,6 +5112,8 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_batch_recovery.py`: `test_cancellation_before_cutover_fails_the_job_and_leaves_the_original`, `test_cancellation_after_cutover_reports_the_retained_copy`, `test_cancellation_after_reindex_cutover_marks_stale_and_reports_the_copy`, `test_cancellation_while_marking_stale_leaves_the_original_and_says_so`, `test_cancellation_at_the_cutover_record_leaves_the_original_and_says_so` and `test_cancellation_before_the_rebuild_fails_the_job`.*
 - [x] An import job whose run is cancelled ends `failed` `IMPORT_FAILED`, never `running`: a partial target is removed, or keeps its marker for the startup sweep when its removal fails, and one cancelled after a `replace` retained its copy reports `recovered_as` and `sidecar_snapshots` as a failure does; an import whose task is cancelled before its worker starts frees its package claim, then ends `failed` the same way, and a worker that starts late does nothing (#871); one whose task fails with an error before its worker starts frees its claim, then ends `failed` `IMPORT_FAILED` with that error's type and message (#932).
       *`test_batch_recovery.py`: `test_import_cancelled_before_the_target_claim_fails_and_claims_nothing`, `test_import_cancelled_while_building_a_new_target_removes_it`, `test_import_cancelled_with_a_failed_cleanup_keeps_the_marker_for_startup` and `test_import_cancelled_after_the_replace_reports_the_retained_copy`; `test_import_guard.py`: `test_an_import_cancelled_before_its_worker_runs_is_settled`, `test_an_import_whose_task_fails_before_its_worker_runs_is_settled` and `test_an_import_whose_worker_started_is_not_settled_by_its_task`.*
+- [x] An import job reads `running` until its cleanup is done and its package, its target and its registration are free, then gets its whole outcome in one write, whether it completed, was refused, failed or was cancelled: once `GET /import/job/{id}` reports a terminal status, that job can't refuse a new import of the same package or target, and its cleanup can't race one. A cleanup step that raises still frees the claims and ends the job (#1161).
+      *`test_import_guard.py`: `test_a_completed_import_ends_after_its_cleanup`, `test_a_completed_import_frees_its_claims_before_its_status`, the same two for a refused, a failed and a cancelled import, and `test_a_failing_cleanup_still_frees_the_claims_and_ends_the_job`.*
 - [x] A tuning rebuild's recovery copy keeps links inside the sources folder as links and never stores an outside file's bytes; a linked retained-sources folder, config or gold-standard session, dangling or not, is refused before cutover, naming its path relative to its volume, and the original is kept (#881, #886).
       *`test_batch_recovery.py`: `test_failed_cutover_copies_source_links_as_links_never_their_bytes`, `test_linked_sources_folder_is_refused_before_cutover`, `test_success_discards_copied_source_links_without_touching_targets`, `test_linked_config_sidecar_is_refused_before_cutover`, `test_dangling_source_link_is_copied_as_a_link` and `test_dangling_session_link_is_refused_naming_its_path`.*
 - [x] Export includes only approved/edited pairs; excluded count matches rejected + pending.
