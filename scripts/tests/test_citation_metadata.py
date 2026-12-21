@@ -950,8 +950,8 @@ class AnswerTests(unittest.TestCase):
             for stored in ({}, dict.fromkeys(wc.CITATION_FIELDS)):
                 with self.subTest(mode=mode, stored=stored):
                     body = self.ask(mode, **stored)
-                    self.assertEqual(set(body), {"answer", "citations", "retrieval_latency_ms",
-                                                 "llm_latency_ms", "chunks_retrieved"})
+                    self.assertEqual(set(body), {"answer", "reference_text", "citations",
+                                                 "retrieval_latency_ms", "llm_latency_ms", "chunks_retrieved"})
                     self.assertEqual(body["citations"][0].keys(),
                                      {"source_file", "chunk_index", "score", "excerpt"})
                     if mode != "hybrid":
