@@ -55484,6 +55484,79 @@ check "citation dates, positions and links: regressions (#1108)" $?
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
 check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
 
+# Reviewer (PR #1176): the same end to end, through the proxy: a metadata file
+# uploaded with a subtitle file, a PDF and a text file, the real worker and
+# Weaviate, then a query's citations.
+CITE="${PREFIX}CiteEnd"
+CITE_TMP=$(mktemp -d)
+cat > "$CITE_TMP/talk.srt" <<'SRT'
+1
+00:00:01,000 --> 00:00:04,500
+The harbour lights are checked every evening at dusk.
+
+2
+00:01:05,250 --> 00:01:09,000
+Overtime for the harbour crew is approved by the shift lead.
+SRT
+printf 'Overtime for the office team is approved by the manager.\n' > "$CITE_TMP/notes.txt"
+cp "$FIX/policies.pdf" "$CITE_TMP/policies.pdf"
+cat > "$CITE_TMP/rag-metadata.json" <<'META'
+{"talk.srt": {"url": "https://www.youtube.com/watch?v=abc123", "date": "2024-05"},
+ "policies.pdf": {"url": "https://example.org/policies.pdf", "date": "2023-01-15"},
+ "missing.txt": {"date": "2001"}}
+META
+drop_collection "$CITE"; make_collection "$CITE"
+ingest "$CITE" fixed 200 0 "$CITE_TMP/rag-metadata.json" "$CITE_TMP/talk.srt" "$CITE_TMP/policies.pdf" "$CITE_TMP/notes.txt"
+python3 - "$CITE_TMP" <<'PY'
+import json, sys
+job = json.load(open("/tmp/vfy_job.json"))
+print("  job:", job.get("status"), "skipped:", job.get("skipped"))
+ok = (job.get("status") == "completed"
+      and any("missing.txt" in s and "rag-metadata.json" in s for s in job.get("skipped") or [])
+      and not any(s.startswith("rag-metadata.json") for s in job.get("skipped") or []))
+sys.exit(0 if ok else 1)
+PY
+check "an upload with rag-metadata.json and a subtitle file completes, and lists the name it has no file for (#1108)" $?
+api_post "/query" "{\"question\":\"who approves overtime for the harbour crew?\",\"collection\":\"$CITE\",\"top_k\":50,\"include_citations\":true}" > "$CITE_TMP/answer.json"
+python3 - "$CITE_TMP/answer.json" <<'PY'
+import json, re, sys
+body = json.load(open(sys.argv[1]))
+cites = body.get("citations") or []
+by = {}
+for c in cites:
+    by.setdefault(c["source_file"], []).append(c)
+problems = []
+srt, pdf, txt = by.get("talk.srt", []), by.get("policies.pdf", []), by.get("notes.txt", [])
+if not (srt and pdf and txt):
+    problems.append(f"files cited: {sorted(by)}")
+for c in srt:
+    if not (c.get("transcript") is True and c.get("source_date") == "2024-05" and "added_at" not in c
+            and isinstance(c.get("start_seconds"), (int, float)) and c.get("end_seconds", -1) >= c["start_seconds"]
+            and c.get("link") == f"https://www.youtube.com/watch?v=abc123&t={int(c['start_seconds'])}"
+            and "page" not in c):
+        problems.append(f"subtitle citation: {c}")
+starts = sorted(c["start_seconds"] for c in srt if "start_seconds" in c)
+if srt and starts[:1] != [1.0]:
+    problems.append(f"the first cue's start: {starts}")
+# A chunk whose text isn't found in the parsed pages has no page, and links to the file itself.
+if pdf and not any("page" in c for c in pdf):
+    problems.append(f"no PDF citation has a page: {pdf}")
+for c in pdf:
+    link = "https://example.org/policies.pdf" + (f"#page={c['page']}" if "page" in c else "")
+    if not ((isinstance(c.get("page"), int) and c["page"] >= 1 or "page" not in c)
+            and c.get("source_date") == "2023-01-15" and c.get("link") == link
+            and "transcript" not in c and "start_seconds" not in c and "added_at" not in c):
+        problems.append(f"PDF citation: {c}")
+for c in txt:
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", c.get("added_at") or "")
+            and set(c) == {"source_file", "chunk_index", "score", "excerpt", "added_at"}):
+        problems.append(f"text citation: {c}")
+print("  " + ("; ".join(problems) if problems else f"{len(cites)} citations as expected"))
+sys.exit(1 if problems else 0)
+PY
+check "a query's citations carry the date, added date, page, times, transcript label and link the upload gave (#1108)" $?
+drop_collection "$CITE"; rm -rf "$CITE_TMP"
+
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
 # the upload, the worker and the job record are the real ones.
@@ -61571,7 +61644,7 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
   }
 
   // ── import file types (#291) ───────────────────────────────────────────────
-  // The picker offers JSON Lines, plain and gzipped, and the hint names it.
+  // The picker offers JSON Lines, plain and gzipped, and subtitles (#1108), and the hint names them.
   r.section('import file types');
   {
     const s = await session(browser, BASE, 'developer');
@@ -61581,11 +61654,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         const input = document.querySelector('#file-input');
         return input ? input.getAttribute('accept') : null;
       });
-      r.check('the file picker accepts .jsonl and .jsonl.gz',
-              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip', String(accept));
+      r.check('the file picker accepts .jsonl, .jsonl.gz, .srt and .vtt',
+              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip', String(accept));
       const hint = await bodyText(s.page);
-      r.check('the drop zone hint names JSONL among the types',
-              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to 512 MB per upload'),
+      r.check('the drop zone hint names JSONL, SRT and VTT among the types',
+              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to 512 MB per upload'),
               hint.slice(0, 200));
     } finally {
       await s.ctx.close();
@@ -73058,6 +73131,36 @@ function qaCases() {
       assert.equal(callsTo(s, 'POST', '/api/query')[0].body.include_citations, true);
       const panel = await s.page.evaluate(() => [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources')?.parentElement.innerText.replace(/\s+/g, ' '));
       for (const want of ['alpha.txt', `chunk 2 ${DOT} score 0.123`, 'First excerpt.', 'beta.txt', `chunk 0 ${DOT} score n/a`, 'Second excerpt.']) assert.ok(panel.includes(want), `${want} in ${panel}`);
+    } },
+    // #1108: a citation's date (or "added on"), page or times, transcript label and link.
+    { name: 'The Sources panel shows a citation\'s date or added date, page or times, transcript label and link, and nothing more for a plain one', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: [
+      { source_file: 'talk.vtt', chunk_index: 1, score: 0.5, excerpt: 'Talk excerpt.', start_seconds: 3725.9, end_seconds: 3790, link: 'https://youtu.be/x?t=3725', transcript: true },
+      { source_file: 'report.pdf', chunk_index: 0, score: 0.4, excerpt: 'Report excerpt.', source_date: '2020-05', page: 7, link: 'https://example.org/report.pdf#page=7' },
+      { source_file: 'notes.txt', chunk_index: 3, score: 0.3, excerpt: 'Notes excerpt.', added_at: '2026-12-17T10:00:00Z' },
+      { source_file: 'plain.txt', chunk_index: 4, score: 0.2, excerpt: 'Plain excerpt.' },
+    ] })) }), async run(s) {
+      await waitSelected(s.page, 0);
+      await s.page.click('input[type=checkbox]');
+      await askQuestion(s.page);
+      await waitText(s.page, 'Sources');
+      const cards = await s.page.evaluate(() => {
+        const panel = [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources').parentElement;
+        return [...panel.querySelectorAll('div.rounded')].map(card => ({
+          lines: [...card.querySelectorAll('p')].map(p => p.textContent.trim()),
+          link: card.querySelector('a') && { href: card.querySelector('a').getAttribute('href'), text: card.querySelector('a').textContent,
+            target: card.querySelector('a').getAttribute('target'), rel: card.querySelector('a').getAttribute('rel') },
+        }));
+      });
+      const added = await s.page.evaluate(() => new Date('2026-12-17T10:00:00Z').toLocaleDateString());
+      assert.equal(cards.length, 4, JSON.stringify(cards));
+      assert.deepEqual(cards[0].lines, [`transcript ${DOT} 1:02:05\u20131:03:10`, 'Talk excerpt.']);
+      assert.deepEqual(cards[0].link, { href: 'https://youtu.be/x?t=3725', text: 'talk.vtt', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[1].lines, [`2020-05 ${DOT} page 7`, 'Report excerpt.']);
+      assert.deepEqual(cards[1].link, { href: 'https://example.org/report.pdf#page=7', text: 'report.pdf', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[2].lines, [`added on ${added}`, 'Notes excerpt.']);
+      assert.equal(cards[2].link, null);
+      assert.deepEqual(cards[3].lines, ['Plain excerpt.']);
+      assert.equal(cards[3].link, null);
     } },
     { name: 'Unchecking the citations box hides the panel of the answer on screen and checking it brings it back without a new query', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: CITATIONS })) }), async run(s) {
       await waitSelected(s.page, 0);
