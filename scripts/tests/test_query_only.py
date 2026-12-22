@@ -76,6 +76,8 @@ KEPT = {
     # Groups for collection access (#784): /auth routes, like account administration.
     ("POST", "/auth/groups"), ("POST", "/auth/groups/{name}/rename"), ("PUT", "/auth/groups/{name}/members"),
     ("POST", "/auth/groups/{name}/delete"),
+    # Anonymous questions (#1109): the setting changes no collection data, and a question is a question.
+    ("PUT", "/anonymous-qa/settings"), ("POST", "/anonymous-qa/query"),
 }
 
 

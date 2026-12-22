@@ -8,6 +8,14 @@ from pydantic_settings import BaseSettings
 DEFAULT_LLM_MODEL = "llama3.1:8b"
 # The Claude model when ANTHROPIC_MODEL isn't set (#1105).
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+# Each anonymous Q&A limit's allowed range (#1109).
+_ANONYMOUS_LIMITS = {
+    "anonymous_qa_per_address_per_minute": (1, 1000),
+    "anonymous_qa_per_minute": (1, 10000),
+    "anonymous_qa_per_day": (0, 1000000),
+    "anonymous_qa_max_running": (1, 32),
+    "anonymous_qa_max_question_chars": (1, 4000),
+}
 
 
 class Settings(BaseSettings):
@@ -39,9 +47,10 @@ class Settings(BaseSettings):
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
     # format), the collection's answer instructions and the names of the
-    # references shown (#1107) leave this host. The three settings below are used, and
-    # checked, only then. The key comes from exactly one of the last two and is
-    # read once, at start; code reads `hosted_answers` below, never the provider.
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
     answer_llm_provider: str = "ollama"
     anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
     anthropic_api_key: SecretStr = SecretStr("")
@@ -100,6 +109,20 @@ class Settings(BaseSettings):
     # collection or its data (auth/policy.py QUERY_ONLY_REFUSED) with
     # 403 QUERY_ONLY; collections are loaded on the host with `python -m loader`.
     rag_query_only: bool = False
+    # Anonymous questions to one collection (#1109), set to true only by
+    # docker-compose.anonymous-qa.yml. Then an Engineer opens one collection
+    # with PUT /anonymous-qa/settings, and POST /anonymous-qa/query answers
+    # questions on it without an account (routers/anonymous_qa.py).
+    rag_anonymous_qa: bool = False
+    # Its limits (#1109), also set by the overlay: questions admitted from one
+    # client address and from all addresses in any 60 seconds, per UTC day
+    # (0 = no daily cap, refused with the hosted model), answered at once, and
+    # the characters in a question.
+    anonymous_qa_per_address_per_minute: int = 5
+    anonymous_qa_per_minute: int = 20
+    anonymous_qa_per_day: int = 500
+    anonymous_qa_max_running: int = 2
+    anonymous_qa_max_question_chars: int = 1000
     # The audit log (#29): append-only JSON Lines in the ingest_uploads volume,
     # rotated by size (services/audit.py). The folder is its own setting so
     # tests that point upload_dir elsewhere don't find an audit/ folder there.
@@ -121,7 +144,7 @@ class Settings(BaseSettings):
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
     @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
-                     "audit_log_questions", mode="before")
+                     "audit_log_questions", "rag_anonymous_qa", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -188,6 +211,15 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
+                     "anonymous_qa_max_running", "anonymous_qa_max_question_chars")
+    @classmethod
+    def _anonymous_limits(cls, value, info):
+        low, high = _ANONYMOUS_LIMITS[info.field_name]
+        if not low <= value <= high:
+            raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
     @field_validator("answer_llm_provider", mode="before")
     @classmethod
     def _provider(cls, value):
@@ -224,6 +256,14 @@ class Settings(BaseSettings):
             raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
                              "printable ASCII characters, without spaces")
         self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @model_validator(mode="after")
+    def _anonymous_cap(self):
+        # Each anonymous question may be billed with the hosted model (#1109).
+        if self.rag_anonymous_qa and self.hosted_answers and self.anonymous_qa_per_day == 0:
+            raise ValueError("RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
+                             "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions")
         return self
 
     @property

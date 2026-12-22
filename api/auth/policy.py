@@ -34,6 +34,10 @@ ACCESS: dict[tuple[str, str], str] = {
     ("POST", "/auth/mfa/enroll/confirm"): MFA,
     ("POST", "/auth/mfa/recovery-codes"): MFA,
     ("POST", "/auth/mfa/disable"): MFA,
+    # A question without an account, on the one collection an Engineer opened
+    # (#1109). The only public route that answers questions; it answers 404
+    # unless docker-compose.anonymous-qa.yml turned it on.
+    ("POST", "/anonymous-qa/query"): PUBLIC,
     # What the Q&A page needs (Q4).
     ("GET", "/collections"): END_USER,
     ("POST", "/query"): END_USER,
@@ -88,6 +92,9 @@ ACCESS: dict[tuple[str, str], str] = {
     # Who may use a collection (#606): Engineers, in a browser session only.
     ("GET", "/collections/{name}/access"): ENGINEER,
     ("PUT", "/collections/{name}/access"): ENGINEER,
+    # Anonymous questions (#1109): which one collection, if any, is open to them.
+    ("GET", "/anonymous-qa/settings"): ENGINEER,
+    ("PUT", "/anonymous-qa/settings"): ENGINEER,
     ("POST", "/tune/rechunk"): ENGINEER,
     ("POST", "/tune/reembed"): ENGINEER,
     ("POST", "/tune/reindex"): ENGINEER,
@@ -136,11 +143,13 @@ ACCESS: dict[tuple[str, str], str] = {
 # read who did what, or question text when that is recorded. And two-step
 # verification (#607): service keys are unchanged and have no second factor.
 # And per-collection access (#606), and groups (#784), so a leaked key can't
-# open a collection to another principal.
+# open a collection to another principal. And the anonymous Q&A setting
+# (#1109), so a leaked key can't open a collection to everyone.
 HUMAN_ONLY = frozenset(path for _, path in ACCESS
                        if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa",
                                            "/auth/groups"))) | {
-    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access"}
+    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access",
+    "/anonymous-qa/settings"}
 
 
 # GET routes that change state (#794): a full download of a package exported

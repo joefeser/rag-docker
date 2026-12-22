@@ -14,6 +14,7 @@ from services import collection_writes, collection_recovery
 from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
 from services import answer_config
+from services import anonymous_qa
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -190,6 +191,11 @@ def _delete_collection_sync(name: str) -> int:
         answer_config.delete(canonical_name)
     except (OSError, answer_config.InvalidAnswerSettings):
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
+    # A deleted collection is no longer open to anonymous questions (#1109).
+    try:
+        anonymous_qa.forget(canonical_name)
+    except OSError:
+        log.exception("Could not remove the anonymous Q&A setting of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
     # surfaced nowhere in the UI, so a leak here would be invisible.
