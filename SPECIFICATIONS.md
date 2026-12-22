@@ -612,7 +612,8 @@ from restricted, or the access store unreadable, the same 404; the trimmed quest
 `SERVICE_UNAVAILABLE`; the collection missing or Weaviate unreadable, the same 404; then §3.1.4's query with the
 collection's saved retrieval settings, the `end_user` format and citations only with `show_sources`. A pipeline failure
 is that 503; no refusal names the collection or the cause. Success: `{"answer", "reference_text", "citations"}`
-(`citations` null unless `show_sources`). Metrics are recorded as for `POST /query`.
+(`citations` null unless `show_sources`; each one only `source_file`, `chunk_index`, `score` and `excerpt`, never where
+it comes from: no date, page, times, link or transcript flag from #1108). Metrics are recorded as for `POST /query`.
 
 **Limits.** Under one lock, in order: questions admitted from this address (`X-Real-IP`, set by the proxy; else the
 connection's address) in the last 60 s (429 `ADDRESS_RATE_LIMITED`), from all addresses (429 `RATE_LIMITED`), both with

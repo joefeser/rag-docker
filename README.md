@@ -1056,8 +1056,9 @@ API's `/docs` page works), send `PUT /api/anonymous-qa/settings`:
 ask. The collection must exist, must be one every account may use (its
 **Access** is open), and can't be a staging or recovery copy. Opening another
 collection replaces it: only one is open at a time. `show_sources: true` adds
-the sources (file name, chunk number, score, a short excerpt) to each answer;
-by default there are none. `GET /api/anonymous-qa/settings` shows what is open,
+the sources (file name, chunk number, score, a short excerpt) to each answer,
+and nothing else about them: no date, page, time or link. By default there are
+none. `GET /api/anonymous-qa/settings` shows what is open,
 its state (`open`, `closed` or `unavailable`), the limits and today's count.
 Each change is in the audit log as `anonymous-qa.settings`. An API key can't
 make it: only an Engineer's browser session.

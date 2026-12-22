@@ -3270,10 +3270,21 @@ class AnonymousQuestion(BaseModel):
     question: str
 
 
+class AnonymousCitation(BaseModel):
+    """A source shown to a visitor without an account: its file, place and
+    excerpt only. Where it comes from (#1108: dates, page, times, link,
+    transcript) stays out (maintainer decision, 2026-12-22)."""
+    model_config = ConfigDict(extra="ignore")
+    source_file: str
+    chunk_index: int
+    score: Optional[float]
+    excerpt: str
+
+
 class AnonymousAnswer(BaseModel):
     answer: str
     reference_text: Optional[str] = None
-    citations: Optional[list[Citation]] = None
+    citations: Optional[list[AnonymousCitation]] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────

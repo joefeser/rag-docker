@@ -467,6 +467,17 @@ class PipelineTests(RouteTestCase):
         self.assertEqual(answer.json()["citations"], RESULT["citations"])
         self.assertIs(self.pipeline.await_args.kwargs["include_citations"], True)
 
+    def test_sources_leave_out_where_they_come_from(self):
+        # Visitors see file, chunk, score and excerpt only, never #1108's origin fields.
+        self.opened(show_sources=True)
+        origin = {"source_date": "2024-05-01", "added_at": "2024-05-02T00:00:00Z", "page": 4,
+                  "start_seconds": 1.5, "end_seconds": 9.0, "link": "https://example.com/lease.pdf#page=4",
+                  "transcript": True}
+        self.pipeline.return_value = {**RESULT, "citations": [{**RESULT["citations"][0], **origin}]}
+        citations = self.ask().json()["citations"]
+        self.assertEqual(citations, RESULT["citations"])
+        self.assertEqual(set(citations[0]), {"source_file", "chunk_index", "score", "excerpt"})
+
     def test_a_reference_reply_is_not_counted_in_the_metrics(self):
         self.opened()
         self.pipeline.return_value = {**RESULT, "answer": "Ref.", "reference_text": "Ref."}
