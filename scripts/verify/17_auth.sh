@@ -82,6 +82,10 @@ section "Per-collection access (#606)"
 stack collection-access
 check "a new collection is restricted to its creator: hidden from and refused to others until granted; a key can't change access; audited" $?
 
+section "Anonymous questions (#1109)"
+stack anonymous-qa-off
+check "off by default: a question without a session answers 404, not 401; nginx's 64k body limit; nothing opens" $?
+
 section "Request protection and login throttling (H4)"
 stack control-path
 check "a path ending in %0A is refused before its body is read, not routed past the check" $?
