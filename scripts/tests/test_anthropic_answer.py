@@ -158,6 +158,7 @@ asyncio.run(run())
         logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
         self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
         self.assertIn("leave this host", logged)
+        self.assertIn("(with their source file names, in the engineer format)", logged)  # #1167
         self.assertNotIn(KEY, logged)
 
     def test_the_local_mode_says_nothing_about_it(self):
@@ -690,6 +691,18 @@ class OverlayTests(unittest.TestCase):
         base = (ROOT / "docker-compose.yml").read_text()
         self.assertNotIn("ANTHROPIC", base)
         self.assertNotIn("ANSWER_LLM_PROVIDER", base)
+
+    def test_the_implementation_copies_match(self):
+        # IMPLEMENTATION.md's copies of the hosted-answer files (#1167); api/main.py and
+        # api/config.py are checked by test_auth.py.
+        document = (ROOT / "IMPLEMENTATION.md").read_text()
+        for name in ("api/services/anthropic_client.py", "scripts/verify/anthropic_config.py",
+                     "scripts/tests/test_anthropic_answer.py"):
+            with self.subTest(name=name):
+                header = "### " + name + "\n\n```"
+                start = document.index("\n", document.index(header) + len(header)) + 1
+                end = document.index("\n```\n", start)
+                self.assertEqual(document[start:end], (ROOT / name).read_text().rstrip("\n"))
 
 
 if __name__ == "__main__":
