@@ -856,6 +856,23 @@ class RebuildTests(AnswerCase):
         self.assertFalse(answer_config.exists(copy))
         self.assertEqual(answer_config.load("Corpus")["rules"], "second")
 
+    def test_a_copy_whose_settings_cant_be_looked_up_is_kept_for_the_next_sweep(self):
+        # #1158: delete() raises on a failed lookup, so a cleanup stops before its
+        # ownership record goes, and a later sweep finishes it.
+        self.put("Corpus", rules="own")
+        record = collection_recovery.begin("Corpus", "tune", self.weaviate)
+        copy = record["staging"]
+        self.cols.create(copy)
+        with self.failed_lookup(copy), self.assertLogs("services.answer_config", "WARNING"):
+            with self.assertRaises(answer_config.InvalidAnswerSettings):
+                collection_recovery.discard(record, self.weaviate)
+        self.assertTrue(answer_config.exists(copy))
+        self.assertEqual(len(list(collection_recovery._root().glob("*.json"))), 1)
+        self.assertEqual(collection_recovery.sweep(self.weaviate), [copy])
+        self.assertFalse(answer_config.exists(copy))
+        self.assertFalse(list(collection_recovery._root().glob("*.json")))
+        self.assertEqual(answer_config.load("Corpus")["rules"], "own")
+
     def test_a_failed_rebuild_keeps_the_set_on_both(self):
         saved = self.put("Corpus", rules="own")
         self.cols.create_failure = True
