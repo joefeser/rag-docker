@@ -29,11 +29,15 @@ anonymous questions to one collection (#1109).
 
 - **Hosted answers send data out, only if you turn them on.** With
   `docker-compose.anthropic.yml` (#1105), each question, the passages
-  retrieved for it, the collection's answer instructions (#1106) and the names
-  of the exact references shown (#1107, never their text) are sent to
-  the Anthropic API over HTTPS, always to `api.anthropic.com`, and are then under Anthropic's terms. The API key is read
-  from a file at start, kept in memory, and never written to a log, the audit
-  log, telemetry, a backup, a package or a response. Anyone who can run Docker
+  retrieved for it (with their source file names, in the engineer format),
+  the collection's answer instructions (#1106) and the names of the exact
+  references shown (#1107, never their text) are sent to the Anthropic API
+  over HTTPS, always to `api.anthropic.com`, and are then under Anthropic's
+  terms. They go through a proxy only when the api container's environment
+  names one (`HTTPS_PROXY` or `ALL_PROXY`; `NO_PROXY` applies), and the TLS
+  connection still ends at `api.anthropic.com`. The API key is read from a
+  file at start, kept in memory, and never written to a log, the audit log,
+  telemetry, a backup, a package or a response. Anyone who can run Docker
   commands on the host, or read the key file, can read the key. It is off by
   default.
 - **Anonymous questions reach one collection, only if you turn them on.**

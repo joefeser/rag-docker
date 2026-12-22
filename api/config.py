@@ -47,9 +47,10 @@ class Settings(BaseSettings):
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
     # format), the collection's answer instructions and the names of the
-    # references shown (#1107) leave this host. The three settings below are used, and
-    # checked, only then. The key comes from exactly one of the last two and is
-    # read once, at start; code reads `hosted_answers` below, never the provider.
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
     answer_llm_provider: str = "ollama"
     anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
     anthropic_api_key: SecretStr = SecretStr("")

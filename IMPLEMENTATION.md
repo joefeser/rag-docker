@@ -1607,9 +1607,10 @@ class Settings(BaseSettings):
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
     # format), the collection's answer instructions and the names of the
-    # references shown (#1107) leave this host. The three settings below are used, and
-    # checked, only then. The key comes from exactly one of the last two and is
-    # read once, at start; code reads `hosted_answers` below, never the provider.
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
     answer_llm_provider: str = "ollama"
     anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
     anthropic_api_key: SecretStr = SecretStr("")
@@ -7713,8 +7714,9 @@ async def check_health(with_version: bool = True) -> dict:
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
 (its rewrite and its answer). Each question, the passages retrieved for it
 (with their source file names in the engineer format), the collection's
-answer instructions (#1106) and the names of the references shown (#1107, never
-their text) leave this host; embeddings and every other model call stay with Ollama.
+answer instructions (#1106) and the names of the references shown (#1107,
+never their text) leave this host; embeddings and every other model call stay
+with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.
@@ -7735,6 +7737,9 @@ _log = logging.getLogger(__name__)
 BASE_URL = "https://api.anthropic.com"
 # The model's thinking counts towards it, so it is far above an answer's length.
 MAX_TOKENS = 16000
+# A retry after an attempt that timed out has under 20 s of CALL_SECONDS left, and
+# sends the passages again. The attempt limit stays, as a shorter one would cut
+# long answers.
 ATTEMPT_SECONDS = 120.0
 CONNECT_SECONDS = 5.0
 MAX_RETRIES = 2
@@ -7774,6 +7779,9 @@ def _sdk():
 
 def _http_client(sdk):
     # The SDK's own client follows redirects, which could carry the key to another host.
+    # The proxy variables of the api container's environment (HTTPS_PROXY, ALL_PROXY,
+    # NO_PROXY) apply, on purpose, for sites that reach the internet only through a
+    # proxy; through one, the TLS connection still ends at api.anthropic.com.
     return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
 
 
@@ -7787,6 +7795,9 @@ async def _send(sdk, system: str, user: str):
         # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
         open_telemetry={"traces": False, "propagation": False},
     ) as client:
+        # The SDK adds ANTHROPIC_CUSTOM_HEADERS from the environment after its own headers, so it could
+        # replace the key's header or add one of its own: none is sent.
+        client._custom_headers = {}
         return await client.messages.create(
             model=settings.anthropic_model,
             max_tokens=MAX_TOKENS,
@@ -28607,8 +28618,9 @@ async def lifespan(app: FastAPI):
         if settings.hosted_answers:
             # A warning, so the default log level shows it (#1105).
             log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
-                        "retrieved for it, the collection's answer instructions and the names of the "
-                        "exact references shown leave this host.",
+                        "retrieved for it (with their source file names, in the engineer format), the "
+                        "collection's answer instructions and the names of the exact references shown "
+                        "leave this host.",
                         settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
@@ -43173,7 +43185,7 @@ PROJECT = "rag-anthropic-config"
 KEY_FILE = "/nonexistent/anthropic_api_key"
 OVERLAY = "docker-compose.anthropic.yml"
 MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
-         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml")
+         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml", "docker-compose.telemetry.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
             "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
 
@@ -84553,7 +84565,9 @@ asyncio.run(run())
         """What the API logs while it starts, in a process of its own."""
         with tempfile.TemporaryDirectory() as folder:
             env = {k: v for k, v in os.environ.items() if k not in NAMES}
-            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources",
+                       AUDIT_DIR=f"{folder}/audit", PREPARATION_DIR=f"{folder}/preparation",
+                       OLLAMA_MODELS_DIR=f"{folder}/ollama-models", AUTH_DIR=f"{folder}/auth", **extra)
             result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
                                     text=True, timeout=120, cwd=API_DIR, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -84564,6 +84578,7 @@ asyncio.run(run())
         logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
         self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
         self.assertIn("leave this host", logged)
+        self.assertIn("(with their source file names, in the engineer format)", logged)  # #1167
         self.assertNotIn(KEY, logged)
 
     def test_the_local_mode_says_nothing_about_it(self):
@@ -84677,11 +84692,18 @@ class RequestTests(unittest.TestCase):
             "messages": [{"role": "user", "content": QUESTION}]})
 
     def test_the_environment_cannot_redirect_it(self):
-        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
-                                     "ANTHROPIC_AUTH_TOKEN": "other"}), hosted() as calls:
+        with hosted() as plain:
             ask()
-        self.assertEqual(calls.requests[0].url.host, "api.anthropic.com")
-        self.assertEqual(calls.requests[0].headers["authorization"], f"Bearer {KEY}")
+        planted = "authorization: Bearer other\nanthropic-version: 1999-01-01\nx-planted: yes"
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other", "ANTHROPIC_CUSTOM_HEADERS": planted}), \
+                hosted() as calls:
+            ask()
+        (request,) = calls.requests
+        self.assertEqual(request.url.host, "api.anthropic.com")
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")
+        self.assertEqual(request.headers["anthropic-version"], plain.requests[0].headers["anthropic-version"])
+        self.assertNotIn("x-planted", request.headers)
 
     def test_a_redirect_is_not_followed(self):
         with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:
@@ -85089,6 +85111,18 @@ class OverlayTests(unittest.TestCase):
         base = (ROOT / "docker-compose.yml").read_text()
         self.assertNotIn("ANTHROPIC", base)
         self.assertNotIn("ANSWER_LLM_PROVIDER", base)
+
+    def test_the_implementation_copies_match(self):
+        # IMPLEMENTATION.md's copies of the hosted-answer files (#1167); api/main.py and
+        # api/config.py are checked by test_auth.py.
+        document = (ROOT / "IMPLEMENTATION.md").read_text()
+        for name in ("api/services/anthropic_client.py", "scripts/verify/anthropic_config.py",
+                     "scripts/tests/test_anthropic_answer.py"):
+            with self.subTest(name=name):
+                header = "### " + name + "\n\n```"
+                start = document.index("\n", document.index(header) + len(header)) + 1
+                end = document.index("\n```\n", start)
+                self.assertEqual(document[start:end], (ROOT / name).read_text().rstrip("\n"))
 
 
 if __name__ == "__main__":
