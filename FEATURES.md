@@ -96,11 +96,14 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
 - **Upload and ingest:** `POST /api/ingest/upload` (multipart) starts a job (`202`); progress and a
   time estimate from `GET /api/ingest/job/{job_id}`; the caller's jobs from `GET /api/ingest/jobs`.
   Where: `api/routers/ingest.py`, `api/services/ingest_pipeline.py`, `api/services/ingest_estimate.py`.
-- **File types:** `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, plus `.jsonl.gz`, and
+- **File types:** `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, `.srt`, `.vtt`, plus `.jsonl.gz`, and
   ZIP archives of these (a `.json.gz` only inside a ZIP). Other files are listed as skipped.
   Parsing uses Unstructured (`partition_pdf`, `partition_docx`, `partition_text`, `partition_md`,
-  `partition_csv`); JSON and JSONL use the project's own readers.
-  Where: `api/services/ingest_pipeline.py` (`SUPPORTED_EXTENSIONS`).
+  `partition_csv`); JSON, JSONL and subtitles use the project's own readers.
+  Where: `api/services/ingest_pipeline.py` (`SUPPORTED_EXTENSIONS`), `api/services/subtitles.py`.
+- **Web addresses and dates:** a `rag-metadata.json` uploaded with the documents gives them their
+  public URL and date for citations. Ingest adds the date of each document's latest upload, which
+  re-chunks, backups and packages keep. Where: `api/services/origins.py`.
 - **Scanned PDFs:** an image-only PDF is read by OCR (Tesseract and Poppler are in the API image;
   `partition_pdf` runs with Unstructured's default strategy). Where: `api/Dockerfile`,
   `api/services/ingest_pipeline.py`; tested by `scripts/tests/test_scanned_pdf_ocr.py`.
@@ -167,7 +170,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   question from the numbered chunks only. The `engineer` format adds source file and chunk number
   to the context and asks for a confidence level. Where: `api/services/rag_pipeline.py`.
 - **Citations:** source file, chunk index, a score (higher is better in every mode) and the first
-  200 characters of the chunk. Where: `api/services/rag_pipeline.py`, `api/services/weaviate_client.py`.
+  200 characters of the chunk. When known, also the document's date (or else the date it was
+  added), the PDF page or the subtitle times, and a link that opens there. Where: `api/services/rag_pipeline.py`,
+  `api/services/weaviate_client.py`, `api/services/positions.py`, `api/services/origins.py`.
 - **Saved retrieval settings per collection:** `GET /api/retrieval/config/{collection}`,
   `POST /api/retrieval/config`. Where: `api/routers/retrieval_config.py`,
   `api/services/retrieval_config.py`.

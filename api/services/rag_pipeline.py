@@ -1,7 +1,9 @@
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
@@ -9,6 +11,7 @@ from config import settings
 from models.schemas import QueryRequest
 from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -124,6 +127,37 @@ def _answer_system(base: str, config: dict | None) -> str:
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
 
 
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
 def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
     """The text of the references in `question`, from the source `name` (#1107)."""
     return reference_lookup.look_up(question, reference_source.load(name))
@@ -206,6 +240,7 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]
