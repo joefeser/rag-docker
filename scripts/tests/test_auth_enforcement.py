@@ -60,6 +60,8 @@ PROTECTED = (
     ("GET", "/auth/mfa"), ("POST", "/auth/mfa/enroll"), ("POST", "/auth/mfa/enroll/confirm"),
     ("POST", "/auth/mfa/recovery-codes"), ("POST", "/auth/mfa/disable"), ("POST", "/auth/mfa/policy"),
     ("POST", "/auth/users/nobody/reset-mfa"),
+    # The anonymous Q&A setting (#1109); its question route is public.
+    ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
 )
 
 

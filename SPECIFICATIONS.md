@@ -243,6 +243,7 @@ without `Host` has an empty host and gets 421 too (HTTP/1.1 without `Host` keeps
 | `/api/goldstandard/regenerate` (exact) | `http://api:8000/goldstandard/regenerate` | The same headers as `/api/`. Read timeout 1860 s, longer than the API's 1800 s regeneration deadline (§3.1.5), so the API's own answer, its 504 `PAIR_GENERATION_TIMEOUT` included, reaches the client |
 | `/api/auth/login` (exact) | `http://api:8000/auth/login` | The same headers as `/api/`. Rate-limited per client address, together with `/api/auth/login/mfa`: 10 a minute with a burst of 5 (zone `login`, defined in `nginx.conf` and `nginx.lan.conf`). Over it nginx itself answers `429 LOGIN_RATE_LIMITED` in the API's error envelope, and the API never sees the attempt. Request body at most 16k (a larger one is refused `413` by nginx), buffered as nginx does by default. Read timeout 300 s, connect timeout 10 s |
 | `/api/auth/login/mfa` (exact) | `http://api:8000/auth/login/mfa` | As `/api/auth/login`: the same headers, the same shared rate limit, the 16k body limit and the same timeouts |
+| `/api/anonymous-qa/query` (exact) | `http://api:8000/anonymous-qa/query` | Anonymous questions (§2.9, #1109). The same headers as `/api/`. `access_log off`, so client addresses aren't written for it, and a 64k body limit. Read timeout 300 s, connect 10 s |
 | `/api/` | `http://api:8000/` | Strip `/api` prefix. Forwards the browser's `Host` with its port (`$http_host`), which the API compares with `Origin` (§3.1.8), and the client address as `X-Real-IP`. Request body at most 512 MB, for the whole request (every file of a multi-file upload together), and streamed to the API rather than buffered to nginx's disk first (`proxy_request_buffering off`). Read timeout 300 s, connect timeout 10 s |
 | `/` | `http://ui:3000/` | SPA fallback to `index.html` |
 
@@ -390,8 +391,8 @@ other refusal of a session or a key (§3.1.8), so a caller refused today is refu
 reads the body. The refusal carries its principal, so it is audited as the route's action, result `refused`.
 
 **Kept** (`QUERY_ONLY_KEPT`): every other route that changes state, that is the `/auth` routes, `POST /query`,
-`POST /export`, `GET /packages/{filename}` (and its delete of a package exported here, #677) and `PUT
-/collections/{name}/access`, plus every read. A host test fails when a state-changing route is in neither set.
+`POST /export`, `GET /packages/{filename}` (and its delete of a package exported here, #677), `PUT
+/collections/{name}/access`, `PUT /anonymous-qa/settings` and `POST /anonymous-qa/query` (#1109), plus every read. A host test fails when a state-changing route is in neither set.
 
 **The flag.** Every `AuthUser` answer (`POST /auth/login`, `POST /auth/login/mfa`, `GET /auth/me`, `POST
 /auth/password`) carries `query_only`. `GET /auth/status` and `GET /health` don't. The UI (§7.2) hides the Import,
@@ -577,6 +578,58 @@ unless it is also the build model.
 503 of §3.1.4.
 
 **Verify.** `scripts/tests/test_anthropic_answer.py`, the API mocked, in suite 07 (§10.13). No test calls Anthropic.
+
+### 2.9 Anonymous Questions to One Collection (#1109)
+
+Anyone who can reach the instance may ask questions of one collection without an account. It is opt-in in two steps:
+the operator adds `docker-compose.anonymous-qa.yml` (with any of the other mode files), and an AI Engineer opens one
+collection. Without the overlay every route answers as before, and the question route answers 404. Office network only:
+documentation must say so wherever it offers the option. README "Anonymous questions (one collection)" is the guide.
+
+**File:** `docker-compose.anonymous-qa.yml`. Over the base file (which sets `RAG_ANONYMOUS_QA: "false"`) only `api`'s
+environment changes: `RAG_ANONYMOUS_QA: "true"` and the five limits below, each `${NAME:-default}`.
+
+**Settings (§8).** `RAG_ANONYMOUS_QA` exactly `true` or `false`. `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` 5 (1-1000),
+`ANONYMOUS_QA_PER_MINUTE` 20 (1-10000), `ANONYMOUS_QA_PER_DAY` 500 (0-1000000, 0 = no daily cap),
+`ANONYMOUS_QA_MAX_RUNNING` 2 (1-32), `ANONYMOUS_QA_MAX_QUESTION_CHARS` 1000 (1-4000). A value outside its range stops the
+API. With `RAG_ANONYMOUS_QA=true` and `ANSWER_LLM_PROVIDER=anthropic` (§2.8), `ANONYMOUS_QA_PER_DAY=0` stops it: each
+question may be billed.
+
+**The setting.** `GET` and `PUT /anonymous-qa/settings`, AI Engineer, browser session only (§3.1.8). The `PUT` body is
+`{"collection": <name> | null, "show_sources": false, "confirm_public": false}`, unknown fields refused. `null` closes,
+with the feature on or off. Opening is refused, in this order: the feature off (409 `ANONYMOUS_QA_OFF`), `confirm_public`
+not true (400 `CONFIRMATION_REQUIRED`), a staging or recovery copy (409 `COLLECTION_NOT_OPENABLE`), Weaviate unreadable
+(503) or the collection missing (404 `COLLECTION_NOT_FOUND`), the collection restricted (#606, 409
+`COLLECTION_RESTRICTED`). Otherwise it replaces any open collection. Both answer `{"enabled", "collection",
+"show_sources", "state": "closed" | "open" | "unavailable", "limits", "today": {"day", "questions"}}`. The setting is
+`<upload_dir>/anonymous_qa/settings.json`, written atomically; a file that can't be used opens nothing and is logged
+once until it changes. Deleting the collection (`weaviate_client._delete_collection_sync`) or restricting it
+(`PUT /collections/{name}/access`, audited with `anonymous_qa_closed`) removes it. Exports, imports, rebuilds and
+recovery never copy the folder.
+
+**The question.** `POST /anonymous-qa/query`, public, body `{"question": str}` only. In order: the feature off, nothing
+open or the setting unusable, 404 `NOT_FOUND`; a browser request from another site (an `Origin` not this host, or
+`Sec-Fetch-Site` other than `same-origin` or `none`), 403 `CROSS_ORIGIN_REFUSED`; the collection or the copy it was made
+from restricted, or the access store unreadable, the same 404; the trimmed question empty or too long, 422
+`QUESTION_EMPTY` or `QUESTION_TOO_LONG` (`detail.max_chars`); a limit, 429 (below); the usage file unusable, 503
+`SERVICE_UNAVAILABLE`; the collection missing or Weaviate unreadable, the same 404; then §3.1.4's query with the
+collection's saved retrieval settings, the `end_user` format and citations only with `show_sources`. A pipeline failure
+is that 503; no refusal names the collection or the cause. Success: `{"answer", "reference_text", "citations"}`
+(`citations` null unless `show_sources`; each one only `source_file`, `chunk_index`, `score` and `excerpt`, never where
+it comes from: no date, page, times, link or transcript flag from #1108). Metrics are recorded as for `POST /query`.
+
+**Limits.** Under one lock, in order: questions admitted from this address (`X-Real-IP`, set by the proxy; else the
+connection's address) in the last 60 s (429 `ADDRESS_RATE_LIMITED`), from all addresses (429 `RATE_LIMITED`), both with
+`Retry-After` until the oldest leaves its window; today's (UTC) count (429 `DAILY_LIMIT_REACHED`, `Retry-After` to the
+next midnight); questions running (429 `TOO_MANY_RUNNING`, `Retry-After: 5`). An admitted question is counted in
+`<upload_dir>/anonymous_qa/usage.json` before any model call and holds a running place until it is answered; a refused
+one counts toward nothing. The windows and running count are in memory (one API process); an address is dropped once
+its minute is over.
+
+**Privacy.** The question route isn't audited (not even with `AUDIT_LOG_QUESTIONS`), and nothing logs or stores a
+question, an answer or an address. The proxy's location (§2.2) has `access_log off` and a 64k body limit.
+
+**Verify.** `scripts/tests/test_anonymous_qa.py`, in suite 17 (§10).
 
 ---
 
@@ -2016,12 +2069,12 @@ one may. The role of a request is the one stored for its user at that moment, ne
 
 | Needs | Routes |
 |---|---|
-| nothing | `GET /health`, `GET /auth/status`, `POST /auth/login`, `POST /auth/login/mfa` |
+| nothing | `GET /health`, `GET /auth/status`, `POST /auth/login`, `POST /auth/login/mfa`; `POST /anonymous-qa/query` (#1109, answered only when turned on, §2.9) |
 | any session (also one with a password change due) | `GET /auth/me`, `POST /auth/logout`, `POST /auth/password` |
 | any session, after a due password change (also one with a two-step set-up due) | `GET /auth/mfa`, `POST /auth/mfa/enroll`, `POST /auth/mfa/enroll/confirm`, `POST /auth/mfa/recovery-codes`, `POST /auth/mfa/disable` |
 | `end_user` | `GET /collections`, `POST /query`, `GET /retrieval/config/{collection}` |
 | `developer` | `GET /health/details`; `POST /collections`; `POST /ingest/upload`, `GET /ingest/job/{job_id}`, `GET /ingest/jobs`, `GET /ingest/config/{collection}`, `POST /ingest/config`; `POST /retrieval/config`; `GET /answer/config/{collection}`, `POST /answer/config`; `POST /goldstandard/generate`, `GET /goldstandard/session/{session_id}`, `GET /goldstandard/sessions`, `PATCH /goldstandard/session/{session_id}/pair/{pair_id}`, `POST /goldstandard/regenerate`, `POST /goldstandard/save`, `GET /goldstandard/download/{filename}`; `POST /export`, `GET /export/job/{job_id}`, `GET /export/jobs`, `POST /import`, `GET /import/job/{job_id}`, `GET /import/jobs`, `GET /packages`, `GET /packages/{filename}` (#677), `GET /help/transfer`; `GET /tune/{collection}`; document preparation (§3.1.11): `POST /prepare/upload`, `GET /prepare/documents`, `GET /prepare/documents/{document_id}`, `GET /prepare/documents/{document_id}/raw`, `GET /prepare/documents/{document_id}/prepared`, `DELETE /prepare/documents/{document_id}`, `DELETE /prepare/documents/{document_id}/prepared`, `POST /prepare/jobs`, `GET /prepare/jobs`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`, `POST /prepare/import` |
-| `engineer` | `DELETE /collections/{name}`; per-collection access (#606, browser sessions only): `GET /collections/{name}/access`, `PUT /collections/{name}/access`; `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `GET /tune/job/{job_id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; FastAPI's `GET /docs`, `GET /docs/oauth2-redirect`, `GET /redoc`, `GET /openapi.json`; account administration: `GET /auth/users`, `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `POST /auth/users/{username}/role`, `POST /auth/users/{username}/disable`, `POST /auth/users/{username}/enable`, `POST /auth/users/{username}/reset-mfa`, `POST /auth/mfa/policy`; service principals and keys: `GET /auth/service-principals`, `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `POST /auth/service-principals/{name}/disable`, `POST /auth/service-principals/{name}/enable`, `POST /auth/service-principals/{name}/keys`, `POST /auth/service-principals/{name}/keys/{key_id}/revoke`; groups for collection access (#784, browser sessions only): `GET /auth/groups`, `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`; the audit log (§3.1.9): `GET /audit`, `GET /audit.csv` |
+| `engineer` | `DELETE /collections/{name}`; per-collection access (#606, browser sessions only): `GET /collections/{name}/access`, `PUT /collections/{name}/access`; anonymous questions (#1109, §2.9, browser sessions only): `GET /anonymous-qa/settings`, `PUT /anonymous-qa/settings`; `POST /tune/rechunk`, `POST /tune/reembed`, `POST /tune/reindex`, `GET /tune/job/{job_id}`; `GET /metrics/latency`; `GET /goldstandard/diagnostics`; FastAPI's `GET /docs`, `GET /docs/oauth2-redirect`, `GET /redoc`, `GET /openapi.json`; account administration: `GET /auth/users`, `POST /auth/users`, `POST /auth/users/{username}/reset-password`, `POST /auth/users/{username}/role`, `POST /auth/users/{username}/disable`, `POST /auth/users/{username}/enable`, `POST /auth/users/{username}/reset-mfa`, `POST /auth/mfa/policy`; service principals and keys: `GET /auth/service-principals`, `POST /auth/service-principals`, `POST /auth/service-principals/{name}/role`, `POST /auth/service-principals/{name}/disable`, `POST /auth/service-principals/{name}/enable`, `POST /auth/service-principals/{name}/keys`, `POST /auth/service-principals/{name}/keys/{key_id}/revoke`; groups for collection access (#784, browser sessions only): `GET /auth/groups`, `POST /auth/groups`, `POST /auth/groups/{name}/rename`, `PUT /auth/groups/{name}/members`, `POST /auth/groups/{name}/delete`; the audit log (§3.1.9): `GET /audit`, `GET /audit.csv` |
 
 The matrix is one table in `api/auth/policy.py`. A route without an entry is refused for everyone (`403
 FORBIDDEN`), and a registered check fails when a route lacks an entry or an entry names no route. Jobs and
@@ -2369,8 +2422,8 @@ the `ingest_uploads` volume, which `scripts/backup.sh` backs up (#848).
 
 **Actions.** `auth.login` (success, failure, throttled), `auth.logout`, `auth.password`; `query`;
 `collection.create`, `collection.delete`; per-collection access (#606): `collection.access` (`restricted_before`,
-`restricted_after`, `added`, `removed`), `collection.access.refused` (a refused collection on a route with no action
-of its own); `ingest`, `ingest.config`; `retrieval.config`; `answer.config` (the collection, never the text, #1106); `export`, `import`; export packages (#677):
+`restricted_after`, `added`, `removed`, and `anonymous_qa_closed` when it closed anonymous questions, #1109), `collection.access.refused` (a refused collection on a route with no action
+of its own); `ingest`, `ingest.config`; `retrieval.config`; `answer.config` (the collection, never the text, #1106); `anonymous-qa.settings` (#1109, §2.9: the collection opened or closed, `details.opened`, `show_sources`, `previous`; a question to `POST /anonymous-qa/query` is never recorded); `export`, `import`; export packages (#677):
 `package.download` (each `GET` or `HEAD` of `/packages/{filename}`, a key file's included (#676), `details.file`; `details.completed` for a `GET`,
 `details.head: true` for a `HEAD`) and `package.delete`
 (each deletion of a package, `details.file` and `details.reason` `downloaded`, with the downloading caller as actor,
@@ -2727,7 +2780,7 @@ Standard error codes:
 | `LAST_ENGINEER` | 409 | The change would demote or disable the last enabled engineer |
 | `SELF_RESET_REFUSED` | 409 | An engineer's reset of their own password; they use `POST /auth/password` |
 | `KEY_INVALID` | 401 | An `Authorization` header that isn't one valid `Bearer` key: unknown, malformed, expired, revoked or of a disabled principal |
-| `KEY_NOT_ALLOWED` | 403 | An API key on account, principal, key or group administration, logout, password change or the audit log |
+| `KEY_NOT_ALLOWED` | 403 | An API key on account, principal, key or group administration, logout, password change, the audit log or the anonymous questions setting (#1109) |
 | `PRINCIPAL_EXISTS` | 409 | `POST /auth/service-principals`: a person or principal already has the name |
 | `PRINCIPAL_NOT_FOUND` | 404 | No service principal has the name in the path |
 | `INVALID_GROUP_NAME` | 422 | `POST /auth/groups` or `POST /auth/groups/{name}/rename`: the new name breaks the rule; the message states it |
@@ -4467,6 +4520,7 @@ Query-only mode (#670, §2.6) adds one API container setting:
 | Setting | Default | Accepted values |
 |---|---|---|
 | `RAG_QUERY_ONLY` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.query-only.yml`; then the routes of §2.6 answer `403 QUERY_ONLY` and `python -m loader` loads packages |
+| `RAG_ANONYMOUS_QA` | `false` | Exactly `true` or `false`; anything else fails API startup. `true` through `docker-compose.anonymous-qa.yml`, which also sets the five limits: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` 5 (1-1000), `ANONYMOUS_QA_PER_MINUTE` 20 (1-10000), `ANONYMOUS_QA_PER_DAY` 500 (0-1000000; 0 refused with `ANSWER_LLM_PROVIDER=anthropic`), `ANONYMOUS_QA_MAX_RUNNING` 2 (1-32), `ANONYMOUS_QA_MAX_QUESTION_CHARS` 1000 (1-4000); a value outside its range fails API startup (§2.9, #1109) |
 
 External Ollama mode (#673, §2.7) adds three API container settings:
 
@@ -4518,6 +4572,7 @@ rag-docker/
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670, §2.6)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673, §2.7)
 ├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105, §2.8)
+├── docker-compose.anonymous-qa.yml # Anonymous questions to one collection, opt-in (#1109, §2.9)
 ├── docker-compose.references.yml # Exact references, opt-in (#1107)
 ├── docker-compose.telemetry.yml # Optional local OpenTelemetry Collector, opt-in (#285)
 ├── docker-compose.verify.yml   # The disposable verify project's overlay (scripts/verify/stack.sh)
@@ -4594,6 +4649,7 @@ rag-docker/
 │   │   ├── query.py
 │   │   ├── retrieval_config.py  # Per-collection retrieval settings endpoints
 │   │   ├── answer_config.py     # Per-collection answer settings endpoints (#1106)
+│   │   ├── anonymous_qa.py      # Anonymous questions to one collection (#1109)
 │   │   ├── transfer.py          # /export, /import, /packages
 │   │   ├── tuning.py            # /tune/rechunk, /reembed, /reindex
 │   │   ├── help.py              # /help/transfer, rendered from the templates
@@ -4622,6 +4678,7 @@ rag-docker/
 │   │   ├── sources.py           # Retained original documents (content-addressed)
 │   │   ├── retrieval_config.py  # Per-collection retrieval settings (atomic JSON)
 │   │   ├── answer_config.py     # Per-collection answer settings (atomic JSON, #1106)
+│   │   ├── anonymous_qa.py      # Anonymous Q&A setting, daily count and limits (#1109)
 │   │   ├── reference_source.py  # Reads and checks a reference source file (#1107)
 │   │   ├── reference_lookup.py  # References in a question, and their exact text (#1107)
 │   │   ├── settings_store.py    # Shared serialized settings publication

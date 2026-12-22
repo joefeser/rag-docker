@@ -744,7 +744,9 @@ class ReviewerCoverageTests(AuditTestCase):
             # Groups for collection access (#784).
             "admin.group.create", "admin.group.rename", "admin.group.members", "admin.group.delete",
             # A collection's answer settings (#1106).
-            "answer.config"})
+            "answer.config",
+            # Anonymous questions (#1109): which collection is open to them.
+            "anonymous-qa.settings"})
         # Not recorded (D3): other GETs, job polling, gold-standard generate/edit/regenerate.
         # A preparation job's cancel is an action, not polling (#638).
         for method, path in audit.ACTIONS:
