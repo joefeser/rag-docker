@@ -164,6 +164,13 @@ class ChapterVerseTests(ParserCase):
         self.check(rivers(), {"In 2024 Rivers 4:8 was cited": rv("4:8"), "In 2024 1 Lakes 1:1": ["1 Lakes 1:1"],
                               "2 Rivers 4:8": "2 Rivers 4:8", "12024 Rivers 4:8": "12024 Rivers 4:8"})
         self.check(code(), {"In 2024 Example Code § 5": ["Example Code 5"]})
+        # Only four digits are a year: three or five still make another name.
+        self.check(rivers(), {"In 202 Rivers 4:8": "202 Rivers 4:8", "In 2024, Rivers 4:8": rv("4:8")})
+
+    def test_a_time_after_a_capitalized_word_is_not_found(self):
+        # README: "Room 4:30" or "Water 3:1" reads like a reference to a name the file doesn't have.
+        self.check(rivers(), {"Room 4:30": "Room 4:30", "Water 3:1": "Water 3:1",
+                              "We meet at 4:30": None, "Arsenal won 3:1": None})
 
     def test_what_is_no_reference(self):
         self.check(rivers(), dict.fromkeys((
@@ -441,6 +448,36 @@ class SourceFileTests(SourceCase):
                 self.write(one_book(), f"s{number}")
                 reference_source.load(f"s{number}")
         self.assertEqual([Path(path).name for path in reference_source._cache], ["s1.json", "s2.json"])
+
+    def test_the_size_bound_keeps_what_fits_exactly(self):
+        size = len(json.dumps(one_book()).encode())
+        with patch.object(reference_source, "_MAX_CACHED_BYTES", size * 2):
+            for number in range(3):
+                self.write(one_book(), f"s{number}")
+                reference_source.load(f"s{number}")
+            self.assertEqual([Path(path).name for path in reference_source._cache], ["s1.json", "s2.json"])
+            # A changed file replaces its own entry: its old size isn't counted against it.
+            self.write({**one_book(), "label": "A new label"}, "s2")
+            self.assertEqual(reference_source.load("s2").label, "A new label")
+            self.assertEqual([Path(path).name for path in reference_source._cache], ["s1.json", "s2.json"])
+        # A source larger than the whole bound is still used, and cached alone.
+        with patch.object(reference_source, "_MAX_CACHED_BYTES", size // 2):
+            self.write(one_book(), "big")
+            self.assertEqual(reference_source.load("big").label, LABEL)
+            self.assertEqual([Path(path).name for path in reference_source._cache], ["big.json"])
+
+
+class ImplementationCopyTests(unittest.TestCase):
+    def test_the_implementation_copies_match(self):
+        # IMPLEMENTATION.md's copies of the reference modules (#1107, #1171).
+        document = (REPO / "IMPLEMENTATION.md").read_text()
+        for name in ("api/services/reference_source.py", "api/services/reference_lookup.py"):
+            with self.subTest(name=name):
+                header = "### " + name + "\n\n```"
+                self.assertEqual(document.count(header), 1)
+                start = document.index("\n", document.index(header) + len(header)) + 1
+                end = document.index("\n```\n", start)
+                self.assertEqual(document[start:end], (REPO / name).read_text().rstrip("\n"))
 
 
 class SettingTests(unittest.TestCase):
