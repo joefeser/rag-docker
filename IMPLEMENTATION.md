@@ -2795,8 +2795,8 @@ AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0
 
 
 class SaveAnswerConfigBody(BaseModel):
-    """How one collection's questions are answered. Every setting is optional,
-    and one left out changes nothing."""
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
     # An error about these settings never repeats their text.
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -3118,6 +3118,14 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):
@@ -3779,13 +3787,31 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
+def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
+    """Set or remove the URL, date and added date of one of a digest's names
+    (#1108), in the optional `origins`. Returns whether the entry changed."""
+    origins = entry.get("origins")
+    origins = dict(origins) if isinstance(origins, dict) else {}
+    before = origins.pop(filename, None)
+    if origin:
+        origins[filename] = dict(origin)
+    if origins:
+        entry["origins"] = origins
+    else:
+        entry.pop("origins", None)
+    return before != (origin or None)
+
+
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Returns whether the index changed and the
-    dropped digests, whose blobs are deleted only after the index is saved."""
+    with no names from the index. Its URL and dates go too, keep's included: they
+    are those of its latest upload (#1108). Returns whether the index changed and
+    the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
     orphans: list[str] = []
     for other, entry in list(index["documents"].items()):
+        if _set_origin(entry, filename, None):
+            changed = True
         if other != keep and filename in entry["filenames"]:
             changed = True
             entry["filenames"] = [n for n in entry["filenames"] if n != filename]
@@ -3863,7 +3889,8 @@ def _publish_file(path: Path, source: Path, digest: str) -> None:
 
 @telemetry.traced("rag.retain")
 def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
-          media_type: str | None = None, *, replace: bool = False) -> str:
+          media_type: str | None = None, *, replace: bool = False,
+          origin: dict[str, str] | None = None) -> str:
     """Retain one accepted upload. Returns its sha256.
 
     `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
@@ -3877,6 +3904,10 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     failed final save still leaves the name released: it never keeps claiming
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
+
+    `origin` is the file's {url, date} from the upload's metadata file and its
+    added date (#1108), kept in the index under this filename for a re-chunk.
+    When the digest already has the name, the release is saved with it.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -3913,6 +3944,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
         index = load_index(collection)
         if replace:
             changed, orphans = _release(index, filename, keep=digest)
+            kept = index["documents"].get(digest)
+            if kept and filename in kept["filenames"] and _set_origin(kept, filename, origin):
+                changed = True
             if changed:
                 _save_release(collection, index, filename)
                 _drop_blobs(collection, orphans)
@@ -3940,6 +3974,8 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
             if filename not in entry["filenames"]:
                 entry["filenames"].append(filename)
             entry["last_seen"] = now
+        if origin:
+            _set_origin(index["documents"][digest], filename, origin)
         _save_index(collection, index)
     return digest
 
@@ -4011,6 +4047,218 @@ def remove_interrupted_saves() -> None:
                     leftover.unlink()
                 except OSError:
                     log.exception("Could not remove interrupted source write %s", leftover)
+```
+
+### api/services/origins.py
+
+```python
+"""Where a document came from: its public URL, its own date and the date it was
+added (#1108).
+
+The first two arrive in a `rag-metadata.json` uploaded beside the documents or
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+the added date, the time of the document's latest upload. They are stored with the
+document's chunks and in the retained source index, and shown with a citation,
+where the URL becomes a link to the exact page or second.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from datetime import date, datetime, timezone
+from pathlib import PurePosixPath
+from typing import Any, Iterable
+from urllib.parse import SplitResult, urlsplit, urlunsplit
+
+FILE_NAME = "rag-metadata.json"
+MAX_METADATA_BYTES = 5_000_000
+MAX_URL_CHARACTERS = 2048
+_MAX_NAMED = 10
+
+_DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_ADDED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ADDED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
+          ".opus", ".wav", ".flac"}
+
+
+def is_metadata_file(name: str) -> bool:
+    return PurePosixPath(name).name.lower() == FILE_NAME
+
+
+def check_url(value: Any) -> str:
+    """The URL, when it is one a citation may link to; ValueError with the reason."""
+    if not isinstance(value, str):
+        raise ValueError("the url is not text")
+    if len(value) > MAX_URL_CHARACTERS:
+        raise ValueError(f"the url is over {MAX_URL_CHARACTERS:,} characters")
+    # isprintable() is false for control characters, lone surrogates and every
+    # separator but the plain space.
+    if not value.isprintable() or " " in value or "\\" in value:
+        raise ValueError("the url has a space, a control character or a backslash")
+    try:
+        parts = urlsplit(value)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("the url is not valid") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("the url must start with http:// or https:// and name a host")
+    if "@" in parts.netloc:
+        raise ValueError("the url has a user name or password")
+    return value
+
+
+def check_date(value: Any) -> str:
+    """The date, when it is a real YYYY, YYYY-MM or YYYY-MM-DD; ValueError otherwise."""
+    match = _DATE.fullmatch(value) if isinstance(value, str) else None
+    try:
+        if match is None:
+            raise ValueError
+        date(int(match[1]), int(match[2] or 1), int(match[3] or 1))
+    except ValueError:
+        raise ValueError("the date is not a real date written YYYY, YYYY-MM or YYYY-MM-DD") from None
+    return value
+
+
+def added(moment: datetime) -> str:
+    """An upload's time as it is stored: UTC, in whole seconds."""
+    return moment.astimezone(timezone.utc).strftime(_ADDED_FORMAT)
+
+
+def check_added(value: Any) -> str:
+    """The added date, when it is a real time just as `added` writes it; ValueError otherwise."""
+    if not isinstance(value, str) or not _ADDED.fullmatch(value):
+        raise ValueError("the added date is not written YYYY-MM-DDTHH:MM:SSZ")
+    datetime.strptime(value, _ADDED_FORMAT)
+    return value
+
+
+# What a metadata file may give, then everything that is stored.
+_CHECKS = {"url": check_url, "date": check_date}
+_STORED = {**_CHECKS, "added": check_added}
+_PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
+
+
+def clean(value: Any) -> dict[str, str]:
+    """The valid parts of a stored {url, date, added}. The source index can come from
+    an imported package, so a value that fails is dropped instead of trusted."""
+    kept = {}
+    for key, check in _STORED.items():
+        try:
+            kept[key] = check(value.get(key) if isinstance(value, dict) else None)
+        except ValueError:
+            pass
+    return kept
+
+
+def properties(origin: dict[str, str] | None) -> dict[str, str]:
+    """An origin as the chunk properties that hold it."""
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
+
+
+def _quoted(name: str) -> str:
+    # repr: a name can hold a newline, or a character that can't be encoded.
+    return repr(name if len(name) <= 200 else name[:200] + "...")
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"{_quoted(key)} is in it twice")
+        found[key] = value
+    return found
+
+
+def parse(data: bytes, folder: str = "") -> dict[str, dict[str, str]]:
+    """A metadata file's entries, by the logical name of the file each is for.
+    Names are relative to `folder`, the one the metadata file is in. ValueError
+    names the entry that is wrong."""
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError(f"it is over {MAX_METADATA_BYTES // 1_000_000} MB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("it is not UTF-8 text") from None
+    try:
+        content = json.loads(text, object_pairs_hook=_no_repeats)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"it is not valid JSON ({exc.msg}, line {exc.lineno})") from None
+    except RecursionError:
+        raise ValueError("it is not valid JSON (nested too deeply)") from None
+    if not isinstance(content, dict):
+        raise ValueError("it must be a JSON object of file names")
+
+    found: dict[str, dict[str, str]] = {}
+    for name, value in content.items():
+        path = posixpath.normpath(name) if name else "."
+        if path in (".", "..") or path.startswith(("/", "../")):
+            raise ValueError(f"{_quoted(name)} doesn't name a file in its folder")
+        logical = posixpath.join(folder, path)
+        if logical in found:
+            raise ValueError(f"{_quoted(name)} is in it twice")
+        if not isinstance(value, dict) or not value or not set(value) <= set(_CHECKS):
+            raise ValueError(f'{_quoted(name)} must have "url", "date" or both, and nothing else')
+        try:
+            found[logical] = {key: _CHECKS[key](value[key]) for key in value}
+        except ValueError as exc:
+            raise ValueError(f"{_quoted(name)}: {exc}") from None
+    return found
+
+
+class Collector:
+    """The metadata files of one upload."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, str]] = {}
+        self.size = 0                       # bytes of every metadata file added
+
+    def add(self, data: bytes, folder: str = "") -> None:
+        # One limit for the whole upload, so the entries kept stay bounded however
+        # many folders hold a file. One file over it keeps parse's own reason.
+        self.size += len(data)
+        if len(data) <= MAX_METADATA_BYTES < self.size:
+            raise ValueError(f"this upload's {FILE_NAME} files are over "
+                             f"{MAX_METADATA_BYTES // 1_000_000} MB together")
+        for name, value in parse(data, folder).items():
+            if self.entries.setdefault(name, value) != value:
+                raise ValueError(f"{_quoted(name)} has different values in another {FILE_NAME}")
+
+    def unmatched(self, names: Iterable[str]) -> list[str]:
+        """Lines for the job's `skipped`: entries that name no uploaded document."""
+        missing = sorted(set(self.entries) - set(names))
+        lines = [f"{_quoted(name)} (named in {FILE_NAME}, but not among the uploaded documents)"
+                 for name in missing[:_MAX_NAMED]]
+        if len(missing) > _MAX_NAMED:
+            lines.append(f"{len(missing) - _MAX_NAMED:,} more names in {FILE_NAME} "
+                         "(not among the uploaded documents)")
+        return lines
+
+
+def link(url: Any, page: int | None = None, start: float | None = None) -> str | None:
+    """The stored URL, opened at the page or second where the site supports it."""
+    try:
+        parts = urlsplit(check_url(url))
+    except ValueError:
+        return None
+    if start is not None:
+        host = parts.hostname or ""
+        if any(host == site or host.endswith("." + site) for site in _YOUTUBE):
+            return _youtube(parts, int(start))
+        if PurePosixPath(parts.path).suffix.lower() in _MEDIA and not parts.fragment:
+            return urlunsplit(parts._replace(fragment=f"t={int(start)}"))
+    elif page is not None and not parts.fragment:
+        return urlunsplit(parts._replace(fragment=f"page={page}"))
+    return url
+
+
+def _youtube(parts: SplitResult, seconds: int) -> str:
+    # The other parameters stay exactly as they were written.
+    query = [p for p in parts.query.split("&") if p and p.split("=")[0] not in ("t", "start")]
+    query.append(f"{'start' if parts.path.startswith('/embed/') else 't'}={seconds}")
+    return urlunsplit(parts._replace(query="&".join(query)))
 ```
 
 ### api/services/ingest_config.py
@@ -4301,12 +4549,14 @@ One file per collection, beside ingest_configs and retrieval_configs. Unlike
 theirs, a saved file that can't be used is never read as "nothing saved": the
 collection would then answer without the rules its owner gave it. load() raises
 InvalidAnswerSettings, and the callers refuse the question, the export or the
-re-index until the settings are saved again.
+re-index until the settings are saved again. A file that can't even be looked up
+is treated the same way: only "no such file" means nothing is saved (#1158).
 
 The settings are text their owner wrote, so no log line and no error repeats it.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -4338,7 +4588,8 @@ _FOLDER = "answer_configs"
 
 
 class InvalidAnswerSettings(Exception):
-    """A collection's saved answer settings exist but can't be used.
+    """A collection's saved answer settings exist but can't be used, or can't be
+    looked up.
 
     `problems` names the fields at fault, never their text.
     """
@@ -4406,14 +4657,14 @@ def _read(path: Path, collection: str) -> dict:
 def load(collection: str) -> dict | None:
     """The saved settings, or None when the collection has none.
 
-    Raises InvalidAnswerSettings when a file is there but can't be used.
+    Raises InvalidAnswerSettings when a file is there but can't be used, or when
+    it can't be told whether one is there.
     """
     collection = canonical(collection)
-    path = _path(collection)
-    if not os.path.lexists(path):
+    if not exists(collection):
         return None
     try:
-        return _read(path, collection)
+        return _read(_path(collection), collection)
     except ValueError as exc:
         problems = problems_of(exc)
     log.warning("Invalid answer settings for %r: %s", collection, problems)
@@ -4435,10 +4686,11 @@ def save(config: dict) -> None:
 
 
 def delete(collection: str) -> None:
-    """Remove the collection's settings, if any. An error removing them is raised."""
-    path = _path(collection)
-    if not os.path.lexists(path):
+    """Remove the collection's settings, if any. An error removing them is raised,
+    and InvalidAnswerSettings when it can't be told whether there are any."""
+    if not exists(collection):
         return
+    path = _path(collection)
     path.unlink(missing_ok=True)
     try:
         _sync_folder(path.parent)
@@ -4447,8 +4699,23 @@ def delete(collection: str) -> None:
 
 
 def exists(collection: str) -> bool:
-    """Whether a settings file is there, usable or not."""
-    return os.path.lexists(_path(collection))
+    """Whether a settings file is there, usable or not.
+
+    Raises InvalidAnswerSettings when the lookup fails: os.path.lexists would
+    call that "not there", and the collection would answer without its rules (#1158).
+    """
+    collection = canonical(collection)
+    try:
+        os.lstat(_path(collection))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return False    # no file of this name can exist, so none was saved
+        problems = f"the settings file can't be looked up ({type(exc).__name__})"
+        log.warning("Invalid answer settings for %r: %s", collection, problems)
+        raise InvalidAnswerSettings(collection, problems) from exc
+    return True
 ```
 
 ### api/services/reference_source.py
@@ -6083,7 +6350,7 @@ DISTANCE_MAP = {
     "l2-squared": VectorDistances.L2_SQUARED,
 }
 
-COLLECTION_PROPERTIES = [
+STANDARD_PROPERTIES = [
     Property(name="content", data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
     Property(name="source_file", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
     Property(name="source_type", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
@@ -6093,6 +6360,28 @@ COLLECTION_PROPERTIES = [
     Property(name="chunk_overlap", data_type=DataType.INT, index_filterable=True),
     Property(name="created_at", data_type=DataType.DATE, index_filterable=True),
 ]
+
+# Where a passage comes from, for its citation (#1108). Optional: a value that
+# isn't known is left out. Kept out of embeddings, keyword search and filters.
+CITATION_PROPERTIES = [
+    Property(name="source_url", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # Text, because it can be a year, a year and month, or a full date.
+    Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
+    Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+    Property(name="end_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+]
+CITATION_FIELDS = tuple(p.name for p in CITATION_PROPERTIES)
+
+COLLECTION_PROPERTIES = STANDARD_PROPERTIES + CITATION_PROPERTIES
 
 
 def get_client() -> weaviate.WeaviateClient:
@@ -6219,7 +6508,7 @@ def _delete_collection_sync(name: str) -> int:
     # create or import of the name, so the rest of the delete goes on.
     try:
         answer_config.delete(canonical_name)
-    except OSError:
+    except (OSError, answer_config.InvalidAnswerSettings):
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
@@ -6400,9 +6689,12 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
     # Property names/types and skip/name flags also determine provider input.
     # Refuse unknown module options and custom properties instead of copying
     # old vectors into the fixed schema with different future insert rules.
+    # A collection from before the citation properties may lack them (#1108).
     expected_properties = {p.name: p._to_dict() for p in COLLECTION_PROPERTIES}
     properties = list(getattr(cfg, "properties", None) or [])
-    compatible = compatible and len(properties) == len(expected_properties) and {p.name for p in properties} == set(expected_properties)
+    names = {p.name for p in properties}
+    compatible = (compatible and len(properties) == len(names)
+                  and {p.name for p in STANDARD_PROPERTIES} <= names <= set(expected_properties))
     for prop in properties:
         expected = expected_properties.get(prop.name)
         rules = getattr(prop, "vectorizer_config", None)
@@ -6420,6 +6712,38 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
                          "re-embed with the configured model first")
 
 
+def _add_citation_properties(coll) -> list[str]:
+    """Add the citation properties a standard collection lacks (#1108), and return
+    their names. Only the schema changes: no object is written or re-embedded. A
+    collection without all the standard properties isn't ours and is left alone."""
+    cfg = telemetry.call("weaviate.config", coll.config.get)
+    present = {p.name for p in getattr(cfg, "properties", None) or []}
+    if not {p.name for p in STANDARD_PROPERTIES} <= present:
+        return []
+    missing = [p for p in CITATION_PROPERTIES if p.name not in present]
+    for prop in missing:
+        telemetry.call("weaviate.config", coll.config.add_property, prop)
+    return [p.name for p in missing]
+
+
+@collection_writes.serialized("name")
+def _upgrade_collection_sync(name: str) -> list[str]:
+    return _add_citation_properties(get_client().collections.get(name))
+
+
+def upgrade_collections() -> list[str]:
+    """Give every existing collection the citation properties (#1108); the names
+    of those changed. One that fails is logged and gets them when a passage that
+    needs them is stored."""
+    upgraded = []
+    for name in sorted(telemetry.call("weaviate.list", get_client().collections.list_all, simple=True)):
+        try:
+            if _upgrade_collection_sync(name):
+                upgraded.append(name)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to collection %r", name)
+    return upgraded
+
 
 # Just after a collection is created under a name that was dropped moments
 # earlier, Weaviate can reject writes until the new index is loaded.
@@ -6433,6 +6757,9 @@ _INSERT_RETRY_DELAY = 1.0
 def _insert_chunks_sync(collection_name: str, chunks: list[dict]) -> None:
     client = get_client()
     coll = client.collections.get(collection_name)
+    if any(chunk.get(field) is not None for chunk in chunks for field in CITATION_FIELDS):
+        # Added here too in case the startup upgrade didn't reach this one (#1108).
+        _add_citation_properties(coll)
     for attempt in range(1, _INSERT_ATTEMPTS + 1):
         try:
             # The writer verifies persisted records and removes only UUIDs
@@ -6656,6 +6983,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -6666,16 +7009,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -6695,16 +7032,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -6724,17 +7055,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 
@@ -7209,6 +7534,19 @@ def _get_semantic_model():
     return _semantic_model
 
 
+class Merged(str):
+    """Chunks joined by _enforce_min_chunk_size. Their text can overlap in the
+    file, so each piece's own position is looked up (#1108, positions.locate)."""
+
+    pieces: list[str]
+
+
+def _join(first: str, second: str) -> Merged:
+    joined = Merged(first + " " + second)
+    joined.pieces = [*getattr(first, "pieces", [first]), second]
+    return joined
+
+
 def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
     if not chunks or min_size <= 0:
         return chunks
@@ -7217,7 +7555,7 @@ def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
         # Merge a short chunk into the previous one, unless that would take the
         # previous one over the ceiling: then it stays short rather than long.
         if len(chunk) < min_size and result and len(result[-1]) + 1 + len(chunk) <= MAX_CHUNK_CHARACTERS:
-            result[-1] = result[-1] + " " + chunk
+            result[-1] = _join(result[-1], chunk)
         else:
             result.append(chunk)
     return [c for c in result if c.strip()] or chunks
@@ -7231,6 +7569,10 @@ def _cap_chunk_length(chunks: list[str]) -> list[str]:
     """
     capped: list[str] = []
     for chunk in chunks:
+        if len(chunk) <= MAX_CHUNK_CHARACTERS:
+            if chunk:
+                capped.append(chunk)                # as it is: it may be a Merged
+            continue
         start, end = 0, len(chunk)
         while end - start > MAX_CHUNK_CHARACTERS:
             limit = start + MAX_CHUNK_CHARACTERS
@@ -7511,7 +7853,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from services import chunker
+from services import chunker, positions
 from services.chunker import ChunkLimitError
 
 _BLOCK = 1024 * 1024
@@ -7554,7 +7896,7 @@ class Settings:
 # ── types ────────────────────────────────────────────────────────────────────
 
 def file_type(path: Path) -> str:
-    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`)."""
+    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`, `.srt`, `.vtt`)."""
     from services import ingest_pipeline as ip
     if ip._is_jsonl(path.name):
         return "jsonl"
@@ -7687,11 +8029,17 @@ def _cut_text(text: str, limit: int) -> list[str]:
 
 
 def _new_element(element: Any, text: str) -> Any:
+    """A piece of a cut element, which keeps its page or its time (#1108)."""
+    if hasattr(element, "with_text"):
+        return element.with_text(text)
     try:
-        return type(element)(text=text)
+        piece = type(element)(text=text)
     except Exception:
         from unstructured.documents.elements import Text
-        return Text(text=text)
+        piece = Text(text=text)
+    if hasattr(element, "metadata"):
+        piece.metadata = element.metadata
+    return piece
 
 
 def _csv_row(cells: list[str], dialect: Any) -> str:
@@ -7971,7 +8319,7 @@ def _chunk_units(source: _Source, units: list[Unit]) -> Iterator[list[str]]:
             raise
         yield from _chunk_units(source, pieces)
         return
-    yield chunks
+    yield positions.locate(source.path, chunks, elements, source.settings)
 
 
 # ── a file (S2, S3.1) ────────────────────────────────────────────────────────
@@ -8066,7 +8414,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
             except ChunkLimitError:
                 pass
             else:
-                yield "whole", chunks
+                yield "whole", positions.locate(path, chunks, elements, settings)
                 return
         source.check_header()
         yield from _parts(source, first, pending, units)
@@ -8218,6 +8566,216 @@ def _parts(source: _Source, first: list[Unit], pending: Unit | None,
         if alone or isinstance(exc, StoredTextTooLarge):
             raise
         raise PartError(number + 1, exc) from exc
+```
+
+### api/services/subtitles.py
+
+```python
+"""Subtitle files, .srt and .vtt, read into cues that keep their times (#1108)."""
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+from services import splitter
+
+EXTENSIONS = {".srt", ".vtt"}
+MAX_SUBTITLE_BYTES = 50_000_000
+
+_LINES = re.compile(r"\r\n|\r|\n")
+_SRT_TIME = r"([0-9]{1,5}):([0-5][0-9]):([0-5][0-9])[,.]([0-9]{3})"
+_VTT_TIME = r"(?:([0-9]{1,5}):)?([0-5][0-9]):([0-5][0-9])\.([0-9]{3})"
+# What follows the end time is VTT cue settings, or SRT coordinates: ignored.
+_SRT_CUE = re.compile(rf"\s*{_SRT_TIME}\s*-->\s*{_SRT_TIME}(?:\s.*)?")
+_VTT_CUE = re.compile(rf"\s*{_VTT_TIME}\s*-->\s*{_VTT_TIME}(?:\s.*)?")
+# A time line written wrong, such as `0:01 -> 0:02`, so that it isn't read as text.
+_ALMOST = re.compile(r"\s*[0-9][0-9:.,]*\s*-+>")
+# No `<` or `{` inside, so a long run of them is read once. Tags start with a
+# letter or a slash, or are a VTT time, so `1 < 2` stays.
+_MARKUP = re.compile(r"</?[A-Za-z][^<>]*>|</>|<[0-9:.]+>|\{\\[^{}]*\}")
+_VTT_SKIPPED = re.compile(r"(?:NOTE(?:\s.*)?|STYLE\s*|REGION\s*)")
+
+
+class Cue:
+    """One subtitle, shaped as the chunkers and the splitter use a parsed element."""
+
+    category = "NarrativeText"
+
+    def __init__(self, text: str, start: float, end: float) -> None:
+        self.text, self.start, self.end = text, start, end
+
+    def __str__(self) -> str:
+        return self.text
+
+    def with_text(self, text: str) -> "Cue":
+        """A piece of this cue, when it is cut: the same times."""
+        return Cue(text, self.start, self.end)
+
+
+def _seconds(hours: str | None, minutes: str, seconds: str, millis: str) -> float:
+    return (int(hours or 0) * 3_600_000 + int(minutes) * 60_000
+            + int(seconds) * 1000 + int(millis)) / 1000
+
+
+def _plain(lines: list[str]) -> str:
+    return " ".join(html.unescape(_MARKUP.sub("", " ".join(lines))).split())
+
+
+def parse(path: Path) -> list[Cue]:
+    """The cues with text, in file order. ValueError names the line that is wrong."""
+    if path.stat().st_size > MAX_SUBTITLE_BYTES:
+        raise ValueError(f"is over {MAX_SUBTITLE_BYTES // 1_000_000} MB, the most a subtitle file can be")
+    text = path.read_bytes().decode(splitter.text_encoding(path)).removeprefix("\ufeff")
+    vtt = path.suffix.lower() == ".vtt"
+    cue_line = _VTT_CUE if vtt else _SRT_CUE
+    lines = _LINES.split(text)
+    if vtt and not re.match(r"WEBVTT(?:\s|$)", lines[0]):
+        raise ValueError("is not a WebVTT file: its first line must start with WEBVTT")
+
+    found: list[tuple[float, float, list[str]]] = []
+    current: list[str] | None = None        # the open cue's text lines
+    skipping = False                        # inside a VTT comment, style or region
+    fresh = True                            # at a block's start: a blank line, or its counter, came before
+    previous_counter = False                # the line just read was digits, added to the open SRT cue
+    for number, line in enumerate(lines, 1):
+        if vtt and number == 1:
+            fresh = False
+            continue
+        if not line.strip():
+            fresh, skipping, previous_counter = True, False, False
+            if vtt:
+                current = None
+            continue
+        if skipping:
+            continue
+        if vtt and fresh and current is None and _VTT_SKIPPED.fullmatch(line):
+            skipping = True
+            continue
+        match = cue_line.fullmatch(line) if "-->" in line else None
+        if match:
+            # An SRT counter, right before its time line, was read as the last
+            # line of the cue before it. Digits with a blank line after them are text.
+            if previous_counter:
+                current.pop()
+            start, end = _seconds(*match.groups()[:4]), _seconds(*match.groups()[4:])
+            if end < start:
+                raise ValueError(f"has a subtitle that ends before it starts, at line {number}")
+            current = []
+            found.append((start, end, current))
+            fresh = previous_counter = False
+            continue
+        counter = not vtt and fresh and line.strip().isdecimal()
+        # A time line written wrong counts only where a time line is expected;
+        # inside a cue, `3 -> 4 today` is text.
+        expected = fresh or current is None
+        if not counter and (("-->" in line and (vtt or fresh)) or (expected and _ALMOST.match(line))
+                            or (not vtt and current is None)):
+            raise ValueError(f"has no valid time line where one is expected, at line {number}")
+        if current is not None:
+            current.append(line)
+        previous_counter = not vtt and current is not None and line.strip().isdecimal()
+        fresh = counter
+
+    cues = [Cue(text, start, end) for start, end, kept in found if (text := _plain(kept))]
+    if not cues:
+        raise ValueError("has no subtitles with text")
+    return cues
+```
+
+### api/services/positions.py
+
+```python
+"""The page or the time each chunk of a file comes from (#1108).
+
+The chunkers return text alone. Each chunk is found again in the parsed
+elements, in order, so every strategy, every part of a split file and every
+re-chunk gets positions the same way, and no chunk's text changes.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import accumulate
+from pathlib import Path
+from typing import Any
+
+# How far past the previous chunk the next one is looked for, in compared
+# characters. It is right there unless chunks in between weren't found.
+_AHEAD = 200_000
+_REPEATING = ("overlap", "language")
+
+
+class Located(str):
+    """A chunk with the position properties to store with it."""
+
+    position: dict[str, Any]
+
+
+def of(chunk: str) -> dict[str, Any]:
+    return dict(getattr(chunk, "position", {}))
+
+
+def _compared(text: str) -> str:
+    # Whitespace and full stops are all the chunkers add or remove.
+    return "".join(text.split()).replace(".", "")
+
+
+def _page(first: Any, last: Any) -> dict[str, Any]:
+    page = getattr(getattr(first, "metadata", None), "page_number", None)
+    return {} if page is None else {"page": page}
+
+
+def _time(first: Any, last: Any) -> dict[str, Any]:
+    if last.end < first.start:                  # cues out of order
+        return {"start_seconds": first.start}
+    return {"start_seconds": first.start, "end_seconds": last.end}
+
+
+_POSITIONS = {".pdf": _page, ".srt": _time, ".vtt": _time}
+
+
+def locate(path: Path, chunks: list[str], elements: list[Any] | None, settings: Any) -> list[str]:
+    """The same chunks, each with its position when the file's type has one."""
+    position = _POSITIONS.get(path.suffix.lower())
+    if position is None or not elements:
+        return chunks
+    texts = [_compared(str(element)) for element in elements]
+    text = "".join(texts)
+    starts = [0, *accumulate(len(t) for t in texts)][:-1]
+    # These two repeat up to chunk_overlap characters of the chunk before.
+    overlap = settings.chunk_overlap if settings.strategy in _REPEATING else 0
+    end = 0
+    previous = ""
+
+    def find(piece: str) -> tuple[int, int] | None:
+        nonlocal end, previous
+        needle = _compared(piece)
+        repeated = len(_compared(previous[-overlap:])) if overlap else 0
+        previous = piece
+        if not needle:
+            return None
+        # From where the repeat can start, and never a match that ends before
+        # the previous chunk did.
+        begin = text.find(needle, max(end - repeated, end - len(needle), 0),
+                          end + _AHEAD + len(needle))
+        if begin < 0:
+            return None
+        end = begin + len(needle)
+        return begin, end
+
+    located = []
+    for chunk in chunks:
+        found = [span for piece in getattr(chunk, "pieces", [chunk]) if (span := find(piece))]
+        chunk = Located(chunk)
+        chunk.position = {}
+        if found:
+            # An element with nothing to compare shares its start with the next
+            # one; bisect_right takes the one the character is in.
+            first = elements[bisect_right(starts, found[0][0]) - 1]
+            last = elements[bisect_right(starts, found[-1][1] - 1) - 1]
+            chunk.position = position(first, last)
+        located.append(chunk)
+    return located
 ```
 
 ### api/services/ingest_estimate.py
@@ -8523,7 +9081,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, parts, sources, splitter
+from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -8603,6 +9161,11 @@ def _is_jsonl(name: str) -> bool:
 
 def _skip_reason(name: str) -> str:
     """Why a file is not ingested, for the job's `skipped` list."""
+    # Ingest takes both of these; only document preparation skips them (#1108).
+    if origins.is_metadata_file(name):
+        return "upload it in an import, together with the files it describes"
+    if Path(name.lower()).suffix in subtitles.EXTENSIONS:
+        return "subtitles need no preparation; import the file as it is"
     return f"unsupported type '{Path(name.lower()).suffix or 'none'}'"
 
 
@@ -9145,6 +9708,8 @@ def _parse_file(path: Path) -> tuple[str, list[Any]]:
         elements = partition_csv(filename=str(path))
     elif ext == ".json":
         return _parse_json(path)
+    elif ext in subtitles.EXTENSIONS:
+        elements = subtitles.parse(path)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
 
@@ -9329,6 +9894,7 @@ def _process_job_sync(
     min_chunk_size: int,
     labels: dict[Path, str] | None = None,
     names: dict[Path, str] | None = None,
+    origin_of: dict[Path, dict[str, str]] | None = None,
 ) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
@@ -9356,6 +9922,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -9373,7 +9942,7 @@ def _process_job_sync(
                         source = name if kind == "whole" else parts.part_name(name, part_count)
                         weaviate_chunks = [
                             {
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -9381,6 +9950,8 @@ def _process_job_sync(
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
                                 "created_at": now,
+                                **origins.properties(origin),
+                                **positions.of(c),
                             }
                             for i, c in enumerate(chunks)
                         ]
@@ -9432,6 +10003,7 @@ def _process_job_sync(
                         path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
+                        origin=origin,
                     )
                 except (OSError, ValueError) as exc:
                     # Retention failing must not fail an otherwise good ingest;
@@ -9935,7 +10507,28 @@ def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
         safe_name)
 
 
-def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
+def _accepted(name: str, collector: origins.Collector | None) -> bool:
+    """Whether an uploaded file or ZIP member is a document this upload takes.
+    Subtitles only where a metadata file is too: in an import (#1108)."""
+    suffix = PurePosixPath(name).suffix.lower()
+    return (suffix in SUPPORTED_EXTENSIONS or _is_jsonl_gz(name)
+            or (collector is not None and suffix in subtitles.EXTENSIONS))
+
+
+def _collect(collector: origins.Collector, data: bytes, folder: str, label: str,
+             safe_name: str) -> None:
+    """Read one rag-metadata.json; a wrong one refuses the whole upload (#1108)."""
+    try:
+        collector.add(data, folder)
+    except ValueError as exc:
+        raise _rejected(
+            "METADATA_INVALID",
+            f"'{label}' can't be used: {exc}. Nothing was imported. Correct it and upload again.",
+            safe_name) from exc
+
+
+def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget,
+                 collector: origins.Collector | None = None) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
     Every member is read to its end first, including the ones that will be
@@ -10062,8 +10655,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} (macOS metadata (AppleDouble), not a document)")
                 continue
-            if not (PurePosixPath(logical).suffix.lower() in SUPPORTED_EXTENSIONS
-                    or _is_json_gz(basename) or _is_jsonl_gz(basename)):
+            if origins.is_metadata_file(logical) and collector is not None:
+                with z.open(member) as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                _collect(collector, data, posixpath.dirname(logical),
+                         f"{safe_name}:{member.filename}", safe_name)
+                continue
+            if origins.is_metadata_file(logical) or not (
+                    _accepted(logical, collector) or _is_json_gz(basename)):
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} ({_skip_reason(member.filename)})")
                 continue
@@ -10085,14 +10684,17 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
 
 
 async def stage_uploads(files: list[Any], tmp_dir: Path,
-                        names: list[str] | None = None) -> tuple["_Queue", list[str]]:
+                        names: list[str] | None = None,
+                        collector: origins.Collector | None = None,
+                        ) -> tuple["_Queue", list[str]]:
     """Save an upload's files under tmp_dir and queue every supported one, ZIPs
     validated and expanded (#290, #298, #28): the queue and the skipped list.
     Ingest and document preparation (#638) stage uploads the same way.
 
     `names`, when given, is each file's logical name in place of its file name
-    (#638: a prepared part keeps its folder path). The caller removes tmp_dir
-    when this raises."""
+    (#638: a prepared part keeps its folder path). `collector`, when given,
+    takes the upload's metadata files, and subtitles are queued too (#1108).
+    The caller removes tmp_dir when this raises."""
     # Files the caller sent that this build cannot parse, and inputs replaced by
     # a later one with the same name. Dropping them without a word makes a ZIP
     # of 8 files silently report 6, with nothing saying which two or why.
@@ -10122,10 +10724,18 @@ async def stage_uploads(files: list[Any], tmp_dir: Path,
 
         if safe_name.lower().endswith(".zip"):
             # Off the event loop, like the copy above (#298).
-            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget)
+            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget, collector)
             os.remove(dest)
-        elif (Path(safe_name).suffix.lower() in SUPPORTED_EXTENSIONS
-              or _is_jsonl_gz(safe_name)):
+        elif origins.is_metadata_file(safe_name) and names is None:
+            # Given names are prepared parts, documents whatever they are called.
+            if collector is None:
+                skipped.append(f"{safe_name} ({_skip_reason(safe_name)})")
+            else:
+                with dest.open("rb") as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                await asyncio.to_thread(_collect, collector, data, "", safe_name, safe_name)
+            os.remove(dest)
+        elif _accepted(safe_name, collector):
             # A directly uploaded .json.gz is still skipped (#291 scope).
             queue.add(dest, logical, logical)
         else:
@@ -10177,7 +10787,8 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     # The prefix is how the startup sweep finds a killed job's staging (#377).
     tmp_dir = Path(tempfile.mkdtemp(prefix="ingest-", dir=settings.upload_dir))
     try:
-        queue, skipped = await stage_uploads(files, tmp_dir, names)
+        collector = origins.Collector() if names is None else None
+        queue, skipped = await stage_uploads(files, tmp_dir, names, collector)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -10187,6 +10798,11 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     file_paths = [path for path, _ in queue.entries.values()]
     labels = {path: label for path, label in queue.entries.values()}
     names = {path: logical for logical, (path, _) in queue.entries.items()}
+    origin_of = {}
+    if collector is not None:
+        skipped.extend(collector.unmatched(queue.entries))
+        origin_of = {path: collector.entries[logical] for path, logical in names.items()
+                     if logical in collector.entries}
 
     if not file_paths:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -10277,6 +10893,7 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
         min_chunk_size,
         labels,
         names,
+        origin_of,
     )
     future.add_done_callback(_on_done)
 
@@ -12296,7 +12913,9 @@ async def collection_exists(collection: str) -> bool:
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
@@ -12304,6 +12923,7 @@ from config import settings
 from models.schemas import QueryRequest
 from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -12322,8 +12942,7 @@ SYNTHESIS_END_USER_SYSTEM = (
 
 SYNTHESIS_ENGINEER_SYSTEM = (
     "You are a precise technical assistant. Answer the user's question using only the provided context. "
-    "Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) "
-    "based on how directly the context addresses the question. "
+    "Include relevant technical details. "
     "If the context is insufficient, state this explicitly."
 )
 
@@ -12419,6 +13038,37 @@ def _answer_system(base: str, config: dict | None) -> str:
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
 
 
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
 def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
     """The text of the references in `question`, from the source `name` (#1107)."""
     return reference_lookup.look_up(question, reference_source.load(name))
@@ -12501,6 +13151,7 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]
@@ -13957,7 +14608,14 @@ from services import weaviate_client as wc
 
 _log = logging.getLogger(__name__)
 
-PACKAGE_FORMAT = 1
+# The highest format this version reads. A package is written as 1 unless a chunk
+# has a source_url, source_date, page, start_seconds or end_seconds (#1108), so a
+# version from before them can import it.
+PACKAGE_FORMAT = 2
+# The chunks' added dates by source_file (#1108). A file of their own, which a
+# version from before them ignores, so they don't change the format.
+ADDED_DATES = "added_dates.json"
+ADDED_DATES_MAX_BYTES = 16 * 1024 * 1024
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -14167,9 +14825,12 @@ def read_chunks(collection: str, documents: dict | None = None,
         if isinstance(vector, dict):
             vector = vector.get("default") or next(iter(vector.values()), None)
 
-        props = dict(obj.properties or {})
+        # Every chunk has the eight standard properties; a citation property only
+        # when it is known (#1108).
+        props = {name: value for name, value in (obj.properties or {}).items()
+                 if value is not None or name not in wc.CITATION_FIELDS}
         # source_sha256 is a sibling field, not a stored property: spec §4.5
-        # keeps the eight chunk properties unchanged. Resolve it from retention.
+        # keeps the chunk properties unchanged. Resolve it from retention.
         # A part `<name> (part N)` links to its original `<name>` (#621).
         source_file = props.get("source_file")
         listed = parts.resolve(source_file, by_filename) if isinstance(source_file, str) else None
@@ -14504,15 +15165,24 @@ def build(
         dimensions: int | None = None
         first_props: dict | None = None
         unresolved = 0
+        package_format = 1
+        added_dates: dict[str, str | None] = {}
+        differing: set[str] = set()
 
         def write_chunks(path: Path) -> None:
-            nonlocal chunk_count, dimensions, first_props, unresolved
+            nonlocal chunk_count, dimensions, first_props, unresolved, package_format
             with path.open("w", encoding="utf-8") as fh:
                 for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    added_at = record["properties"].pop("added_at", None)
+                    name = record["properties"].get("source_file")
+                    if isinstance(name, str) and added_dates.setdefault(name, added_at) != added_at:
+                        differing.add(name)
+                    if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
+                        package_format = 2
                     if record["source_sha256"] is None:
                         unresolved += 1
                     fh.write(json.dumps(record, sort_keys=True, default=_json_default))
@@ -14524,6 +15194,17 @@ def build(
         b.add("chunks.jsonl", write_chunks)
         if progress:
             progress(chunk_count)
+
+        # 1b. the added date of each name whose chunks all have the same one
+        dates = {name: added_at for name, added_at in added_dates.items()
+                 if added_at is not None and name not in differing}
+        if differing:
+            warnings.append(f"{len(differing)} document name(s) have chunks with different added "
+                            "dates, or some without one; the package has no added date for them")
+        if dates and b.add_json(ADDED_DATES, dates).stat().st_size > ADDED_DATES_MAX_BYTES:
+            b.discard([ADDED_DATES])
+            warnings.append(f"the added dates are over {ADDED_DATES_MAX_BYTES:,} bytes; "
+                            "the package was built without them")
 
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
@@ -14609,7 +15290,7 @@ def build(
             }
 
         manifest = {
-            "package_format": PACKAGE_FORMAT,
+            "package_format": package_format,
             "created_at": created_at,
             "produced_by": {
                 "platform": "rag-docker",
@@ -17358,6 +18039,7 @@ from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
+from services import origins
 from services import packager
 from services import retrieval_config
 from services import sources
@@ -17992,7 +18674,34 @@ def _create_from_package(name: str, pkg: Path, instance: str | None = None) -> N
     )
 
 
+def _added_dates(pkg: Path, manifest: dict) -> tuple[dict[str, str], str | None]:
+    """The package's valid added dates by source_file (#1108), and a note on what
+    couldn't be used. A bad date never refuses the import: its chunks have none."""
+    name = packager.ADDED_DATES
+    if name not in manifest.get("files", {}):
+        return {}, None
+    path = pkg / name
+    if path.stat().st_size > packager.ADDED_DATES_MAX_BYTES:
+        return {}, (f"the package's added dates were left out: {name} is over "
+                    f"{packager.ADDED_DATES_MAX_BYTES:,} bytes")
+    try:
+        stored = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        return {}, f"the package's added dates were left out: {name} is not a JSON object"
+    dates = {}
+    for source_file, value in stored.items():
+        try:
+            dates[source_file] = origins.check_added(value)
+        except ValueError:
+            pass
+    dropped = len(stored) - len(dates)
+    return dates, f"{dropped} added date(s) in {name} are not valid and were left out" if dropped else None
+
+
 def _package_records(pkg: Path, manifest: dict):
+    dates, _ = _added_dates(pkg, manifest)
     expected_dims = (manifest.get("embedding") or {}).get("dimensions")
     for record in packager.iter_chunks_file(pkg):
         try:
@@ -18007,6 +18716,12 @@ def _package_records(pkg: Path, manifest: dict):
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has no valid vector.")
         if expected_dims and len(vector) != expected_dims:
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has the wrong vector width.")
+        # The added date comes from added_dates.json only (#1108).
+        properties = record["properties"]
+        properties.pop("added_at", None)
+        source_file = properties.get("source_file")
+        if isinstance(source_file, str) and source_file in dates:
+            properties["added_at"] = dates[source_file]
         yield record
 
 
@@ -18290,7 +19005,7 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
                                {"collection": target, "cleanup_pending": True}) from original
         try:
             answer_config.delete(target)
-        except OSError:
+        except (OSError, answer_config.InvalidAnswerSettings):
             # The next create or import of the name clears them.
             _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
@@ -18402,7 +19117,8 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
-        _read_answer_config(pkg, original)                          # _build saves them
+        brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
+        _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -18481,6 +19197,12 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if brought_answers:
+                # Their text is never in a note: it is the owner's (#1158).
+                notes.append("the package brought answer settings, which now apply to every answer "
+                             f"from '{target}'; check them with GET /api/answer/config/{target}")
+            if added_note:
+                notes.append(added_note)
 
             if staged and temp_collection:
                 try:
@@ -19181,7 +19903,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -19663,6 +20385,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -19673,7 +20398,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -19681,6 +20406,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:
@@ -21285,7 +22012,8 @@ def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
     return api_error(status, code, f"The question was not answered: {message}", detail=detail)
 
 
-@router.post("", response_model=QueryResponse)
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
@@ -22548,6 +23276,7 @@ it won't be listed.
 manifest.json           what this package is; authoritative
 collection.json         schema, stored embedding_model, index type, distance metric, HNSW parameters
 chunks.jsonl            one JSON object per chunk, with its vector
+added_dates.json        when each document was uploaded, for the chunks that have it
 ingest_config.json      chunking settings, if the collection had any saved
 answer_config.json      rules for its answers, if the collection had any saved
 retrieval_config.json   the retrieval settings the collection was tuned with
@@ -27169,6 +27898,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention
@@ -28206,6 +28944,8 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
 // `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
@@ -28630,6 +29370,25 @@ export default function NavBar() {
 ```typescript
 import { Citation } from '../api/client'
 
+function clock(seconds: number): string {
+  const s = Math.floor(seconds)
+  const mmss = `${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
+}
+
+// The document's date, or else the day it was added, and the passage's page or time, when known (#1108).
+function origin(c: Citation): string {
+  const parts: string[] = []
+  if (c.transcript) parts.push('transcript')
+  if (c.source_date) parts.push(c.source_date)
+  else if (c.added_at) parts.push(`added on ${new Date(c.added_at).toLocaleDateString()}`)
+  if (c.page !== undefined) parts.push(`page ${c.page}`)
+  if (c.start_seconds !== undefined) {
+    parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))
+  }
+  return parts.join(' · ')
+}
+
 export default function CitationsPanel({ citations }: { citations: Citation[] }) {
   return (
     <div className="mt-4 border-t pt-4">
@@ -28638,9 +29397,14 @@ export default function CitationsPanel({ citations }: { citations: Citation[] })
         {citations.map((c, i) => (
           <div key={i} className="text-xs bg-gray-50 border rounded p-2">
             <div className="flex justify-between mb-1">
-              <span className="font-medium">{c.source_file}</span>
+              <span className="font-medium">
+                {c.link
+                  ? <a href={c.link} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{c.source_file}</a>
+                  : c.source_file}
+              </span>
               <span className="text-gray-500">chunk {c.chunk_index} · score {c.score === null ? 'n/a' : c.score.toFixed(3)}</span>
             </div>
+            {origin(c) && <p className="text-gray-500 mb-1">{origin(c)}</p>}
             <p className="text-gray-700 italic">{c.excerpt}</p>
           </div>
         ))}
@@ -29198,11 +29962,15 @@ export default function ChangePasswordPage({ forced = false }: { forced?: boolea
 
 ```typescript
 import { useState, useEffect, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import { api, CollectionInfo, Citation } from '../api/client'
 import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
+
+// An answer loads no image: the model can be told to write one, and its address
+// could carry the question to another site (#1158). Its description is shown.
+const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
 
 export default function QAPage() {
   const { role } = useRole()
@@ -29357,7 +30125,7 @@ export default function QAPage() {
           )}
           {modelAnswer && (
             <div className="prose prose-sm max-w-none">
-              <ReactMarkdown>{modelAnswer}</ReactMarkdown>
+              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
             </div>
           )}
           {modelAnswer && latency && (
@@ -29599,8 +30367,8 @@ export default function ImportPage() {
         onClick={() => document.getElementById('file-input')?.click()}
       >
         <p className="text-gray-500">Drop files here or click to browse</p>
-        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
-        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip"
+        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
+        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip"
           onChange={e => setFiles(prev => [...prev, ...Array.from(e.target.files || [])])} />
       </div>
       {/* A static file of the UI build (ui/public), so it is in every install,
@@ -34399,6 +35167,19 @@ all deleted, in batches.
 page shows "Replaced N chunk(s) from a previous version" only when `chunks_replaced` is above
 0, and the plain "N file(s) skipped:" heading with each entry's own reason.
 
+`scripts/tests/test_citation_metadata.py` (#1108) checks a citation's date, page, time and link
+with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wrong, conflicting
+and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
+each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
+refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
+package format; and adding the properties to a collection that lacks them. `citation_fields.py`
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
+no record or vector, an insert with them reads back, and a reindex completes. It also prints,
+without judging it, what Weaviate answers when an insert or a query names a property the
+collection lacks.
+
 `scripts/tests/test_split_parts.py` (#621) checks that a file over the per-file limits is
 stored as parts `<name> (part N)` instead of failing, with Weaviate replaced by an in-memory
 collection that keeps the replacement helpers' contract (`accept` included): 13,000 JSON Lines
@@ -34584,6 +35365,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -34593,7 +35376,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
 | `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
 | `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
-| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
@@ -34871,6 +35654,10 @@ Three more cases cover an account that can use no collection (#1128): an empty l
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
 message is not shown while the list is loading or once it has collections; and a failed list
 shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+One more checks that an answer loads no image (#1158): with two images at another site in the
+answer, the browser sends that site no request, and the page shows the image's description and
+the rest of the answer. It fails on the code before #1158.
 
 Like the other modules, it runs on its own against a UI with no backend:
 
@@ -49294,8 +50081,8 @@ from services import audit, exporter, goldstandard, importer, ingest_pipeline, r
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
-SECRET, OPEN = "Secret", "Open1"
-STAGING = SECRET + "__tuning_" + "0" * 32
+PRIVATE_COLLECTION, OPEN = "Secret", "Open1"
+STAGING = PRIVATE_COLLECTION + "__tuning_" + "0" * 32
 NESTED = STAGING + "__tuning_" + "2" * 32         # a rebuild of the kept copy (#792)
 
 
@@ -49305,9 +50092,9 @@ def _no_weaviate():
 
 class AccessTestCase(unittest.TestCase):
     """A fresh store, upload and audit folder; people of each role, a
-    Developer service principal with a key; Weaviate holding OPEN, SECRET and
-    a staging copy of SECRET; SECRET restricted to `dev` and the principal, and
-    the copy given SECRET's access when it was made."""
+    Developer service principal with a key; Weaviate holding OPEN, PRIVATE_COLLECTION and
+    a staging copy of PRIVATE_COLLECTION; PRIVATE_COLLECTION restricted to `dev` and the principal, and
+    the copy given PRIVATE_COLLECTION's access when it was made."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -49319,7 +50106,7 @@ class AccessTestCase(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
         (self.root / "uploads").mkdir()
-        self.collections = {OPEN, SECRET, STAGING}
+        self.collections = {OPEN, PRIVATE_COLLECTION, STAGING}
 
         async def exists(name):
             return name[:1].upper() + name[1:] in self.collections
@@ -49343,10 +50130,11 @@ class AccessTestCase(unittest.TestCase):
         self.key2 = store.issue_key("svc2")[1]
         self.client = TestClient(app, raise_server_exceptions=False)
         self.addCleanup(self.client.close)
-        status = self.put(SECRET, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
+        status = self.put(
+            PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
         self.assertEqual(status, 200)
-        # The staging copy got SECRET's access when it was made (collection_recovery.begin).
-        store.copy_collection_access(SECRET, STAGING)
+        # The staging copy got PRIVATE_COLLECTION's access when it was made (collection_recovery.begin).
+        store.copy_collection_access(PRIVATE_COLLECTION, STAGING)
 
     def as_(self, who):
         if who in ("svc", "svc2"):
@@ -49378,7 +50166,7 @@ class StoreTests(AccessTestCase):
                            "PRAGMA user_version = 3;")
         conn.close()
         store._ready.clear()
-        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", SECRET))
+        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))
         version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
         self.assertEqual(version, 5)
         self.assertEqual(store.list_groups(), [])
@@ -49386,51 +50174,51 @@ class StoreTests(AccessTestCase):
 
     def test_the_rule(self):
         dev, user = store.get_user("dev"), store.get_user("user")
-        self.assertTrue(store.has_access(dev.id, "developer", SECRET))
+        self.assertTrue(store.has_access(dev.id, "developer", PRIVATE_COLLECTION))
         self.assertTrue(store.has_access(dev.id, "developer", "secret"))          # canonical name
-        self.assertFalse(store.has_access(user.id, "end_user", SECRET))
-        self.assertTrue(store.has_access(user.id, "engineer", SECRET))            # Engineers reach everything
+        self.assertFalse(store.has_access(user.id, "end_user", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(user.id, "engineer", PRIVATE_COLLECTION))            # Engineers reach everything
         self.assertTrue(store.has_access(user.id, "end_user", OPEN))
 
     def test_grants_survive_disable_and_a_demoted_engineer_is_bound(self):
         store.set_enabled("dev", False)
         store.set_enabled("dev", True)
-        self.assertEqual(store.collection_access(SECRET).users, ("dev",))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).users, ("dev",))
         eng = store.get_user("eng")
-        self.assertTrue(store.has_access(eng.id, "engineer", SECRET))
-        self.assertFalse(store.has_access(eng.id, "developer", SECRET))           # once demoted
+        self.assertTrue(store.has_access(eng.id, "engineer", PRIVATE_COLLECTION))
+        self.assertFalse(store.has_access(eng.id, "developer", PRIVATE_COLLECTION))           # once demoted
 
     def test_no_store_means_nothing_to_copy_or_drop(self):
         empty = self.root / "empty-auth"
         with patch.object(settings, "auth_dir", str(empty)):
-            self.assertEqual(store.copy_collection_access(SECRET, STAGING),
+            self.assertEqual(store.copy_collection_access(PRIVATE_COLLECTION, STAGING),
                              (store.CollectionAccess(False), store.CollectionAccess(False)))
-            store.drop_collection_access(SECRET)
+            store.drop_collection_access(PRIVATE_COLLECTION)
             self.assertFalse((empty / "auth.db").exists())
 
     def test_copy_and_drop(self):
-        store.copy_collection_access(SECRET, "Copy")
-        self.assertEqual(store.collection_access("Copy"), store.collection_access(SECRET))
+        store.copy_collection_access(PRIVATE_COLLECTION, "Copy")
+        self.assertEqual(store.collection_access("Copy"), store.collection_access(PRIVATE_COLLECTION))
         store.copy_collection_access(OPEN, "Copy")
         self.assertFalse(store.collection_access("Copy").restricted)
-        store.drop_collection_access(SECRET)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        store.drop_collection_access(PRIVATE_COLLECTION)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class ListingTests(AccessTestCase):
     def test_the_list_holds_only_usable_collections(self):
         self.assertEqual(self.names("user"), [OPEN])
         self.assertEqual(self.names("dev2"), [OPEN])
-        self.assertEqual(self.names("dev"), [OPEN, SECRET, STAGING])              # a staging copy has its target's access
-        self.assertEqual(self.names("svc"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("dev"), [OPEN, PRIVATE_COLLECTION, STAGING])  # a staging copy has its target's access
+        self.assertEqual(self.names("svc"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertEqual(self.names("svc2"), [OPEN])
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertFalse(self.records("collection.access.refused"))               # a filtered list is no refusal
 
     def test_a_change_applies_to_the_next_request(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         # The copy keeps its own state, which still restricts it (CopyTests, #788).
-        self.assertEqual(self.names("user"), [OPEN, SECRET])
+        self.assertEqual(self.names("user"), [OPEN, PRIVATE_COLLECTION])
 
 
 class CreateDeleteTests(AccessTestCase):
@@ -49458,31 +50246,32 @@ class CreateDeleteTests(AccessTestCase):
             self.collections.discard(name)
             return 1
         with patch.object(wc, "delete_collection_when_idle", delete):
-            answer = self.client.delete(f"/collections/{SECRET}?confirm=true", headers=self.as_("eng"))
+            answer = self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true", headers=self.as_("eng"))
         self.assertEqual(answer.status_code, 200, answer.text)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class AccessRouteTests(AccessTestCase):
     def test_engineers_in_a_session_only(self):
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("dev")).status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("dev")).status_code, 403)
         store.create_principal("boss", "engineer")
         key = store.issue_key("boss")[1]
-        answer = self.client.get(f"/collections/{SECRET}/access", headers={"Authorization": "Bearer " + key})
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers={"Authorization": "Bearer " + key})
         self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (403, "KEY_NOT_ALLOWED"))
 
     def test_read_and_set(self):
-        answer = self.client.get(f"/collections/{SECRET.lower()}/access", headers=self.as_("eng"))
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION.lower()}/access", headers=self.as_("eng"))
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": ["svc"],
                                          "groups": []})
         self.assertEqual(self.client.get(f"/collections/{OPEN}/access", headers=self.as_("eng")).json(),
                          {"restricted": False, "users": [], "service_principals": [], "groups": []})
         self.refused(self.client.get("/collections/Nowhere/access", headers=self.as_("eng")))
-        answer = self.put(SECRET, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev2", "user"], "service_principals": [],
                                          "groups": []})
         item = self.records("collection.access")[-1]
-        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", SECRET, "success"))
+        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", PRIVATE_COLLECTION, "success"))
         self.assertEqual(item["details"]["added"], {"users": ["dev2", "user"], "service_principals": [], "groups": []})
         self.assertEqual(item["details"]["removed"], {"users": ["dev"], "service_principals": ["svc"], "groups": []})
         self.assertEqual((item["details"]["restricted_before"], item["details"]["restricted_after"]), (True, True))
@@ -49492,15 +50281,15 @@ class AccessRouteTests(AccessTestCase):
                      {"restricted": True, "users": ["svc"]}, {"restricted": True, "service_principals": ["dev"]},
                      {"restricted": True, "extra": 1}, {}):
             with self.subTest(body=body):
-                answer = self.put(SECRET, body)
+                answer = self.put(PRIVATE_COLLECTION, body)
                 self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.refused(self.put("Nowhere", {"restricted": False}))
 
     def test_an_empty_grant_set_leaves_engineers_only(self):
-        self.put(SECRET, {"restricted": True})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
         self.assertEqual(self.names("dev"), [OPEN])                        # the copy follows its target (#788)
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
 
 
 class RefusalTests(AccessTestCase):
@@ -49511,7 +50300,7 @@ class RefusalTests(AccessTestCase):
         raise rag_pipeline.ServiceUnavailable("Ollama")
 
     def test_query(self):
-        body = {"question": "What?", "collection": SECRET}
+        body = {"question": "What?", "collection": PRIVATE_COLLECTION}
         with patch.object(rag_pipeline, "run_query", self.unavailable):
             self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
             self.assertEqual(self.client.post("/query", json=body, headers=self.as_("dev")).status_code, 503)
@@ -49519,23 +50308,24 @@ class RefusalTests(AccessTestCase):
             self.refused(self.client.post("/query", json=body, headers=self.as_("svc2")))
             self.refused(self.client.post("/query", json={**body, "collection": STAGING}, headers=self.as_("user")))
         item = [r for r in self.records("query") if r["actor"] == "user"][0]
-        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, SECRET))
+        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, PRIVATE_COLLECTION))
         self.assertEqual(item["details"]["reason"], "collection_access")
         self.assertEqual(item["details"]["code"], "COLLECTION_NOT_FOUND")
 
     def test_settings_routes(self):
-        for path in (f"/retrieval/config/{SECRET}", f"/ingest/config/{SECRET}", f"/answer/config/{SECRET}"):
+        for path in (f"/retrieval/config/{PRIVATE_COLLECTION}", f"/ingest/config/{PRIVATE_COLLECTION}",
+                     f"/answer/config/{PRIVATE_COLLECTION}"):
             with self.subTest(path=path):
                 who = "user" if path.startswith("/retrieval") else "dev2"
                 self.refused(self.client.get(path, headers=self.as_(who)))
                 self.assertEqual(self.client.get(path, headers=self.as_("dev")).status_code, 200)
                 item = self.records("collection.access.refused")[-1]
                 self.assertEqual((item["actor"], item["collection"], item["status_code"], item["result"]),
-                                 (who, SECRET, 404, "refused"))
-                self.assertEqual(item["details"]["route"], "GET " + path.replace(SECRET, "{collection}"))
-        saves = (("/retrieval/config", {"collection": SECRET, "top_k": 4}),
-                 ("/answer/config", {"collection": SECRET, "rules": "Be brief."}),
-                 ("/ingest/config", {"collection": SECRET, "chunking_strategy": "fixed", "chunk_size": 300,
+                                 (who, PRIVATE_COLLECTION, 404, "refused"))
+                self.assertEqual(item["details"]["route"], "GET " + path.replace(PRIVATE_COLLECTION, "{collection}"))
+        saves = (("/retrieval/config", {"collection": PRIVATE_COLLECTION, "top_k": 4}),
+                 ("/answer/config", {"collection": PRIVATE_COLLECTION, "rules": "Be brief."}),
+                 ("/ingest/config", {"collection": PRIVATE_COLLECTION, "chunking_strategy": "fixed", "chunk_size": 300,
                                      "chunk_overlap": 0, "min_chunk_size": 50}))
         for path, body in saves:
             with self.subTest(path=path):
@@ -49559,20 +50349,22 @@ class RefusalTests(AccessTestCase):
 
     def test_developer_routes(self):
         dev2 = self.as_("dev2")
-        self.refused(self.client.post("/export", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.post("/goldstandard/generate", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.get(f"/tune/{SECRET}", headers=dev2))
+        self.refused(self.client.post("/export", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.post("/goldstandard/generate", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.get(f"/tune/{PRIVATE_COLLECTION}", headers=dev2))
         files = {"files": ("a.txt", b"text", "text/plain")}
-        self.refused(self.client.post("/ingest/upload", data={"collection": SECRET}, files=files, headers=dev2))
+        self.refused(self.client.post(
+            "/ingest/upload", data={"collection": PRIVATE_COLLECTION}, files=files, headers=dev2))
         from services import preparation_jobs
 
         async def selected(body, usable=None):
             return {"records": [], "names": ["a.md"]}
         with patch.object(preparation_jobs, "import_documents", selected):
-            self.refused(self.client.post("/prepare/import", json={"collection": SECRET, "all": True}, headers=dev2))
+            self.refused(self.client.post(
+                "/prepare/import", json={"collection": PRIVATE_COLLECTION, "all": True}, headers=dev2))
 
     def test_job_status_by_id(self):
-        common = {"job_id": "j1", "status": "running", "collection": SECRET}
+        common = {"job_id": "j1", "status": "running", "collection": PRIVATE_COLLECTION}
         jobs = {
             "/ingest/job/j1": (ingest_pipeline, {**common, "files_total": 1, "files_completed": 0, "files_failed": 0,
                                                  "chunks_stored": 0, "errors": []}),
@@ -49594,7 +50386,7 @@ class RefusalTests(AccessTestCase):
             self.assertEqual(self.client.get("/import/job/j1", headers=self.as_("dev2")).status_code, 200)
 
     def test_gold_standard_sessions(self):
-        session = {"session_id": "gs_1", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_1", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.object(goldstandard, "get_session", lambda session_id: dict(session)):
             for method, path, body in (("GET", "/goldstandard/session/gs_1", None),
@@ -49611,17 +50403,17 @@ class RefusalTests(AccessTestCase):
         folder.mkdir()
         for name in ("known.json", "unknown.json"):
             (folder / name).write_text("[]")
-        goldstandard._record_export_collection("known.json", SECRET)
+        goldstandard._record_export_collection("known.json", PRIVATE_COLLECTION)
         self.refused(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev2")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev")).status_code, 200)
         self.refused(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("dev")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("eng")).status_code, 200)
-        self.assertEqual(goldstandard.export_collection("known.json"), SECRET)
+        self.assertEqual(goldstandard.export_collection("known.json"), PRIVATE_COLLECTION)
 
 
 class PackageTests(AccessTestCase):
     PACKAGES = [
-        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": SECRET, "chunk_count": 1,
+        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": PRIVATE_COLLECTION, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
         {"filename": "ragpkg-open.tar.gz", "size_bytes": 1, "collection": OPEN, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
@@ -49644,16 +50436,16 @@ class PackageTests(AccessTestCase):
         self.assertEqual(self.listed("dev2"), [n for n in everything if n != "ragpkg-secret.tar.gz"])
 
     def test_the_import_job_refuses_and_names_no_collection(self):
-        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, SECRET))
-        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, SECRET))    # kind must match
+        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, PRIVATE_COLLECTION))    # kind must match
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, OPEN))
-        self.assertFalse(importer._refused(None, SECRET))
+        self.assertFalse(importer._refused(None, PRIVATE_COLLECTION))
         store.restrict_to("Gone", None)
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, "Gone"))   # not here
 
-        manifest = {"collection": {"name": SECRET}}
+        manifest = {"collection": {"name": PRIVATE_COLLECTION}}
         job_id = "imp1"
         record = {"job_id": job_id, "status": "queued", "filename": "ragpkg-secret.tar.gz", "collection": None,
                   "owner": {"name": "dev2", "kind": "user"}, "notes": [], "restored_sessions": []}
@@ -49678,8 +50470,8 @@ class PackageTests(AccessTestCase):
     def test_a_new_collection_from_an_import(self):
         importer._start_access({"name": "dev2", "kind": "user"}, "Brandnew", "Brandnew")
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), ()))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_ab12cd34")
-        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(SECRET))
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_ab12cd34")
+        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(PRIVATE_COLLECTION))
         importer._start_access({"name": "dev", "kind": "user"}, OPEN, "Open1_ab12cd34")
         self.assertFalse(store.collection_access("Open1_ab12cd34").restricted)
         importer._start_access(None, "Untracked", "Untracked")
@@ -49759,12 +50551,12 @@ class PackageTests(AccessTestCase):
     def test_a_replace_keeps_the_target_access(self):
         def begin(*a):
             raise importer.PackageError("IMPORT_FAILED", "stopped before the replace")
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         with patch.object(importer.collection_recovery, "begin", begin), \
                 patch.object(wc, "get_client", lambda: None):
-            record = self.run_import(SECRET, "replace", {"name": "dev", "kind": "user"})
+            record = self.run_import(PRIVATE_COLLECTION, "replace", {"name": "dev", "kind": "user"})
         self.assertEqual((record["status"], record["error"]), ("failed", "stopped before the replace"), record)
-        self.assertEqual(store.collection_access(SECRET), before)
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
     def test_a_failure_after_the_build_keeps_the_new_collection_access(self):
         # The build finished, so the collection exists; a later failure must
@@ -49794,14 +50586,14 @@ class CopyTests(AccessTestCase):
                 @staticmethod
                 def delete(name):
                     pass
-        record = collection_recovery.begin(SECRET, "import", Client)
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         copy = record["staging"]
-        self.assertEqual(store.collection_access(copy), store.collection_access(SECRET))
+        self.assertEqual(store.collection_access(copy), store.collection_access(PRIVATE_COLLECTION))
         record = collection_recovery.begin(OPEN, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
-        collection_recovery.discard(collection_recovery.begin(SECRET, "tune", Client), Client)
-        collection_recovery.discard({**collection_recovery.begin(SECRET, "import", Client)}, Client)
-        last = collection_recovery.begin(SECRET, "import", Client)
+        collection_recovery.discard(collection_recovery.begin(PRIVATE_COLLECTION, "tune", Client), Client)
+        collection_recovery.discard({**collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)}, Client)
+        last = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         collection_recovery.discard(last, Client)
         self.assertFalse(store.collection_access(last["staging"]).restricted)
         self.assertTrue(store.collection_access(copy).restricted)          # a copy not discarded keeps it
@@ -49815,15 +50607,15 @@ class CopyTests(AccessTestCase):
             self.collections.add(kwargs["name"])
         body = {"question": "What?", "collection": STAGING}
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))                     # not opened by the delete
         self.assertIn(STAGING, self.names("dev"))                         # its own state alone now
         with patch.object(wc, "create_collection", create):
-            self.assertEqual(self.client.post("/collections", json={"name": SECRET},
+            self.assertEqual(self.client.post("/collections", json={"name": PRIVATE_COLLECTION},
                                               headers=self.as_("dev2")).status_code, 201)
-        # The new SECRET is dev2's; the copy is dev's: each lacks one side.
-        self.assertEqual(self.names("dev2"), [OPEN, SECRET])
+        # The new PRIVATE_COLLECTION is dev2's; the copy is dev's: each lacks one side.
+        self.assertEqual(self.names("dev2"), [OPEN, PRIVATE_COLLECTION])
         self.assertEqual(self.names("dev"), [OPEN])
         for who in ("dev", "dev2"):
             self.refused(self.client.post("/query", json=body, headers=self.as_(who)))
@@ -49839,12 +50631,12 @@ class CopyTests(AccessTestCase):
         self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
 
     def test_narrowing_the_target_reaches_the_copy(self):
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(STAGING, self.names("svc"))
         self.assertIn(STAGING, self.names("dev"))
 
     def test_opening_the_target_leaves_the_copy_its_own_state(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))
         self.assertIn(STAGING, self.names("dev"))
 
@@ -49863,11 +50655,11 @@ class NestedCopyTests(AccessTestCase):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
 
     def test_the_chain_reaches_the_original(self):
-        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(STAGING), (STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(STAGING), (STAGING, PRIVATE_COLLECTION))
         self.assertEqual(access.scope(OPEN), (OPEN,))
-        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, PRIVATE_COLLECTION))
 
     def test_narrowing_the_original_reaches_a_copy_of_a_copy(self):
         self.open_copies()
@@ -49875,7 +50667,7 @@ class NestedCopyTests(AccessTestCase):
         self.assertNotIn(NESTED, self.names("dev2"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("dev2")))
         self.assertIn(NESTED, self.names("svc"))
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(NESTED, self.names("svc"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("svc")))
         self.assertIn(NESTED, self.names("dev"))
@@ -49906,15 +50698,15 @@ class NestedCopyTests(AccessTestCase):
 
     def test_a_package_of_a_discarded_copy_of_a_copy_follows_the_nearest_existing(self):
         gone_copy = STAGING + "__importing_" + "3" * 32          # STAGING is still here
-        gone_both = SECRET + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
+        gone_both = PRIVATE_COLLECTION + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
         self.assertEqual(importer.package_source(gone_copy), STAGING)
-        self.assertEqual(importer.package_source(gone_both), SECRET)
+        self.assertEqual(importer.package_source(gone_both), PRIVATE_COLLECTION)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone_both)))
         self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, importer.package_source(gone_both)))
         self.assertEqual(self.packages_seen(gone_both), {"dev2": 0, "dev": 1})
         _, written = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone_both),
                                             "Fromgone")
-        self.assertEqual(written, store.collection_access(SECRET))
+        self.assertEqual(written, store.collection_access(PRIVATE_COLLECTION))
 
         def unanswered(name):
             if name == gone_copy:
@@ -49931,7 +50723,7 @@ class NestedCopyTests(AccessTestCase):
             return False
         self.assertEqual(access.package_source(OPEN, none_exist), OPEN)
         self.assertEqual(asked, [])
-        self.assertEqual(access.package_source(NESTED, none_exist), SECRET)
+        self.assertEqual(access.package_source(NESTED, none_exist), PRIVATE_COLLECTION)
         self.assertEqual(asked, [NESTED, STAGING])
         asked.clear()
         self.assertEqual(access.package_source(NESTED, lambda n: asked.append(n) or n == STAGING), STAGING)
@@ -49951,17 +50743,17 @@ class NestedCopyTests(AccessTestCase):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev"]}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, ("dev",), ()))
-        for name in (SECRET, STAGING):
+        for name in (PRIVATE_COLLECTION, STAGING):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
 
     def test_an_import_from_a_copy_of_a_copy_takes_the_narrowest_state(self):
         self.open_copies()
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested2")
         self.assertEqual(written, store.CollectionAccess(False))
 
@@ -50040,7 +50832,7 @@ class CreateFailureTests(AccessTestCase):
 
 class PackageSourceTests(AccessTestCase):
     def test_a_package_of_an_existing_copy_follows_the_copy_and_its_target(self):
-        # The copy's own state is open; SECRET still restricts it (#788).
+        # The copy's own state is open; PRIVATE_COLLECTION still restricts it (#788).
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         dev2 = {"name": "dev2", "kind": "user"}
         self.assertEqual(importer.package_source(STAGING), STAGING)
@@ -50055,25 +50847,25 @@ class PackageSourceTests(AccessTestCase):
 
     def test_an_import_from_a_copy_takes_the_narrower_state(self):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev", "dev2"]}).status_code, 200)
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy2")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))      # the target's alone
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy3")
         self.assertEqual(written, store.CollectionAccess(False))
 
     def test_a_package_of_a_discarded_copy_follows_its_target(self):
-        gone = SECRET + "__importing_" + "1" * 32
-        self.assertEqual(importer.package_source(gone), SECRET)                   # the copy no longer exists
+        gone = PRIVATE_COLLECTION + "__importing_" + "1" * 32
+        self.assertEqual(importer.package_source(gone), PRIVATE_COLLECTION)                   # the copy no longer exists
         self.assertEqual(importer.package_source(STAGING), STAGING)               # an existing copy is itself
         self.assertEqual(importer.package_source(OPEN), OPEN)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone)))
         before, after = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone),
                                                gone + "_ab12cd34")
-        self.assertEqual(after, store.collection_access(SECRET))
+        self.assertEqual(after, store.collection_access(PRIVATE_COLLECTION))
         from routers import transfer
         listed = [{"filename": "ragpkg-gone-copy.tar.gz", "size_bytes": 1, "collection": gone, "chunk_count": 1,
                    "fidelity": "chunks-only", "created_at": None, "readable": True}]
@@ -50085,7 +50877,8 @@ class PackageSourceTests(AccessTestCase):
         import io
         import tarfile
         from services import age_stream, packager
-        manifest = json.dumps({"package_format": 1, "collection": {"name": SECRET, "chunk_count": 0}}).encode()
+        manifest = json.dumps(
+            {"package_format": 1, "collection": {"name": PRIVATE_COLLECTION, "chunk_count": 0}}).encode()
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w:gz") as tar:
             info = tarfile.TarInfo("package/manifest.json")
@@ -50116,7 +50909,7 @@ class PackageSourceTests(AccessTestCase):
 class GoldIndexOrderTests(AccessTestCase):
     def test_the_collection_is_recorded_before_the_file(self):
         order = []
-        session = {"session_id": "gs_9", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_9", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.dict(goldstandard._sessions, {"gs_9": session}), \
                 patch.object(goldstandard, "_record_export_collection", lambda *a: order.append("index")), \
@@ -50141,9 +50934,9 @@ class PrepareAreaTests(AccessTestCase):
         self.open_doc = prep.create("open-note.txt", source, None)["id"]
         self.plain_doc = prep.create("plain-note.txt", source, None)["id"]
         self.mixed_doc = prep.create("mixed-note.txt", source, None)["id"]
-        prep.add_import([self.secret_doc], SECRET, "job1")
+        prep.add_import([self.secret_doc], PRIVATE_COLLECTION, "job1")
         prep.add_import([self.open_doc], OPEN, "job2")
-        prep.add_import([self.mixed_doc], SECRET, "job3")
+        prep.add_import([self.mixed_doc], PRIVATE_COLLECTION, "job3")
         prep.add_import([self.mixed_doc], OPEN, "job4")
 
     def listed(self, who):
@@ -50173,7 +50966,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("eng")).status_code, 200)
         item = self.records("collection.access.refused")[-1]
         self.assertEqual((item["actor"], item["collection"], item["details"]["code"]),
-                         ("dev2", SECRET, "DOCUMENT_NOT_FOUND"))
+                         ("dev2", PRIVATE_COLLECTION, "DOCUMENT_NOT_FOUND"))
         download = [r for r in self.records("prepare.download") if r["actor"] == "dev2"][0]
         self.assertEqual((download["result"], download["details"]["reason"]), ("refused", "collection_access"))
 
@@ -50197,7 +50990,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertTrue(visible(OPEN))
 
     def test_a_document_with_one_usable_import_stays_visible_without_the_other_records(self):
-        # Q19: mixed imports keep the document visible; the SECRET record is left out.
+        # Q19: mixed imports keep the document visible; the PRIVATE_COLLECTION record is left out.
         doc = self.mixed_doc
         listed = {d["id"]: d for d in self.client.get("/prepare/documents", headers=self.as_("dev2")).json()["documents"]}
         self.assertEqual([i["collection"] for i in listed[doc]["imports"]], [OPEN])
@@ -50207,7 +51000,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("dev2")).status_code, 200)
         for who in ("dev", "eng"):
             seen = self.client.get(f"/prepare/documents/{doc}", headers=self.as_(who)).json()
-            self.assertEqual([i["collection"] for i in seen["imports"]], [SECRET, OPEN])
+            self.assertEqual([i["collection"] for i in seen["imports"]], [PRIVATE_COLLECTION, OPEN])
         self.assertFalse(self.records("collection.access.refused"))
 
     def test_job_records_leave_hidden_documents_out(self):
@@ -50248,12 +51041,12 @@ class PrepareAreaTests(AccessTestCase):
                                  (404, {"documents": [self.secret_doc]}))
                 item = [r for r in self.records(action) if r["actor"] == "dev2"][-1]
                 self.assertEqual((item["result"], item["collection"], item["details"].get("reason")),
-                                 ("refused", SECRET, "collection_access"), item)
+                                 ("refused", PRIVATE_COLLECTION, "collection_access"), item)
 
 
 class GroupTestCase(AccessTestCase):
     """Groups for collection access (#784): AccessTestCase, plus a group
-    `team` holding `dev2` and the principal `svc2`, neither granted SECRET
+    `team` holding `dev2` and the principal `svc2`, neither granted PRIVATE_COLLECTION
     directly."""
 
     def setUp(self):
@@ -50276,126 +51069,127 @@ class GroupRuleTests(GroupTestCase):
                            "PRAGMA user_version = 4;")
         conn.close()
         store._ready.clear()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.assertEqual(sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(store.list_groups(), [])
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
 
     def test_a_member_reaches_a_collection_granted_to_the_group(self):
         dev2 = store.get_user("dev2")
-        self.assertFalse(store.has_access(dev2.id, "developer", SECRET))
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        self.assertTrue(store.has_access(dev2.id, "developer", SECRET))
-        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", SECRET))     # direct grant
-        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", SECRET))     # not a member
-        self.assertIn(SECRET, self.names("dev2"))
-        self.assertIn(SECRET, self.names("svc2"))                                            # a key, as its principal
-        self.assertNotIn(SECRET, self.names("user"))
-        answer = self.client.post("/query", json={"question": "What?", "collection": SECRET},
+        self.assertFalse(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION),
+                         store.CollectionAccess(True, ("dev",), (), ("team",)))
+        self.assertTrue(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", PRIVATE_COLLECTION))     # direct grant
+        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))     # not a member
+        self.assertIn(PRIVATE_COLLECTION, self.names("dev2"))
+        self.assertIn(PRIVATE_COLLECTION, self.names("svc2"))                               # a key, as its principal
+        self.assertNotIn(PRIVATE_COLLECTION, self.names("user"))
+        answer = self.client.post("/query", json={"question": "What?", "collection": PRIVATE_COLLECTION},
                                   headers=self.as_("user"))
         self.refused(answer)
 
     def test_the_restricted_listing_counts_members(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        ids = store.restricted_collections()[SECRET]
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        ids = store.restricted_collections()[PRIVATE_COLLECTION]
         self.assertEqual(ids, frozenset({store.get_user("dev2").id, store.get_principal("svc2").id}))
 
     def test_a_membership_or_grant_change_applies_to_the_next_request(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         headers = self.as_("dev2")                                   # one session throughout
         listed = lambda: [c["name"] for c in self.client.get("/collections", headers=headers).json()["collections"]]
-        self.assertIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", [], ["svc2"])
-        self.assertNotIn(SECRET, listed())
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", ["dev2"], [])
-        self.assertIn(SECRET, listed())
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})        # the group's grant removed
-        self.assertNotIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})        # the group's grant removed
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
 
     def test_deleting_the_group_keeps_the_collection_restricted(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertEqual(store.delete_group("team")[0], [SECRET])
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertEqual(store.delete_group("team")[0], [PRIVATE_COLLECTION])
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(self.names("user"), [OPEN])
         store.create_group("team")                                   # a new group of the same name gets nothing
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_disabled_member_stays_and_a_demoted_engineer_is_bound(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.set_enabled("dev2", False)
         store.set_enabled("dev2", True)
         self.assertEqual(store.get_group("team").users, ("dev2",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         store.create_user("boss", "engineer", passwords.generate_password(), must_change_password=False)
         boss = store.get_user("boss")
-        self.assertTrue(store.has_access(boss.id, "engineer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "engineer", PRIVATE_COLLECTION))
         store.set_role("boss", "developer")
-        self.assertFalse(store.has_access(boss.id, "developer", SECRET))
+        self.assertFalse(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
         store.set_group_members("team", ["boss"], [])
-        self.assertTrue(store.has_access(boss.id, "developer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
 
     def test_a_rename_keeps_members_and_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         group = store.rename_group("team", "crew")
         self.assertEqual((group.name, group.users, group.service_principals), ("crew", ("dev2",), ("svc2",)))
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(store.rename_group("crew", "crew").name, "crew")       # its own name: no change
 
     def test_a_collection_delete_drops_its_group_grants(self):
         async def delete(name):
             self.collections.discard(name)
             return 1
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
-                                      (SECRET,)).fetchone()[0], 0)
+                                      (PRIVATE_COLLECTION,)).fetchone()[0], 0)
         conn.close()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(False))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(False))
         self.assertEqual(store.get_group("team").users, ("dev2",))              # the group itself stays
 
     def test_opening_drops_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.put(SECRET, {"restricted": False})
-        self.put(SECRET, {"restricted": True})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": False})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_job_owner_reaches_through_a_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, SECRET))
-        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
 
 
 class GroupAccessRouteTests(GroupTestCase):
     def test_read_and_set_with_groups(self):
-        answer = self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": [],
                                          "groups": ["team"]})
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("eng")).json(),
+        self.assertEqual(self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("eng")).json(),
                          answer.json())
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["added"], {"users": [], "service_principals": [], "groups": ["team"]})
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": ["svc"], "groups": []})
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": [], "groups": ["team"]})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_an_unknown_group_or_groups_on_an_open_collection_change_nothing(self):
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         for body in ({"restricted": True, "groups": ["nobody"]}, {"restricted": True, "groups": ["dev"]},
                      {"restricted": False, "groups": ["team"]}, {"restricted": True, "groups": ["x" * 65]}):
             with self.subTest(body=body):
-                self.assertEqual(self.error(self.put(SECRET, body)), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), before)
+                self.assertEqual(self.error(self.put(PRIVATE_COLLECTION, body)), (422, "INVALID_PARAMETER"))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
 
 class GroupRouteTests(GroupTestCase):
@@ -50429,11 +51223,11 @@ class GroupRouteTests(GroupTestCase):
                          (["dev"], []))
         answer = self.group_call("POST", "/legal.team/rename", {"name": "Legal"})
         self.assertEqual(answer.json()["group"]["name"], "legal")
-        self.put(SECRET, {"restricted": True, "groups": ["legal", "team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["legal", "team"]})
         self.put(OPEN, {"restricted": True, "groups": ["legal"]})
         answer = self.group_call("POST", "/legal/delete")
-        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, SECRET]})
-        self.assertEqual(store.collection_access(SECRET).groups, ("team",))
+        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, PRIVATE_COLLECTION]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("team",))
         self.assertEqual(store.collection_access(OPEN), store.CollectionAccess(True, (), (), ()))
         self.assertEqual([g["name"] for g in self.group_call("GET", "").json()["groups"]], ["team"])
 
@@ -50466,7 +51260,7 @@ class GroupRouteTests(GroupTestCase):
         self.group_call("PUT", "/crew/members", {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.group_call("PUT", "/crew/members", {"users": ["dev2"]})
         self.group_call("POST", "/crew/rename", {"name": "squad"})
-        self.put(SECRET, {"restricted": True, "groups": ["squad"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["squad"]})
         self.group_call("POST", "/squad/delete")
         self.group_call("POST", "", {"name": "team"})                      # refused: exists
         records = [r for r in self.records() if r["action"].startswith("admin.group.")]
@@ -50478,7 +51272,7 @@ class GroupRouteTests(GroupTestCase):
         self.assertEqual(records[2]["details"]["added"], {"users": ["dev2"], "service_principals": []})
         self.assertEqual(records[2]["details"]["removed"], {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.assertEqual(records[3]["details"]["name"], "squad")
-        self.assertEqual(records[4]["details"]["collections"], [SECRET])
+        self.assertEqual(records[4]["details"]["collections"], [PRIVATE_COLLECTION])
         self.assertEqual(records[4]["details"]["removed"], {"users": ["dev2"], "service_principals": []})   # #854
         self.assertEqual(records[5]["details"]["code"], "GROUP_EXISTS")
         self.assertEqual(self.records("admin.group.list"), [])
@@ -50490,11 +51284,11 @@ class GroupCopyTests(GroupTestCase):
     grants (#788, #792)."""
 
     def test_a_copy_takes_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        store.copy_collection_access(SECRET, "Secret_ab12cd34")
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        store.copy_collection_access(PRIVATE_COLLECTION, "Secret_ab12cd34")
         self.assertEqual(store.collection_access("Secret_ab12cd34"),
                          store.CollectionAccess(True, ("dev",), (), ("team",)))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_cd34ef56")
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_cd34ef56")
         self.assertEqual(store.collection_access("Secret_cd34ef56").groups, ("team",))
         store.set_group_members("team", [], [])                    # a membership change reaches the copy
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", "Secret_ab12cd34"))
@@ -50502,70 +51296,71 @@ class GroupCopyTests(GroupTestCase):
     def test_narrowing_intersects_accounts_and_groups_on_their_own(self):
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        # dev2 is granted directly in SECRET but only through a group in STAGING: never wider, so no own grant.
+        # dev2 is granted directly in PRIVATE_COLLECTION but only through a group in STAGING:
+        # never wider, so no own grant.
         self.put(STAGING, {"restricted": True, "groups": ["crew"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, (), (), ("crew",)))
 
     def test_a_copy_needs_the_group_grant_of_every_collection_in_its_chain(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING) is False)   # the copy's own state
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING))
-        self.put(SECRET, {"restricted": True})                     # narrowing the target reaches the copy
+        self.put(PRIVATE_COLLECTION, {"restricted": True})                     # narrowing the target reaches the copy
         self.assertFalse(access.allowed(store.authenticate_key(self.key2), STAGING))
         self.assertNotIn(STAGING, self.names("svc2"))
 
     def test_put_back_restores_group_grants_and_leaves_out_a_deleted_group(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, store.get_user("dev2").id)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, store.get_user("dev2").id)
         self.assertEqual(written, store.CollectionAccess(True, ("dev2",), (), ()))
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), previous)
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), previous)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), (), ()))
         store.create_group("crew")
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})
-        self.assertFalse(store.put_back(SECRET, written, previous))          # not the state it wrote: kept
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})
+        self.assertFalse(store.put_back(PRIVATE_COLLECTION, written, previous))          # not the state it wrote: kept
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
 
     def test_put_back_matches_a_group_by_identity(self):
         # #854: a group is put back only if it is the same group, by id and
         # creation time, not by name; SQLite may reuse a deleted group's id.
         old_id = store.get_group("team").id                           # the only group: the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, None)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertEqual(store.get_group("team").id, old_id)            # the id is reused
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
         store.create_group("crew")                                      # now the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         old_id = store.get_group("team").id
-        previous, written = store.restrict_to(SECRET, None)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertNotEqual(store.get_group("team").id, old_id)         # a new id
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.rename_group("crew", "squad")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ("squad",))
-        previous, written = store.restrict_to(SECRET, None)             # a state with names but no identities
-        self.assertTrue(store.put_back(SECRET, written, store.CollectionAccess(True, (), (), ("squad",))))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("squad",))
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)             # a state with names but no identities
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, store.CollectionAccess(True, (), (), ("squad",))))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_new_collection_starts_with_no_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.restrict_to("Brandnew", store.get_user("dev2").id)
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), (), ()))
 
@@ -50587,12 +51382,12 @@ class GroupRecoveryTests(GroupTestCase):
 
     def test_begin_copies_group_grants_and_discard_drops_them(self):
         from services import collection_recovery
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        record = collection_recovery.begin(SECRET, "import", self.Client)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", self.Client)
         copy = record["staging"]
         self.assertEqual(store.collection_access(copy), store.CollectionAccess(True, ("dev",), (), ("team",)))
         self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", copy))    # through the group
-        kept = collection_recovery.begin(SECRET, "tune", self.Client)["staging"]
+        kept = collection_recovery.begin(PRIVATE_COLLECTION, "tune", self.Client)["staging"]
         collection_recovery.discard(record, self.Client)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
@@ -50600,7 +51395,7 @@ class GroupRecoveryTests(GroupTestCase):
         conn.close()
         self.assertFalse(store.collection_access(copy).restricted)
         # Deleting the group removes its grant on the kept copy too, which stays restricted.
-        self.assertEqual(store.delete_group("team")[0], sorted([SECRET, kept]))
+        self.assertEqual(store.delete_group("team")[0], sorted([PRIVATE_COLLECTION, kept]))
         self.assertEqual(store.collection_access(kept), store.CollectionAccess(True, ("dev",), (), ()))
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", kept))
 
@@ -50608,7 +51403,7 @@ class GroupRecoveryTests(GroupTestCase):
         from services import collection_recovery
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         record = collection_recovery.begin(STAGING, "tune", self.Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, (), (), ("team",)))
@@ -52701,6 +53496,7 @@ is unlisted, the chunks.jsonl record shape, source content-addressing, and the
 generated README and retrieve.py.
 """
 import ast, hashlib, json, os, re, sys, tarfile, tempfile
+from datetime import datetime
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -52709,6 +53505,14 @@ fails = []
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
     if not ok: fails.append(name)
+
+def is_time(value):
+    """A real time written YYYY-MM-DDTHH:MM:SSZ."""
+    try:
+        return (re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value) is not None
+                and datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") is not None)
+    except (TypeError, ValueError):
+        return False
 
 # E5 — filename (§4.1)
 NAME_RE = re.compile(r"^ragpkg-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([1-9][0-9]*))?\.tar\.gz(?:\.age)?$")
@@ -52785,7 +53589,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk has one of the five in CITATION below, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",
@@ -52814,19 +53619,40 @@ with tempfile.TemporaryDirectory() as td:
           f"{len(lines)} lines vs {manifest['collection']['chunk_count']}")
     EIGHT = {"content","source_file","source_type","chunk_index",
              "chunk_strategy","chunk_size","chunk_overlap","created_at"}
+    # Format 2 only: never null, and at least one chunk has one (#1108).
+    CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
+    allowed = CITATION if manifest.get("package_format") == 2 else set()
+    cited = False
+    names = set()
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
         if set(rec) != {"id","vector","properties","source_sha256"}:
             probs.append(f"line {i+1}: keys {sorted(rec)}")
-        elif set(rec["properties"]) != EIGHT:
+        elif set(rec["properties"]) - allowed != EIGHT:
             probs.append(f"line {i+1}: properties {sorted(rec['properties'])}")
+        elif nulls := sorted(k for k in allowed if rec["properties"].get(k, 0) is None):
+            probs.append(f"line {i+1}: null {nulls}")
         elif len(rec["vector"]) != manifest["embedding"]["dimensions"]:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
-    check("§4.5 every chunk has the 4 fields, 8 properties and a full vector",
+        names.add((rec.get("properties") or {}).get("source_file"))
+        cited = cited or bool(allowed & set(rec.get("properties") or ()))
+    check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
+    if allowed:
+        check("§4.5 a format 2 package has a chunk with a citation property", cited)
+
+    # §4.2 — the added dates, in either format (#1108)
+    if (pkg / "added_dates.json").is_file():
+        dates = json.loads((pkg / "added_dates.json").read_text())
+        check("§4.2 added_dates.json is an object, not empty", isinstance(dates, dict) and bool(dates))
+        dates = dates if isinstance(dates, dict) else {}
+        strange = sorted(set(dates) - names)
+        check("§4.2 every added date names a chunk's source_file", not strange, str(strange[:3]))
+        bad = [name for name, value in dates.items() if not is_time(value)]
+        check("§4.2 every added date is a real time in UTC", not bad, str(bad[:3]))
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())
@@ -54684,6 +55510,90 @@ check "files over the per-file limits are split into parts: regressions (#621)" 
 # re-upload replacing every part, and a bad line after part 1 storing nothing.
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/split_parts.py)
 check "files over the per-file limits are stored as parts in the real Weaviate, replaced whole, all or nothing (#621)" $?
+
+# ── a citation's date, page, time and link (#1108) ───────────────────────────
+# Controlled cases: the metadata file, subtitles, positions for every strategy,
+# links, the response shape, re-chunk, package format, upgrading a collection.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
+check "citation dates, positions and links: regressions (#1108)" $?
+# In the real Weaviate, on a scratch collection made without the six new
+# properties: the queries before and after the upgrade, the upgrade changing no
+# record, an insert with the properties, and a reindex.
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
+check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
+
+# Reviewer (PR #1176): the same end to end, through the proxy: a metadata file
+# uploaded with a subtitle file, a PDF and a text file, the real worker and
+# Weaviate, then a query's citations.
+CITE="${PREFIX}CiteEnd"
+CITE_TMP=$(mktemp -d)
+cat > "$CITE_TMP/talk.srt" <<'SRT'
+1
+00:00:01,000 --> 00:00:04,500
+The harbour lights are checked every evening at dusk.
+
+2
+00:01:05,250 --> 00:01:09,000
+Overtime for the harbour crew is approved by the shift lead.
+SRT
+printf 'Overtime for the office team is approved by the manager.\n' > "$CITE_TMP/notes.txt"
+cp "$FIX/policies.pdf" "$CITE_TMP/policies.pdf"
+cat > "$CITE_TMP/rag-metadata.json" <<'META'
+{"talk.srt": {"url": "https://www.youtube.com/watch?v=abc123", "date": "2024-05"},
+ "policies.pdf": {"url": "https://example.org/policies.pdf", "date": "2023-01-15"},
+ "missing.txt": {"date": "2001"}}
+META
+drop_collection "$CITE"; make_collection "$CITE"
+ingest "$CITE" fixed 200 0 "$CITE_TMP/rag-metadata.json" "$CITE_TMP/talk.srt" "$CITE_TMP/policies.pdf" "$CITE_TMP/notes.txt"
+python3 - "$CITE_TMP" <<'PY'
+import json, sys
+job = json.load(open("/tmp/vfy_job.json"))
+print("  job:", job.get("status"), "skipped:", job.get("skipped"))
+ok = (job.get("status") == "completed"
+      and any("missing.txt" in s and "rag-metadata.json" in s for s in job.get("skipped") or [])
+      and not any(s.startswith("rag-metadata.json") for s in job.get("skipped") or []))
+sys.exit(0 if ok else 1)
+PY
+check "an upload with rag-metadata.json and a subtitle file completes, and lists the name it has no file for (#1108)" $?
+api_post "/query" "{\"question\":\"who approves overtime for the harbour crew?\",\"collection\":\"$CITE\",\"top_k\":50,\"include_citations\":true}" > "$CITE_TMP/answer.json"
+python3 - "$CITE_TMP/answer.json" <<'PY'
+import json, re, sys
+body = json.load(open(sys.argv[1]))
+cites = body.get("citations") or []
+by = {}
+for c in cites:
+    by.setdefault(c["source_file"], []).append(c)
+problems = []
+srt, pdf, txt = by.get("talk.srt", []), by.get("policies.pdf", []), by.get("notes.txt", [])
+if not (srt and pdf and txt):
+    problems.append(f"files cited: {sorted(by)}")
+for c in srt:
+    if not (c.get("transcript") is True and c.get("source_date") == "2024-05" and "added_at" not in c
+            and isinstance(c.get("start_seconds"), (int, float)) and c.get("end_seconds", -1) >= c["start_seconds"]
+            and c.get("link") == f"https://www.youtube.com/watch?v=abc123&t={int(c['start_seconds'])}"
+            and "page" not in c):
+        problems.append(f"subtitle citation: {c}")
+starts = sorted(c["start_seconds"] for c in srt if "start_seconds" in c)
+if srt and starts[:1] != [1.0]:
+    problems.append(f"the first cue's start: {starts}")
+# A chunk whose text isn't found in the parsed pages has no page, and links to the file itself.
+if pdf and not any("page" in c for c in pdf):
+    problems.append(f"no PDF citation has a page: {pdf}")
+for c in pdf:
+    link = "https://example.org/policies.pdf" + (f"#page={c['page']}" if "page" in c else "")
+    if not ((isinstance(c.get("page"), int) and c["page"] >= 1 or "page" not in c)
+            and c.get("source_date") == "2023-01-15" and c.get("link") == link
+            and "transcript" not in c and "start_seconds" not in c and "added_at" not in c):
+        problems.append(f"PDF citation: {c}")
+for c in txt:
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", c.get("added_at") or "")
+            and set(c) == {"source_file", "chunk_index", "score", "excerpt", "added_at"}):
+        problems.append(f"text citation: {c}")
+print("  " + ("; ".join(problems) if problems else f"{len(cites)} citations as expected"))
+sys.exit(1 if problems else 0)
+PY
+check "a query's citations carry the date, added date, page, times, transcript label and link the upload gave (#1108)" $?
+drop_collection "$CITE"; rm -rf "$CITE_TMP"
 
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
@@ -58821,7 +59731,7 @@ def write(src, kind, out):
         elif kind == "badmanifest":
             (root / "manifest.json").write_text("{not json")
         elif kind == "newformat":
-            edit_manifest(root, lambda m: m.update(package_format=m["package_format"] + 1))
+            edit_manifest(root, lambda m: m.update(package_format=99))
         elif kind == "badname":
             edit_manifest(root, lambda m: m["collection"].update(name="1bad-name"))
         elif kind == "countup":
@@ -60772,7 +61682,7 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
   }
 
   // ── import file types (#291) ───────────────────────────────────────────────
-  // The picker offers JSON Lines, plain and gzipped, and the hint names it.
+  // The picker offers JSON Lines, plain and gzipped, and subtitles (#1108), and the hint names them.
   r.section('import file types');
   {
     const s = await session(browser, BASE, 'developer');
@@ -60782,11 +61692,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         const input = document.querySelector('#file-input');
         return input ? input.getAttribute('accept') : null;
       });
-      r.check('the file picker accepts .jsonl and .jsonl.gz',
-              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip', String(accept));
+      r.check('the file picker accepts .jsonl, .jsonl.gz, .srt and .vtt',
+              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip', String(accept));
       const hint = await bodyText(s.page);
-      r.check('the drop zone hint names JSONL among the types',
-              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to 512 MB per upload'),
+      r.check('the drop zone hint names JSONL, SRT and VTT among the types',
+              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to 512 MB per upload'),
               hint.slice(0, 200));
     } finally {
       await s.ctx.close();
@@ -66083,7 +66993,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(self.backend.data['OwnedReindex'],self.original);self.stale.assert_not_called()
     def test_vectorizer_validation_checks_model_endpoint_type_and_named_vectors(self):
         from config import settings
-        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
+        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
@@ -66097,11 +67007,19 @@ class ReindexTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
     def test_vectorizer_refuses_extra_module_options_and_changed_property_inputs(self):
         from config import settings
-        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
+        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
         cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=props)
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
+            # A collection from before the citation properties reindexes; one
+            # without a standard property, or with a repeated one, doesn't (#1108).
+            for kept,accepted in [(props[:8],True),(props[:10],True),(props[1:],False),(props+props[-1:],False)]:
+                cfg.properties=kept
+                if accepted:validate_vectorizer('Owned')
+                else:
+                    with self.assertRaises(ValueError):validate_vectorizer('Owned')
+            cfg.properties=props
             cfg.vectorizer_config.model['source_properties']=['content']
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
             cfg.vectorizer_config.model.pop('source_properties')
@@ -66404,7 +67322,7 @@ print('PASS independent API lifespan restores recovery, exact records and histor
 async def additional_vectorizer_and_import_checks(api,client,name,temp,created,jobs,check):
     custom=name+'Custom'
     def create_custom():
-        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content')) for p in wc.COLLECTION_PROPERTIES]
+        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content' or p._to_dict()['skip_vectorization'])) for p in wc.COLLECTION_PROPERTIES]
         client.collections.create(name=custom,vectorizer_config=wc.Configure.Vectorizer.text2vec_ollama(api_endpoint='http://127.0.0.1:1',model=settings.embed_model,vectorize_collection_name=False),properties=properties)
         created.append(custom)
         client.collections.get(custom).data.insert(properties={'content':'Owned custom vectorizer input'},vector=[.125]*768)
@@ -72308,6 +73226,36 @@ function qaCases() {
       const panel = await s.page.evaluate(() => [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources')?.parentElement.innerText.replace(/\s+/g, ' '));
       for (const want of ['alpha.txt', `chunk 2 ${DOT} score 0.123`, 'First excerpt.', 'beta.txt', `chunk 0 ${DOT} score n/a`, 'Second excerpt.']) assert.ok(panel.includes(want), `${want} in ${panel}`);
     } },
+    // #1108: a citation's date (or "added on"), page or times, transcript label and link.
+    { name: 'The Sources panel shows a citation\'s date or added date, page or times, transcript label and link, and nothing more for a plain one', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: [
+      { source_file: 'talk.vtt', chunk_index: 1, score: 0.5, excerpt: 'Talk excerpt.', start_seconds: 3725.9, end_seconds: 3790, link: 'https://youtu.be/x?t=3725', transcript: true },
+      { source_file: 'report.pdf', chunk_index: 0, score: 0.4, excerpt: 'Report excerpt.', source_date: '2020-05', page: 7, link: 'https://example.org/report.pdf#page=7' },
+      { source_file: 'notes.txt', chunk_index: 3, score: 0.3, excerpt: 'Notes excerpt.', added_at: '2026-12-17T10:00:00Z' },
+      { source_file: 'plain.txt', chunk_index: 4, score: 0.2, excerpt: 'Plain excerpt.' },
+    ] })) }), async run(s) {
+      await waitSelected(s.page, 0);
+      await s.page.click('input[type=checkbox]');
+      await askQuestion(s.page);
+      await waitText(s.page, 'Sources');
+      const cards = await s.page.evaluate(() => {
+        const panel = [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources').parentElement;
+        return [...panel.querySelectorAll('div.rounded')].map(card => ({
+          lines: [...card.querySelectorAll('p')].map(p => p.textContent.trim()),
+          link: card.querySelector('a') && { href: card.querySelector('a').getAttribute('href'), text: card.querySelector('a').textContent,
+            target: card.querySelector('a').getAttribute('target'), rel: card.querySelector('a').getAttribute('rel') },
+        }));
+      });
+      const added = await s.page.evaluate(() => new Date('2026-12-17T10:00:00Z').toLocaleDateString());
+      assert.equal(cards.length, 4, JSON.stringify(cards));
+      assert.deepEqual(cards[0].lines, [`transcript ${DOT} 1:02:05\u20131:03:10`, 'Talk excerpt.']);
+      assert.deepEqual(cards[0].link, { href: 'https://youtu.be/x?t=3725', text: 'talk.vtt', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[1].lines, [`2020-05 ${DOT} page 7`, 'Report excerpt.']);
+      assert.deepEqual(cards[1].link, { href: 'https://example.org/report.pdf#page=7', text: 'report.pdf', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[2].lines, [`added on ${added}`, 'Notes excerpt.']);
+      assert.equal(cards[2].link, null);
+      assert.deepEqual(cards[3].lines, ['Plain excerpt.']);
+      assert.equal(cards[3].link, null);
+    } },
     { name: 'Unchecking the citations box hides the panel of the answer on screen and checking it brings it back without a new query', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: CITATIONS })) }), async run(s) {
       await waitSelected(s.page, 0);
       await s.page.click('input[type=checkbox]');
@@ -73317,7 +74265,7 @@ if (require.main === module) (async () => {
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
 // after a newer query. The page also says when the account can use no collection
-// (#1128). Non-ASCII UI text is written as \u escapes.
+// (#1128), and loads no image from an answer (#1158). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -73596,10 +74544,38 @@ function noCollectionsCases() {
   return cases;
 }
 
+// An answer loads no image: the address of one could carry the question to
+// another site (#1158).
+function imageCases() {
+  const held = [];
+  const question = 'What is the secret plan?';
+  return [{
+    name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
+    open: qaOpen(held),
+    run: async s => {
+      const asked = [];
+      s.page.on('request', r => asked.push(r.url()));
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const image = `![the plan](https://images.invalid/p.png?q=${encodeURIComponent(question)})`;
+      await release(s, held[0], json(200, reply(`Text **before**.\n\n${image}\n\n![](https://images.invalid/none.png)\n\nText after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        images: document.querySelectorAll('.prose img').length,
+        bold: document.querySelector('.prose strong')?.textContent,
+        text: document.querySelector('.prose').innerText.split(/\n+/).map(t => t.trim()).filter(Boolean),
+      }));
+      assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
+      assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
+    },
+  }];
+}
+
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
 }
 
 module.exports = { runQaPageTests };

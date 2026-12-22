@@ -274,8 +274,8 @@ AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0
 
 
 class SaveAnswerConfigBody(BaseModel):
-    """How one collection's questions are answered. Every setting is optional,
-    and one left out changes nothing."""
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
     # An error about these settings never repeats their text.
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -597,6 +597,14 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):

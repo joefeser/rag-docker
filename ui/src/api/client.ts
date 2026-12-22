@@ -298,6 +298,8 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
 // `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {

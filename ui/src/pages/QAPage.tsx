@@ -1,9 +1,13 @@
 import { useState, useEffect, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import { api, CollectionInfo, Citation } from '../api/client'
 import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
+
+// An answer loads no image: the model can be told to write one, and its address
+// could carry the question to another site (#1158). Its description is shown.
+const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
 
 export default function QAPage() {
   const { role } = useRole()
@@ -158,7 +162,7 @@ export default function QAPage() {
           )}
           {modelAnswer && (
             <div className="prose prose-sm max-w-none">
-              <ReactMarkdown>{modelAnswer}</ReactMarkdown>
+              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
             </div>
           )}
           {modelAnswer && latency && (

@@ -45,6 +45,7 @@ from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
+from services import origins
 from services import packager
 from services import retrieval_config
 from services import sources
@@ -679,7 +680,34 @@ def _create_from_package(name: str, pkg: Path, instance: str | None = None) -> N
     )
 
 
+def _added_dates(pkg: Path, manifest: dict) -> tuple[dict[str, str], str | None]:
+    """The package's valid added dates by source_file (#1108), and a note on what
+    couldn't be used. A bad date never refuses the import: its chunks have none."""
+    name = packager.ADDED_DATES
+    if name not in manifest.get("files", {}):
+        return {}, None
+    path = pkg / name
+    if path.stat().st_size > packager.ADDED_DATES_MAX_BYTES:
+        return {}, (f"the package's added dates were left out: {name} is over "
+                    f"{packager.ADDED_DATES_MAX_BYTES:,} bytes")
+    try:
+        stored = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        return {}, f"the package's added dates were left out: {name} is not a JSON object"
+    dates = {}
+    for source_file, value in stored.items():
+        try:
+            dates[source_file] = origins.check_added(value)
+        except ValueError:
+            pass
+    dropped = len(stored) - len(dates)
+    return dates, f"{dropped} added date(s) in {name} are not valid and were left out" if dropped else None
+
+
 def _package_records(pkg: Path, manifest: dict):
+    dates, _ = _added_dates(pkg, manifest)
     expected_dims = (manifest.get("embedding") or {}).get("dimensions")
     for record in packager.iter_chunks_file(pkg):
         try:
@@ -694,6 +722,12 @@ def _package_records(pkg: Path, manifest: dict):
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has no valid vector.")
         if expected_dims and len(vector) != expected_dims:
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has the wrong vector width.")
+        # The added date comes from added_dates.json only (#1108).
+        properties = record["properties"]
+        properties.pop("added_at", None)
+        source_file = properties.get("source_file")
+        if isinstance(source_file, str) and source_file in dates:
+            properties["added_at"] = dates[source_file]
         yield record
 
 
@@ -977,7 +1011,7 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
                                {"collection": target, "cleanup_pending": True}) from original
         try:
             answer_config.delete(target)
-        except OSError:
+        except (OSError, answer_config.InvalidAnswerSettings):
             # The next create or import of the name clears them.
             _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
@@ -1089,7 +1123,8 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
-        _read_answer_config(pkg, original)                          # _build saves them
+        brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
+        _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -1168,6 +1203,12 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if brought_answers:
+                # Their text is never in a note: it is the owner's (#1158).
+                notes.append("the package brought answer settings, which now apply to every answer "
+                             f"from '{target}'; check them with GET /api/answer/config/{target}")
+            if added_note:
+                notes.append(added_note)
 
             if staged and temp_collection:
                 try:
