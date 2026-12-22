@@ -610,7 +610,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -752,7 +754,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -1131,6 +1136,19 @@ all deleted, in batches.
 page shows "Replaced N chunk(s) from a previous version" only when `chunks_replaced` is above
 0, and the plain "N file(s) skipped:" heading with each entry's own reason.
 
+`scripts/tests/test_citation_metadata.py` (#1108) checks a citation's date, page, time and link
+with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wrong, conflicting
+and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
+each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
+refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
+package format; and adding the properties to a collection that lacks them. `citation_fields.py`
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
+no record or vector, an insert with them reads back, and a reindex completes. It also prints,
+without judging it, what Weaviate answers when an insert or a query names a property the
+collection lacks.
+
 `scripts/tests/test_split_parts.py` (#621) checks that a file over the per-file limits is
 stored as parts `<name> (part N)` instead of failing, with Weaviate replaced by an in-memory
 collection that keeps the replacement helpers' contract (`accept` included): 13,000 JSON Lines
@@ -1316,6 +1334,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -1323,7 +1343,10 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -1583,7 +1606,7 @@ make no backend calls; like the other modules, the file runs standalone with
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
 API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
@@ -1591,6 +1614,10 @@ and latency) and an error already shown; after the switch Ask is enabled at once
 an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
 B awaited; and changing the collection keeps the question and the citations toggle. All but the
 last fail on the code before #511.
+
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
 
 Three more cases cover an account that can use no collection (#1128): an empty list shows "No
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the

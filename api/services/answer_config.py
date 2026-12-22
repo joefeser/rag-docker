@@ -37,6 +37,7 @@ DEFAULTS = {
     "handoff_topics": [],
     "handoff_reply": None,
     "temperature": None,
+    "reference_source": None,
 }
 
 _FOLDER = "answer_configs"

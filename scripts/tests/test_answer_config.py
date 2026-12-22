@@ -38,7 +38,8 @@ from main import app
 from models.schemas import SaveAnswerConfigBody
 from routers import collections as collections_router
 from services import answer_config, audit, batch_write, collection_recovery, collection_writes
-from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, settings_store, tuning
+from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, reference_source
+from services import settings_store, tuning
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
@@ -51,9 +52,10 @@ FULL = {
     "handoff_topics": ["billing", "complaints"],
     "handoff_reply": "Please write to the office.",
     "temperature": 0.1,
+    "reference_source": "notes",
 }
 EMPTY = {"rules": None, "scope": None, "out_of_scope_reply": None, "no_answer_reply": None,
-         "handoff_topics": [], "handoff_reply": None, "temperature": None}
+         "handoff_topics": [], "handoff_reply": None, "temperature": None, "reference_source": None}
 QUESTION = "When are you open?"
 BASES = {"end_user": rag_pipeline.SYNTHESIS_END_USER_SYSTEM,
          "engineer": rag_pipeline.SYNTHESIS_ENGINEER_SYSTEM}
@@ -92,6 +94,12 @@ class AnswerCase(unittest.TestCase):
             folder = self.root / key
             folder.mkdir()
             self.mock(settings, key, str(folder))
+        # FULL's reference source (#1107): a save checks it, and QUESTION names no reference in it.
+        self.mock(settings, "references_dir", str(self.root / "references"))
+        (self.root / "references").mkdir()
+        (self.root / "references" / "notes.json").write_text(json.dumps({
+            "version": 1, "label": "Notes", "format": "section", "names": {"Notes": []},
+            "texts": {"Notes": {"1": "n"}}}))
         self.cols = fakes.Collections()
         for name in ("Corpus", "Other"):
             self.cols.create(name)
@@ -685,6 +693,16 @@ class ImportTests(AnswerCase):
         self.assertEqual(job["status"], "completed", job.get("error"))
         self.assertEqual(seen, {"Fresh": FULL["rules"]})
         self.assertEqual(answer_config.load("Fresh"), {"collection": "Fresh", **FULL})
+
+    def test_a_reference_source_is_taken_over_without_a_check(self):
+        # Its file is the other host's. Until it is here too, a question is refused (#1107).
+        self.assertEqual(self.run_import(self.package({"reference_source": "elsewhere"}, "Fresh"))["status"],
+                         "completed")
+        self.assertEqual(answer_config.load("Fresh")["reference_source"], "elsewhere")
+        Ollama.bodies = []
+        with self.assertRaisesRegex(reference_source.InvalidReferenceSource, "there is no elsewhere.json"):
+            asyncio.run(self.query("Fresh"))
+        self.assertEqual(Ollama.bodies, [])
 
     def test_a_leftover_set_is_gone_before_the_first_chunk(self):
         self.put("Fresh", rules="old")

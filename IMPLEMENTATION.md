@@ -497,6 +497,71 @@ services:
       - ./exports:/app/exports
 ```
 
+### docker-compose.anthropic.yml
+
+```yaml
+# Hosted answer model (#1105): questions are answered by Claude through the
+# Anthropic API instead of the local answer model. Opt-in, and only together
+# with the base file:
+#
+#   ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key \
+#     docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+#
+# and after any of the other mode files, when you use one of them too.
+#
+# DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
+# file names, in the engineer format), the collection's answer instructions (its
+# saved rules, scope, set replies and hand-off topics) and the names of the exact
+# references shown above the answer ("Rivers 4:8") are sent to Anthropic, and
+# Anthropic bills your account for them. A saved temperature and the references'
+# text aren't sent.
+# Embeddings, retrieval, document preparation and gold standard pairs stay on
+# this host.
+#
+# What this changes: only the api service. It gets the provider, the model and
+# the key file, mounted as a Compose secret at /run/secrets/anthropic_api_key.
+# On the host, in the shell or in .env:
+# - ANTHROPIC_API_KEY_FILE: the path of a file that holds only the key. Keep it
+#   outside this folder, readable only by you (chmod 600);
+# - ANTHROPIC_MODEL: a Claude model ID. Default: claude-opus-5-5.
+# The key is read when the API starts: after changing it, add --force-recreate api.
+#
+# See README "Hosted Claude (Anthropic API)".
+services:
+  api:
+    environment:
+      ANSWER_LLM_PROVIDER: anthropic
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+    secrets:
+      - anthropic_api_key
+secrets:
+  anthropic_api_key:
+    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"
+```
+
+### docker-compose.references.yml
+
+```yaml
+# Reference sources (#1107): the folder of text files from which the API shows a
+# text asked for by its reference ("Rivers 4:8", "Example Code § 12-301"), word
+# for word. Opt-in, and only together with the base file (and any other overlay
+# you use, in the same command):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+#
+# What this changes: ./references is mounted into the API, read-only. Nothing is
+# looked up until a collection names a source in its answer settings. No text
+# comes with rag-docker: you supply the files, and you are responsible for the
+# right to use and show them.
+#
+# See README "Exact references".
+services:
+  api:
+    volumes:
+      - ./references:/app/references:ro
+```
+
 ### docker-compose.lan.verify.yml
 
 ```yaml
@@ -1126,6 +1191,7 @@ accelerate==1.15.0
 aiofiles==25.1.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
+anthropic==2.22.0
 anyio==4.15.1
 beautifulsoup4==4.15.0
 blis==1.3.3
@@ -1142,6 +1208,7 @@ cryptography==50.0.1
 cycler==0.12.1
 cymem==2.0.13
 distro==1.9.0
+docstring_parser==0.18.0
 emoji==2.15.0
 fastapi==0.141.1
 filelock==3.32.3
@@ -1166,6 +1233,7 @@ httpx==0.28.1
 huggingface_hub==1.31.0
 idna==3.19
 installer==0.7.0
+jiter==0.19.0
 joblib==1.6.0
 joserfc==1.7.6
 jsonpatch==1.33
@@ -1347,6 +1415,11 @@ opentelemetry-exporter-otlp-proto-http==1.45.2
 # the lock as a transitive dependency; listed here because the API now imports
 # it directly. Pinned at the locked version, so the lock does not move.
 cryptography==50.0.1
+
+# The official client for the optional hosted answer model (#1105), imported only
+# with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
+# packages of its own: docstring_parser and jiter.
+anthropic==2.22.0
 ```
 
 ### api/utils.py
@@ -1392,6 +1465,11 @@ def answer_settings_invalid(name: str, outcome: str) -> JSONResponse:
                      detail={"collection": name})
 
 
+def reference_source_invalid(name: str, message: str) -> JSONResponse:
+    """The reference source a collection names, or is to name, can't be used (#1107)."""
+    return api_error(409, "REFERENCE_SOURCE_INVALID", message, detail={"collection": name})
+
+
 async def usable_collection(request, name: str, outcome: str) -> JSONResponse | None:
     """For the settings routes (#606): None when the caller may use the
     collection and it exists; otherwise the answer to send, the same 404 for a
@@ -1416,11 +1494,13 @@ async def usable_collection(request, name: str, outcome: str) -> JSONResponse | 
 import re
 import sys
 
-from pydantic import ValidationError, field_validator
+from pydantic import SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
+# The Claude model when ANTHROPIC_MODEL isn't set (#1105).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 
 
 class Settings(BaseSettings):
@@ -1448,6 +1528,17 @@ class Settings(BaseSettings):
     llm_model: str = DEFAULT_LLM_MODEL
     build_llm_model: str = ""
     answer_llm_model: str = ""
+    # Who answers questions (#1105): `ollama`, the local answer model above, or
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format), the collection's answer instructions and the names of the
+    # references shown (#1107) leave this host. The three settings below are used, and
+    # checked, only then. The key comes from exactly one of the last two and is
+    # read once, at start; code reads `hosted_answers` below, never the provider.
+    answer_llm_provider: str = "ollama"
+    anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
+    anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_api_key_file: str = ""
     embed_model: str = "nomic-embed-text"
     upload_dir: str = "/app/uploads"
     # Retained original documents, content-addressed per collection. Kept in
@@ -1457,6 +1548,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.
@@ -1587,6 +1681,49 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("answer_llm_provider", mode="before")
+    @classmethod
+    def _provider(cls, value):
+        # A typo must not quietly choose where questions are sent (#1105).
+        if value in ("", "ollama", "anthropic"):
+            return value or "ollama"
+        raise ValueError("ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    @model_validator(mode="after")
+    def _hosted_model(self):
+        # No message here may hold the key or the file's content (#1105).
+        if not self.hosted_answers:
+            return self
+        self.anthropic_model = self.anthropic_model or DEFAULT_ANTHROPIC_MODEL
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", self.anthropic_model):
+            raise ValueError("ANTHROPIC_MODEL must be a Claude model ID: 1 to 100 letters, digits "
+                             "and . _ : -")
+        given, path = self.anthropic_api_key.get_secret_value(), self.anthropic_api_key_file
+        if bool(given) == bool(path):
+            raise ValueError("ANSWER_LLM_PROVIDER=anthropic needs exactly one of ANTHROPIC_API_KEY_FILE "
+                             f"and ANTHROPIC_API_KEY; {'both are' if given else 'neither is'} set")
+        source, key = "ANTHROPIC_API_KEY", given.encode("utf-8", "replace")
+        if path:
+            source = "ANTHROPIC_API_KEY_FILE"
+            try:
+                with open(path, "rb") as file:
+                    key = file.read(4096)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{source} can't be read ({type(error).__name__})") from None
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{source} holds no key: it is empty")
+        if not re.fullmatch(rb"[\x21-\x7e]{1,1000}", key):
+            raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
+                             "printable ASCII characters, without spaces")
+        self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @property
+    def hosted_answers(self) -> bool:
+        """Whether the Anthropic API answers questions, not the local answer model (#1105)."""
+        return self.answer_llm_provider == "anthropic"
+
     @property
     def build_model(self) -> str:
         """The LLM for preparation and gold standard generation (#671)."""
@@ -1599,6 +1736,9 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        # A ValidationError's text would otherwise show the values given, the
+        # Anthropic key included (#1105).
+        hide_input_in_errors = True
 
 
 def refusal_lines(error: ValidationError) -> list[str]:
@@ -2647,6 +2787,10 @@ def _answer_topic(value):
 AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
 AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
 AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+# The file <name>.json in the references folder (#1107). Whether it is there and
+# usable is checked when it is saved and used, not here: a package can name one.
+ReferenceSourceName = Annotated[
+    Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
 AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
 
 
@@ -2664,6 +2808,7 @@ class SaveAnswerConfigBody(BaseModel):
     handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
     handoff_reply: AnswerText = None
     temperature: Optional[AnswerTemperature] = None
+    reference_source: ReferenceSourceName = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
@@ -2973,6 +3118,14 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):
@@ -2981,6 +3134,9 @@ class QueryResponse(BaseModel):
     retrieval_latency_ms: int
     llm_latency_ms: int
     chunks_retrieved: int
+    # The start of `answer` that code wrote from the collection's reference
+    # source (#1107), to show as it is. None when no reference was asked for.
+    reference_text: Optional[str] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────
@@ -3631,13 +3787,31 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
+def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
+    """Set or remove the URL, date and added date of one of a digest's names
+    (#1108), in the optional `origins`. Returns whether the entry changed."""
+    origins = entry.get("origins")
+    origins = dict(origins) if isinstance(origins, dict) else {}
+    before = origins.pop(filename, None)
+    if origin:
+        origins[filename] = dict(origin)
+    if origins:
+        entry["origins"] = origins
+    else:
+        entry.pop("origins", None)
+    return before != (origin or None)
+
+
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Returns whether the index changed and the
-    dropped digests, whose blobs are deleted only after the index is saved."""
+    with no names from the index. Its URL and dates go too, keep's included: they
+    are those of its latest upload (#1108). Returns whether the index changed and
+    the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
     orphans: list[str] = []
     for other, entry in list(index["documents"].items()):
+        if _set_origin(entry, filename, None):
+            changed = True
         if other != keep and filename in entry["filenames"]:
             changed = True
             entry["filenames"] = [n for n in entry["filenames"] if n != filename]
@@ -3715,7 +3889,8 @@ def _publish_file(path: Path, source: Path, digest: str) -> None:
 
 @telemetry.traced("rag.retain")
 def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
-          media_type: str | None = None, *, replace: bool = False) -> str:
+          media_type: str | None = None, *, replace: bool = False,
+          origin: dict[str, str] | None = None) -> str:
     """Retain one accepted upload. Returns its sha256.
 
     `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
@@ -3729,6 +3904,10 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     failed final save still leaves the name released: it never keeps claiming
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
+
+    `origin` is the file's {url, date} from the upload's metadata file and its
+    added date (#1108), kept in the index under this filename for a re-chunk.
+    When the digest already has the name, the release is saved with it.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -3765,6 +3944,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
         index = load_index(collection)
         if replace:
             changed, orphans = _release(index, filename, keep=digest)
+            kept = index["documents"].get(digest)
+            if kept and filename in kept["filenames"] and _set_origin(kept, filename, origin):
+                changed = True
             if changed:
                 _save_release(collection, index, filename)
                 _drop_blobs(collection, orphans)
@@ -3792,6 +3974,8 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
             if filename not in entry["filenames"]:
                 entry["filenames"].append(filename)
             entry["last_seen"] = now
+        if origin:
+            _set_origin(index["documents"][digest], filename, origin)
         _save_index(collection, index)
     return digest
 
@@ -3863,6 +4047,218 @@ def remove_interrupted_saves() -> None:
                     leftover.unlink()
                 except OSError:
                     log.exception("Could not remove interrupted source write %s", leftover)
+```
+
+### api/services/origins.py
+
+```python
+"""Where a document came from: its public URL, its own date and the date it was
+added (#1108).
+
+The first two arrive in a `rag-metadata.json` uploaded beside the documents or
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+the added date, the time of the document's latest upload. They are stored with the
+document's chunks and in the retained source index, and shown with a citation,
+where the URL becomes a link to the exact page or second.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from datetime import date, datetime, timezone
+from pathlib import PurePosixPath
+from typing import Any, Iterable
+from urllib.parse import SplitResult, urlsplit, urlunsplit
+
+FILE_NAME = "rag-metadata.json"
+MAX_METADATA_BYTES = 5_000_000
+MAX_URL_CHARACTERS = 2048
+_MAX_NAMED = 10
+
+_DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_ADDED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ADDED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
+          ".opus", ".wav", ".flac"}
+
+
+def is_metadata_file(name: str) -> bool:
+    return PurePosixPath(name).name.lower() == FILE_NAME
+
+
+def check_url(value: Any) -> str:
+    """The URL, when it is one a citation may link to; ValueError with the reason."""
+    if not isinstance(value, str):
+        raise ValueError("the url is not text")
+    if len(value) > MAX_URL_CHARACTERS:
+        raise ValueError(f"the url is over {MAX_URL_CHARACTERS:,} characters")
+    # isprintable() is false for control characters, lone surrogates and every
+    # separator but the plain space.
+    if not value.isprintable() or " " in value or "\\" in value:
+        raise ValueError("the url has a space, a control character or a backslash")
+    try:
+        parts = urlsplit(value)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("the url is not valid") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("the url must start with http:// or https:// and name a host")
+    if "@" in parts.netloc:
+        raise ValueError("the url has a user name or password")
+    return value
+
+
+def check_date(value: Any) -> str:
+    """The date, when it is a real YYYY, YYYY-MM or YYYY-MM-DD; ValueError otherwise."""
+    match = _DATE.fullmatch(value) if isinstance(value, str) else None
+    try:
+        if match is None:
+            raise ValueError
+        date(int(match[1]), int(match[2] or 1), int(match[3] or 1))
+    except ValueError:
+        raise ValueError("the date is not a real date written YYYY, YYYY-MM or YYYY-MM-DD") from None
+    return value
+
+
+def added(moment: datetime) -> str:
+    """An upload's time as it is stored: UTC, in whole seconds."""
+    return moment.astimezone(timezone.utc).strftime(_ADDED_FORMAT)
+
+
+def check_added(value: Any) -> str:
+    """The added date, when it is a real time just as `added` writes it; ValueError otherwise."""
+    if not isinstance(value, str) or not _ADDED.fullmatch(value):
+        raise ValueError("the added date is not written YYYY-MM-DDTHH:MM:SSZ")
+    datetime.strptime(value, _ADDED_FORMAT)
+    return value
+
+
+# What a metadata file may give, then everything that is stored.
+_CHECKS = {"url": check_url, "date": check_date}
+_STORED = {**_CHECKS, "added": check_added}
+_PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
+
+
+def clean(value: Any) -> dict[str, str]:
+    """The valid parts of a stored {url, date, added}. The source index can come from
+    an imported package, so a value that fails is dropped instead of trusted."""
+    kept = {}
+    for key, check in _STORED.items():
+        try:
+            kept[key] = check(value.get(key) if isinstance(value, dict) else None)
+        except ValueError:
+            pass
+    return kept
+
+
+def properties(origin: dict[str, str] | None) -> dict[str, str]:
+    """An origin as the chunk properties that hold it."""
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
+
+
+def _quoted(name: str) -> str:
+    # repr: a name can hold a newline, or a character that can't be encoded.
+    return repr(name if len(name) <= 200 else name[:200] + "...")
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"{_quoted(key)} is in it twice")
+        found[key] = value
+    return found
+
+
+def parse(data: bytes, folder: str = "") -> dict[str, dict[str, str]]:
+    """A metadata file's entries, by the logical name of the file each is for.
+    Names are relative to `folder`, the one the metadata file is in. ValueError
+    names the entry that is wrong."""
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError(f"it is over {MAX_METADATA_BYTES // 1_000_000} MB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("it is not UTF-8 text") from None
+    try:
+        content = json.loads(text, object_pairs_hook=_no_repeats)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"it is not valid JSON ({exc.msg}, line {exc.lineno})") from None
+    except RecursionError:
+        raise ValueError("it is not valid JSON (nested too deeply)") from None
+    if not isinstance(content, dict):
+        raise ValueError("it must be a JSON object of file names")
+
+    found: dict[str, dict[str, str]] = {}
+    for name, value in content.items():
+        path = posixpath.normpath(name) if name else "."
+        if path in (".", "..") or path.startswith(("/", "../")):
+            raise ValueError(f"{_quoted(name)} doesn't name a file in its folder")
+        logical = posixpath.join(folder, path)
+        if logical in found:
+            raise ValueError(f"{_quoted(name)} is in it twice")
+        if not isinstance(value, dict) or not value or not set(value) <= set(_CHECKS):
+            raise ValueError(f'{_quoted(name)} must have "url", "date" or both, and nothing else')
+        try:
+            found[logical] = {key: _CHECKS[key](value[key]) for key in value}
+        except ValueError as exc:
+            raise ValueError(f"{_quoted(name)}: {exc}") from None
+    return found
+
+
+class Collector:
+    """The metadata files of one upload."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, str]] = {}
+        self.size = 0                       # bytes of every metadata file added
+
+    def add(self, data: bytes, folder: str = "") -> None:
+        # One limit for the whole upload, so the entries kept stay bounded however
+        # many folders hold a file. One file over it keeps parse's own reason.
+        self.size += len(data)
+        if len(data) <= MAX_METADATA_BYTES < self.size:
+            raise ValueError(f"this upload's {FILE_NAME} files are over "
+                             f"{MAX_METADATA_BYTES // 1_000_000} MB together")
+        for name, value in parse(data, folder).items():
+            if self.entries.setdefault(name, value) != value:
+                raise ValueError(f"{_quoted(name)} has different values in another {FILE_NAME}")
+
+    def unmatched(self, names: Iterable[str]) -> list[str]:
+        """Lines for the job's `skipped`: entries that name no uploaded document."""
+        missing = sorted(set(self.entries) - set(names))
+        lines = [f"{_quoted(name)} (named in {FILE_NAME}, but not among the uploaded documents)"
+                 for name in missing[:_MAX_NAMED]]
+        if len(missing) > _MAX_NAMED:
+            lines.append(f"{len(missing) - _MAX_NAMED:,} more names in {FILE_NAME} "
+                         "(not among the uploaded documents)")
+        return lines
+
+
+def link(url: Any, page: int | None = None, start: float | None = None) -> str | None:
+    """The stored URL, opened at the page or second where the site supports it."""
+    try:
+        parts = urlsplit(check_url(url))
+    except ValueError:
+        return None
+    if start is not None:
+        host = parts.hostname or ""
+        if any(host == site or host.endswith("." + site) for site in _YOUTUBE):
+            return _youtube(parts, int(start))
+        if PurePosixPath(parts.path).suffix.lower() in _MEDIA and not parts.fragment:
+            return urlunsplit(parts._replace(fragment=f"t={int(start)}"))
+    elif page is not None and not parts.fragment:
+        return urlunsplit(parts._replace(fragment=f"page={page}"))
+    return url
+
+
+def _youtube(parts: SplitResult, seconds: int) -> str:
+    # The other parameters stay exactly as they were written.
+    query = [p for p in parts.query.split("&") if p and p.split("=")[0] not in ("t", "start")]
+    query.append(f"{'start' if parts.path.startswith('/embed/') else 't'}={seconds}")
+    return urlunsplit(parts._replace(query="&".join(query)))
 ```
 
 ### api/services/ingest_config.py
@@ -4185,6 +4581,7 @@ DEFAULTS = {
     "handoff_topics": [],
     "handoff_reply": None,
     "temperature": None,
+    "reference_source": None,
 }
 
 _FOLDER = "answer_configs"
@@ -4319,6 +4716,923 @@ def exists(collection: str) -> bool:
         log.warning("Invalid answer settings for %r: %s", collection, problems)
         raise InvalidAnswerSettings(collection, problems) from exc
     return True
+```
+
+### api/services/reference_source.py
+
+```python
+"""The text sources of exact references (#1107): one JSON file per source in the
+operator's read-only references folder.
+
+A collection names its source in its answer settings (`reference_source`). The
+text a reply shows for a reference comes only from that file, so a file that
+can't be used is refused, never read as "nothing there".
+
+The texts can be somebody's licensed property: no error and no log line repeats one.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import stat
+import threading
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import settings
+
+log = logging.getLogger(__name__)
+
+MAX_BYTES = 32 * 1024 * 1024
+MAX_NAMES = 2000
+MAX_NAME = 100
+MAX_LABEL = 200
+MAX_TEXT = 20000
+MAX_NUMBER = 64
+_MAX_PROBLEMS = 5
+_MAX_CACHED = 4
+_FIELDS = ("version", "label", "format", "names", "texts")
+
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# What the parser can read in a question, so an entry it could never find is refused.
+NUMBERS = {
+    "chapter_verse": re.compile(r"[1-9][0-9]{0,2}:[1-9][0-9]{0,2}"),
+    "section": re.compile(r"[0-9][0-9A-Za-z]*(?:[.\-:/][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\))*"),
+}
+# Control characters except a line break and a tab, and lone surrogates.
+_UNUSABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+_TOKEN = re.compile(r"""[,;:!?()\[\]{}]|[^\s,;:!?()\[\]{}"“”„«»]+""")
+_DASHES = "-‐‑‒–—−"
+_DASH = re.compile(f"[{_DASHES}]")
+_EDGES = ".*_'`’‘"
+
+
+class InvalidReferenceSource(Exception):
+    """A reference source can't be used. `problems` says why, by field and entry,
+    never with a text from the file."""
+
+    def __init__(self, name: str, problems: str):
+        super().__init__(f"The reference source '{name}' can't be used: {problems}.")
+        self.name = name
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class Source:
+    """One checked source. Shared between questions, so never changed."""
+    label: str
+    format: str
+    texts: dict[str, dict[str, str]]                  # full name -> number -> text, in the file's order
+    spellings: dict[tuple[str, ...], tuple[str, ...]]  # words() of a spelling -> the names that have it
+    longest: int                                      # words in the longest spelling
+    last_verse: dict[str, dict[int, int]]             # chapter_verse: name -> chapter -> last verse
+
+
+def word_key(word: str) -> str:
+    """A word as it is compared: without case, kind of dash or apostrophe, and
+    without a dot, quote or Markdown mark at its edge."""
+    word = _DASH.sub("-", unicodedata.normalize("NFC", word)).replace("’", "'")
+    return unicodedata.normalize("NFC", word.strip(_EDGES).casefold())
+
+
+def tokens(text: str) -> list[tuple[str, int, int]]:
+    """(key, start, end) of each word and punctuation mark of `text`. A dash at a
+    word's end is a mark of its own ("Rivers-4:8")."""
+    found = []
+    for match in _TOKEN.finditer(text):
+        raw, start, end = match.group(), match.start(), match.end()
+        body = raw.rstrip(_DASHES)
+        if body and body != raw:
+            found.append((word_key(body), start, start + len(body)))
+            found.append(("-", start + len(body), end))
+        else:
+            found.append((word_key(raw) if body else "-", start, end))
+    return [token for token in found if token[0]]
+
+
+def words(text: str) -> tuple[str, ...]:
+    """The comparable words of a name. Commas don't count."""
+    return tuple(key for key, _, _ in tokens(text) if key != ",")
+
+
+def _one_line(text, limit: int) -> bool:
+    return (isinstance(text, str) and 1 <= len(text) <= limit and bool(text.strip())
+            and not any(unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in text))
+
+
+def _is_name(text) -> bool:
+    return _one_line(text, MAX_NAME) and any(char.isalpha() for char in text)
+
+
+def _no_repeats(pairs: list) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _Refused("the same key appears twice in one JSON object")
+    return found
+
+
+class _Refused(Exception):
+    """What is wrong with a file, as text for InvalidReferenceSource."""
+
+
+def _parse(data: bytes) -> Source:
+    try:
+        saved = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeats)
+    except UnicodeDecodeError:
+        raise _Refused("the file is not UTF-8 text") from None
+    except (ValueError, RecursionError):
+        raise _Refused("the file is not valid JSON") from None
+    if not isinstance(saved, dict):
+        raise _Refused("the file is not a JSON object")
+    problems = [f"{field}: missing" for field in _FIELDS if field not in saved]
+    if set(saved) - set(_FIELDS):
+        problems.append(f"there is a field that isn't one of {', '.join(_FIELDS)}")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    if type(saved["version"]) is not int or saved["version"] != 1:
+        problems.append("version: must be 1")
+    if not _one_line(saved["label"], MAX_LABEL):
+        problems.append(f"label: must be one line of 1 to {MAX_LABEL} characters")
+    number = NUMBERS.get(saved["format"]) if isinstance(saved["format"], str) else None
+    if number is None:
+        problems.append("format: must be chapter_verse or section")
+    names, texts = saved["names"], saved["texts"]
+    if not isinstance(names, dict) or not 1 <= len(names) <= MAX_NAMES:
+        problems.append(f"names: must be an object with 1 to {MAX_NAMES} names")
+    if not isinstance(texts, dict):
+        problems.append("texts: must be an object")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    for place, (name, others) in enumerate(names.items(), 1):
+        if not _is_name(name) or not isinstance(others, list) or not all(map(_is_name, others)):
+            problems.append(f"names, entry {place}: must be a name and a list of its other spellings, each one line "
+                            f"of 1 to {MAX_NAME} characters with a letter")
+        elif name not in texts:
+            problems.append(f"names, entry {place}: has no texts")
+        if len(problems) >= _MAX_PROBLEMS:
+            raise _Refused("; ".join(problems))
+    for place, (name, entries) in enumerate(texts.items(), 1):
+        if name not in names:
+            problems.append(f"texts, entry {place}: its name isn't in names")
+        elif not isinstance(entries, dict) or not entries:
+            problems.append(f"texts, entry {place}: must be an object with at least one number and its text")
+        else:
+            for row, (key, text) in enumerate(entries.items(), 1):
+                if len(key) > MAX_NUMBER or not number.fullmatch(key):
+                    problems.append(f"texts, entry {place}, number {row}: isn't a number of the format "
+                                    f"{saved['format']}")
+                elif not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT or not text.strip():
+                    problems.append(f"texts, entry {place}, number {row}: the text must be 1 to {MAX_TEXT} "
+                                    "characters and not blank")
+                elif _UNUSABLE.search(text):
+                    problems.append(f"texts, entry {place}, number {row}: the text must not hold control characters "
+                                    "(a line break is \\n alone) or lone surrogates")
+                if len(problems) >= _MAX_PROBLEMS:
+                    break
+        if len(problems) >= _MAX_PROBLEMS:
+            break
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    spellings: dict[tuple[str, ...], list[str]] = {}
+    last_verse: dict[str, dict[int, int]] = {}
+    for name, others in names.items():
+        for spelling in (name, *others):
+            having = spellings.setdefault(words(spelling), [])
+            if name not in having:
+                having.append(name)
+        if saved["format"] == "chapter_verse":
+            last = last_verse.setdefault(name, {})
+            for key in texts[name]:
+                chapter, verse = map(int, key.split(":"))
+                last[chapter] = max(verse, last.get(chapter, 0))
+    return Source(label=saved["label"].strip(), format=saved["format"], texts=texts,
+                  spellings={key: tuple(having) for key, having in spellings.items()},
+                  longest=max(map(len, spellings)), last_verse=last_verse)
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _path(name: str) -> Path:
+    if not NAME.fullmatch(name):
+        raise _Refused("its name is not valid")
+    return Path(settings.references_dir) / f"{name}.json"
+
+
+# The last sources used, by path: what the file was, and the Source or what is
+# wrong with it. The lock is held while a file is read, so questions that arrive
+# together read it once.
+_cache: dict[str, tuple[tuple, Source | str]] = {}
+_lock = threading.Lock()
+
+
+def _load(name: str) -> Source:
+    path = _path(name)
+    try:
+        # A link is refused, not followed, and a pipe can't hold the request.
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise _Refused(f"there is no {name}.json in the references folder") from None
+    except OSError as exc:
+        if path.is_symlink():
+            raise _Refused("the file is not a regular file") from None
+        raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+    info = os.fstat(handle)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle)                   # before fdopen, which fails on a folder
+        raise _Refused("the file is not a regular file")
+    with os.fdopen(handle, "rb") as file:
+        known = _cache.get(str(path))
+        if known is None or known[0] != _identity(info):
+            if info.st_size > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                data = file.read(MAX_BYTES + 1)
+            except OSError as exc:
+                raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+            if len(data) > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                result: Source | str = _parse(data)
+            except _Refused as exc:
+                result = str(exc)
+            known = (_identity(info), result)
+            _cache.pop(str(path), None)
+            if _identity(os.fstat(file.fileno())) == known[0] and len(data) == info.st_size:
+                while len(_cache) >= _MAX_CACHED:
+                    del _cache[next(iter(_cache))]
+                _cache[str(path)] = known
+    if isinstance(known[1], str):
+        raise _Refused(known[1])
+    return known[1]
+
+
+def load(name: str) -> Source:
+    """The source `name`, read again only when its file changed.
+
+    Raises InvalidReferenceSource. Blocking: call it in a worker thread.
+    """
+    try:
+        with _lock:
+            return _load(name)
+    except _Refused as exc:
+        problems = str(exc)
+    log.warning("The reference source %r can't be used: %s", name, problems)
+    raise InvalidReferenceSource(name, problems)
+```
+
+### api/services/reference_lookup.py
+
+```python
+"""Exact references in a question, and their text (#1107): "Rivers 4:8" or
+"Example Code § 12-301", found by fixed rules in a collection's reference source.
+
+Code writes the text, from the source and character for character; no model sees
+or repeats it. What can't be matched for certain is refused, never guessed: a
+spelling that could be two names, a number that isn't there, a name that only
+looks like one of the source's.
+
+Nothing here logs: a question and a source's text belong in no log line.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from services.reference_source import Source, tokens
+
+MAX_REFERENCES = 20
+MAX_ENTRIES = 50
+MAX_CHARACTERS = 20000
+_MAX_STARTS = 1000        # numbers looked at in one question
+_MAX_CANDIDATES = 5       # names offered for an ambiguous reference
+_MAX_ECHO = 80            # characters of the question repeated in a reply
+_REACH = 200              # characters looked at on either side of a number
+
+ANSWER_LINE = "Answer from the documents:"
+_TOO_LONG = "This question asks for more text than can be shown at once. Please ask for fewer references."
+_ASK_AGAIN = "Please check the reference and ask again."
+
+# ── Words ─────────────────────────────────────────────────────────────────────
+#
+# English only. Words that are not part of a name when they stand next to one or
+# in front of a number. One that is missing here costs a refusal ("Paraphrase
+# Rivers 4:8" is read as an unknown name), never a wrong text; a word that could
+# begin or be a name must not be added.
+_COMMON = frozenset("""
+a about above according across after again against all almost along also although always am among an and another any
+anyone anything apply applies are around as ask at away based be because become been before begin begins being below
+beneath beside besides between beyond both bring but by call called can cannot can't check cite cited clarify
+compare compared complete concerning consider contain contains could define describe did didn't difference discuss
+display do does doesn't doing don't done down due during each either else equal even ever every exact exactly example
+examine except explain explains extract few fetch find finally first-class follow following follows for found from full
+fully further get get's give given gives go going good got had has have having he hello help her here hers hey hi him
+his how however i i'd i'll i'm i've if in including indeed instead interpret into is isn't it its it's just keep kindly
+know last let let's like list locate look lookup made make makes many may maybe me mean meaning means mention mentions
+might more most much must my near need needs neither never next no nor not note nothing now of off often ok okay on once
+one only onto open or other our out over paraphrase per perhaps please point print provide provides put question quick
+quickly quotation quote quoted quotes read reading reads recite refer reference references regarding related repeat
+reply require requires response retrieve right said same say saying says search see seen send shall share she should
+show showing shows similar simply since so some something start state stated states still study such sum summarise
+summarize summary sure take tell text than thank thanks that that's the their them then there there's therefore these
+they thing things think this those though through thus till to together too toward towards translate translation try
+turn two type under understand unless until up upon us use used uses using verify versus very via view vs want wants
+was we well were what what's whatever when where where's whereas whether which while who who's whole whom whose why will
+with within without wonder word wording words would write wrong yes yet you you're your yours answer answers
+monday tuesday wednesday thursday friday saturday sunday january february march april june july august september
+october november december today tomorrow yesterday tonight morning afternoon evening noon midnight night day days week
+weeks weekly weekday weekdays weekend month months year years daily time times hour hours minute minutes second-hand
+opens opened opening closes closed closing close starts started starting ends ended ending end arrive arrives arrived
+leave leaves left depart departs meeting meet meets appointment schedule scheduled o'clock approximately approx roughly
+nearly exceed least
+ratio ratios odds score scores scored proportion mix mixed split scale dilution dilute aspect won win wins lost lose
+beat tied tie
+english spanish french german italian portuguese latin greek hebrew
+""".split())
+# Words for a kind of text, not for one text: "the Code" is not a name.
+_GENERIC = frozenset("law laws code codes statute statutes act acts book books document documents source rule rules "
+                     "regulation regulations".split())
+_OWNED = frozenset("our my your their his her its this that these those each any a an".split())
+_ORDINALS = frozenset("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth one two three "
+                      "four five six seven eight nine ten".split())
+_ORDINAL = re.compile(r"[0-9]+(?:st|nd|rd|th)")
+_ROMAN = re.compile(r"(?=[ivxlc])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})")
+_VERSE_WORDS = frozenset("verse verses v vv chapter chapters ch chap chs".split())
+_LIST_WORDS = frozenset("and or & also then".split())
+
+# ── Numbers ───────────────────────────────────────────────────────────────────
+
+_D = r"[0-9]{1,12}"
+_DASH = r"[-‐‑‒–—−]"
+_HYPHEN = r"[-‐‑‒–−]"                     # a section number has no em dash: "§ 5—what is it?"
+_VERSE = r"(?:verses?|vv?)(?![^\W\d_])\.?"
+_CHAPTER = r"(?:chapters?|chaps?|chs?)(?![^\W\d_])\.?"
+_WITH_VERSE = (rf"(?:(?<![^\W_]){_CHAPTER}\s{{0,3}})?(?P<c3>{_D})\s{{0,3}}[,:]?\s{{0,3}}"
+               rf"(?P<word>{_VERSE})\s{{0,3}}(?P<v3>{_D})")
+_CV_START = re.compile(
+    rf"(?<![0-9])(?P<junk>(?:{_D}(?:[./]|{_DASH})){{1,4}}){_D}:{_D}"      # 4-5:8, 10.0.0.1:80: no reference in it
+    rf"|{_WITH_VERSE}"
+    rf"|(?<![0-9])(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})"
+    rf"|(?<![0-9])(?<![0-9][.:/])(?P<c2>{_D})\.(?P<v2>{_D})", re.IGNORECASE)
+_CV_NEXT = re.compile(
+    rf"(?P<mark>(?:(?:{_VERSE}|{_CHAPTER})\s{{0,3}}){{0,2}})"
+    rf"(?:{_WITH_VERSE}|(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})|(?P<c2>{_D})\.(?P<v2>{_D})|(?P<v>{_D}))",
+    re.IGNORECASE)
+# What makes a number another one than it seems: 4:8a, 4:8:2, 4:8ff.
+_CV_BAD_END = re.compile(r"(?:[^\W\d]|[.:/][0-9]|\s?ff?\b)[\w:./]{0,40}", re.IGNORECASE)
+
+_GROUP = r"\([0-9A-Za-z]{1,10}(?:[.\-][0-9A-Za-z]{1,10}){0,3}\)"
+_LATER_GROUP = r"\s\((?:[A-Za-z]|[0-9]{1,3}|[ivxlc]{1,6}|[IVXLC]{1,6})\)"
+_SECTION_NUMBER = (rf"[0-9][0-9A-Za-z]{{0,30}}(?:(?:[.:/]|{_HYPHEN})[0-9A-Za-z]{{1,30}}){{0,10}}"
+                   rf"(?:{_GROUP}){{0,10}}(?:{_LATER_GROUP}){{0,10}}")
+_MARK = r"(?:§§?|(?<![^\W_])(?:sections?|secs?)\b\.?)"
+_SECTION_START = re.compile(
+    rf"(?P<mark>{_MARK})\s{{0,3}}(?P<marked>{_SECTION_NUMBER})"
+    rf"|(?<![0-9])(?<![0-9][.:/\-])(?P<plain>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_NEXT = re.compile(rf"(?P<mark>(?:{_MARK}\s{{0,3}})?)(?P<number>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_BAD_END = re.compile(
+    rf"(?:\w|[.:/(][0-9A-Za-z]|{_HYPHEN}[0-9A-Za-z]|—[0-9])[\w.:/()\-]{{0,40}}"
+    rf"|\s{{0,2}},?\s{{0,2}}et\.?\s{{0,2}}seq\b\.?"
+    rf"|\s{{1,3}}{_DASH}\s{{1,3}}(?:{_MARK}\s{{0,3}})?{_SECTION_NUMBER}", re.IGNORECASE)
+# "12-301(a) and (b)": a part of a section that is named without its number.
+_SECTION_PART = re.compile(rf"(?:{_GROUP}){{1,5}}")
+
+_RANGE = re.compile(rf"\s{{0,3}}(?:{_DASH}|\b(?:to|through|thru)\b)\s{{0,3}}", re.IGNORECASE)
+_RANGE_WORD = re.compile(r"\s{0,3}\b(?:to|through|thru)\b\s{0,3}", re.IGNORECASE)
+_MORE = re.compile(r"\s{0,3}(?:[,;]\s{0,3}(?:(?:and|or)\b|&)?|(?:and|or)\b|&)\s{0,3}", re.IGNORECASE)
+# A number with no mark of its own belongs to the list only when no word follows it.
+_LIST_GOES_ON = re.compile(rf"\s*(?:$|[.,;:?!)\]}}\"'”’*_]|(?:and|or|to|through|thru)\b|&|{_DASH})", re.IGNORECASE)
+
+_CLOCK = re.compile(r"\s{0,2}(?:[ap]\.?\s?m\b|o['’]?clock\b)", re.IGNORECASE)
+_AMOUNT = re.compile(r"\s{0,2}(?:%|percent\b|(?:hundred|thousand|million|billion|trillion)\b)", re.IGNORECASE)
+_MEASURE = re.compile(
+    r"\s{0,2}(?:%|h(?:ou)?rs?\b|h\b|min(?:ute)?s?\b|sec(?:ond)?s\b|noon\b|[ecmp][sd]?t\b|utc\b|gmt\b"
+    r"|ratio\b|odds\b|split\b|mix\b|scale\b|score\b|win\b|lead\b|victory\b|majority\b|proportions?\b|dilution\b)",
+    re.IGNORECASE)
+_AFTER = re.compile(r"\s{0,3}(?P<comma>[,(]?)\s{0,3}(?:(?P<link>of|in|from|under)\b\s{0,3})?", re.IGNORECASE)
+
+
+# ── What was found ────────────────────────────────────────────────────────────
+
+@dataclass
+class _Entry:
+    """One number or range of a reference, as the question has it."""
+    start: int
+    end: int
+    first: str | None                  # None: can't be a number of the source
+    last: str | None = None            # the end of a range
+    bad: bool = False
+
+
+@dataclass
+class _Reference:
+    names: tuple[str, ...]             # the names it could mean; none: one the source doesn't have
+    entry: _Entry
+    echo: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """`text` is written by code: the found texts, or with `complete` False the
+    whole reply. `shown` names what it shows, for the model's instructions."""
+    text: str
+    complete: bool
+    shown: tuple[str, ...] = field(default=())
+
+
+class _TooMany(Exception):
+    """Over a limit: more references, entries or characters than one reply shows."""
+
+
+# ── Names ─────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class _Word:
+    key: str
+    raw: str
+    start: int
+    end: int
+
+    @property
+    def mark(self) -> bool:
+        """Punctuation, or a word without a letter or digit."""
+        return not any(char.isalnum() for char in self.key)
+
+    @property
+    def capital(self) -> bool:
+        return next((char.isupper() for char in self.raw if char.isalpha()), False)
+
+    @property
+    def common(self) -> bool:
+        return self.key.removesuffix("'s") in _COMMON or (self.key == "may" and not self.capital)
+
+    @property
+    def number(self) -> bool:
+        """A number or ordinal, as in "2 Rivers" and "Second Rivers"."""
+        if self.key == "i":
+            return False
+        roman = _ROMAN.fullmatch(self.key) and (len(self.key) > 1 or self.capital)
+        return bool(self.key.isdigit() or self.key in _ORDINALS or _ORDINAL.fullmatch(self.key) or roman)
+
+    @property
+    def ends_sentence(self) -> bool:
+        """A dot after a longer word ends a sentence; after a short one it may be an abbreviation."""
+        return self.raw.endswith(".") and len(self.key) > 4
+
+    @property
+    def distinctive(self) -> bool:
+        """Next to a known name it makes another one of it."""
+        return not self.mark and (self.number or (self.capital and not self.common))
+
+
+def _words(text: str, start: int, end: int) -> list[_Word]:
+    return [_Word(key, text[start + a:start + b], start + a, start + b) for key, a, b in tokens(text[start:end])]
+
+
+def _words_before(text: str, floor: int, end: int) -> list[_Word]:
+    start = max(floor, end - _REACH)
+    found = _words(text, start, end)
+    # The first word may be the end of a longer one, which was cut off.
+    return found[1:] if start > floor else found
+
+
+def _words_after(text: str, start: int) -> list[_Word]:
+    end = min(len(text), start + _REACH)
+    found = _words(text, start, end)
+    return found[:-1] if end < len(text) else found
+
+
+def _known_before(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that ends `found`: its names, and the place of its first word."""
+    best, key = None, ()
+    for place in range(len(found) - 1, -1, -1):
+        if found[place].key == ",":
+            if place == len(found) - 1:
+                return None
+            continue
+        key = (found[place].key, *key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place
+    return best
+
+
+def _known_after(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that begins `found`: its names, and the place after its last word."""
+    best, key = None, ()
+    for place, word in enumerate(found):
+        if word.key == ",":
+            if place == 0:
+                return None
+            continue
+        key = (*key, word.key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place + 1
+    return best
+
+
+# What the words around a number say about its name.
+_NAMELESS = "nameless"
+_NO_REFERENCE = "no reference"
+
+
+@dataclass(frozen=True)
+class _Name:
+    names: tuple[str, ...]
+    start: int
+    end: int
+    near: bool = False                      # a known name, made another one by the word in front of it
+
+
+def _unknown_start(found: list[_Word], place: int) -> int:
+    """Where an unknown name that ends at `place` starts, for the reply: the
+    capitalized words and numbers in front belong to it."""
+    while place > 0 and found[place - 1].distinctive and not found[place - 1].ends_sentence:
+        place -= 1
+    return found[place].start
+
+
+def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | str:
+    """The name in front of a number, from the words in front of it. `marked`: the
+    number has a word or sign of its own (verse, section, §)."""
+    verses = source.format == "chapter_verse"
+    end = found[-1].end if found else 0
+    gap = False                             # punctuation between the name and the number
+    while found:
+        known = _known_before(source, found)
+        if known:
+            names, place = known
+            before = found[place - 1] if place else None
+            if before and before.distinctive and not before.ends_sentence:
+                return _Name((), _unknown_start(found, place - 1), end, near=True)
+            return _Name(names, found[place].start, end)
+        last = found[-1]
+        if verses and last.key in _VERSE_WORDS:
+            marked = True
+        elif last.mark and last.key in (",", ":", "(", "-") and not gap:
+            gap = True
+        else:
+            break
+        found = found[:-1]
+    if not found or (gap and not marked):
+        return _NAMELESS
+    last = found[-1]
+    if last.mark or (last.ends_sentence and not verses):
+        return _NAMELESS
+    place = len(found) - 1
+    if last.key in _GENERIC:
+        # "the Code § 5" names nothing; "Water Code § 5" names another one.
+        before = found[place - 1] if place else None
+        if before and before.distinctive:
+            return _Name((), _unknown_start(found, place - 1), end)
+        return _NAMELESS
+    if last.common:
+        return _NAMELESS
+    if not any(char.isalpha() for char in last.key):
+        year = last.key.isdigit() and len(last.key) == 4
+        return _Name((), _unknown_start(found, place), end) if marked and not year else _NAMELESS
+    if verses or last.capital or last.number:
+        return _Name((), _unknown_start(found, place), end)
+    return _NO_REFERENCE                    # "our lease, section 5"
+
+
+def _name_after(source: Source, text: str, position: int, only_linked: bool = False) -> _Name | str:
+    """The name behind a number: "section 12-301 of the Example Code"."""
+    match = _AFTER.match(text, position)
+    link = (match["link"] or "").lower()
+    if only_linked and not link:
+        return _NAMELESS
+    found = _words_after(text, match.end())
+    owned = the = False
+    while found and found[0].key in _OWNED | {"the"} and not _known_after(source, found):
+        owned, the = owned or found[0].key in _OWNED, the or found[0].key == "the"
+        found = found[1:]
+    if not found or found[0].mark:
+        return _NAMELESS
+
+    def unknown(place: int) -> _Name:
+        while place < len(found) and found[place].distinctive:
+            place += 1
+        return _Name((), position, found[max(place, 1) - 1].end)
+
+    known = _known_after(source, found)
+    if known:
+        names, place = known
+        behind = found[place] if place < len(found) else None
+        if not link and behind and (behind.number or behind.key in ("§", "§§", "section", "chapter", "verse")):
+            return _NAMELESS                # the next reference's name: "verse 4:8, Rivers 5:1"
+        if behind and not found[place - 1].ends_sentence:
+            if behind.distinctive:
+                return unknown(place)
+            if behind.key == "of" and place + 1 < len(found) and found[place + 1].distinctive:
+                return unknown(place + 1)  # "section 5 of the Example Code of Elsewhere"
+        return _Name(names, position, found[place - 1].end)
+    first = found[0]
+    if first.key in _GENERIC:
+        behind = found[1:3]
+        if behind and (behind[0].distinctive
+                       or (behind[0].key == "of" and len(behind) > 1 and behind[1].distinctive)):
+            return unknown(1 if behind[0].distinctive else 2)
+        return _NO_REFERENCE if owned and not the else _NAMELESS
+    if first.distinctive and (link or the or not match["comma"] or not first.number):
+        return unknown(0)
+    if first.capital or first.common:
+        return _NAMELESS
+    if link == "of" or (link and (owned or the)):
+        return _NO_REFERENCE                # "section 5 of our lease"
+    return _NAMELESS
+
+
+# ── Numbers of each format ────────────────────────────────────────────────────
+
+def _verse(chapter: str, verse: str) -> str | None:
+    """The number as a source has it; leading zeros don't count."""
+    chapter, verse = chapter.lstrip("0"), verse.lstrip("0")
+    return f"{chapter}:{verse}" if 1 <= len(chapter) <= 3 and 1 <= len(verse) <= 3 else None
+
+
+def _verse_of(match: re.Match, chapter: str | None = None) -> str | None:
+    for c, v in (("c3", "v3"), ("c1", "v1"), ("c2", "v2")):
+        if match[c] is not None:
+            return _verse(match[c], match[v])
+    return _verse(chapter or "", match["v"])
+
+
+def _section(number: str) -> str | None:
+    number = re.sub(_HYPHEN, "-", re.sub(r"\s", "", number))
+    return number if len(number) <= 64 else None
+
+
+def _finish(text: str, entry: _Entry, bad_end: re.Pattern) -> bool:
+    """Marks `entry` when what follows makes another number of it."""
+    tail = bad_end.match(text, entry.end)
+    if tail:
+        entry.end, entry.bad = tail.end(), True
+    return entry.bad
+
+
+def _verse_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    """The entry that starts at `start`, and those listed after it."""
+    dotted = start["c2"] is not None
+    entry = _Entry(start.start(), start.end(), None if start["junk"] else _verse_of(start), bad=bool(start["junk"]))
+    entries = [entry]
+    while True:
+        chapter = entry.first.split(":")[0] if entry.first else None
+        if _finish(text, entry, _CV_BAD_END):
+            break
+        link = _RANGE.match(text, entry.end)
+        until = _CV_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _verse_of(until, chapter)
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if entry.last:
+                chapter = entry.last.split(":")[0]
+            if _finish(text, entry, _CV_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        following = _CV_NEXT.match(text, link.end()) if link else None
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if following["v"] is not None and not following["mark"] and not _LIST_GOES_ON.match(text, following.end()) \
+                and not re.match(r"[a-z]\b", text[following.end():following.end() + 2]):
+            break
+        if following["c2"] is not None and not dotted and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break                          # "Rivers 4:8 and verse 5:1 of Lakes"
+        entry = _Entry(following.start(), following.end(), _verse_of(following, chapter))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _section_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    entry = _Entry(start.start(), start.end(), _section(start["marked"] or start["plain"]))
+    entries = [entry]
+    while not _finish(text, entry, _SECTION_BAD_END):
+        link = _RANGE_WORD.match(text, entry.end)
+        until = _SECTION_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _section(until["number"])
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if _finish(text, entry, _SECTION_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        if not link:
+            break
+        part = _SECTION_PART.match(text, link.end())
+        if part:
+            entry = _Entry(part.start(), part.end(), None, bad=True)
+            entries.append(entry)
+            break
+        following = _SECTION_NEXT.match(text, link.end())
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if not following["mark"] and following["number"].isalnum() and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break
+        entry = _Entry(following.start(), following.end(), _section(following["number"]))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _joined(text: str, start: int, end: int) -> bool:
+    """Only a comma, "and" or the like between two references."""
+    return all(word.key in _LIST_WORDS or word.key in (",", ";") or word.key in _VERSE_WORDS
+               for word in _words(text, start, end))
+
+
+def _is_time(text: str, match: re.Match, entries: list[_Entry]) -> bool:
+    """10:05, 4:30:15, 3:1 odds, 10.0.0.1:80: with no known name these are no references."""
+    if match["junk"] or match["c1"] is None:
+        return bool(match["junk"])
+    return (match["v1"].startswith("0") or bool(re.match(r":[0-9]{2}", text[match.end():match.end() + 3]))
+            or any(_CLOCK.match(text, end) or _MEASURE.match(text, end)
+                   for end in (match.end(), *(entry.end for entry in entries))))
+
+
+def _references(question: str, source: Source) -> list[_Reference]:
+    """Every reference in `question`, in its order. Raises _TooMany."""
+    verses = source.format == "chapter_verse"
+    starts = _CV_START if verses else _SECTION_START
+    read = _verse_entries if verses else _section_entries
+    found: list[_Reference] = []
+    # `floor`: what is before it belongs to another number, so no name starts there.
+    position = floor = seen = 0
+    previous: _Name | None = None
+    while match := starts.search(question, position):
+        seen += 1
+        if seen > _MAX_STARTS:
+            raise _TooMany
+        position = match.end()
+        if not verses and match["plain"] and match["plain"].isalnum():
+            continue                       # "Example Code 5": no section mark, so no reference
+        before = _words_before(question, floor, match.start())
+        floor = position
+        if _CLOCK.match(question, position):
+            continue
+        # Kinds of numbers that are references only with a known name, and those
+        # with a word or sign of their own, which can do without one.
+        if verses:
+            needs_name = match["c2"] is not None or (
+                match["c3"] is not None and match[0][0].isdigit() and not match["word"].lower().startswith("verse"))
+            marked = not needs_name and (match["c3"] is not None or (bool(before) and before[-1].key in _VERSE_WORDS))
+        else:
+            needs_name, marked = match["plain"] is not None, match["plain"] is None
+        name = _name_before(source, before, marked)
+        known = isinstance(name, _Name) and (bool(name.names) or name.near)
+        if name == _NO_REFERENCE or (needs_name and not known):
+            continue
+        if verses and match["c2"] is not None and _AMOUNT.match(question, position):
+            continue
+        entries = read(source, question, match, isinstance(name, _Name))
+        if verses and not known and not marked and (
+                name == _NAMELESS or _is_time(question, match, entries) or _one_letter(before, match.start())):
+            continue
+        behind = False
+        start = _mark_start(before, match.start()) if verses else match.start()
+        if name == _NAMELESS:
+            name = _name_after(source, question, entries[-1].end)
+            behind = isinstance(name, _Name)
+            if name == _NO_REFERENCE:
+                floor = position = entries[-1].end
+                continue
+            if not behind:
+                since = before[0].start if before else start
+                name = previous if previous and _joined(question, since, match.start()) \
+                    else _Name(tuple(source.texts), start, start)
+        for place, entry in enumerate(entries):
+            shown = question[entry.start:entry.end]
+            if behind:
+                shown = question[start:entry.end] if place == 0 else shown
+                shown += question[name.start:name.end]
+            elif place == 0 and name is not previous:
+                shown = question[name.start:entry.end]
+            elif name.start < name.end:
+                shown = f"{question[name.start:name.end]} {shown}"
+            found.append(_Reference(name.names, entry, _echo(shown)))
+            if len(found) > MAX_REFERENCES:
+                raise _TooMany
+        previous = name
+        floor = position = max(entries[-1].end, name.end)
+    return found
+
+
+def _mark_start(before: list[_Word], start: int) -> int:
+    """Where "chapter" or "verse" in front of a number starts, for the reply."""
+    for word in reversed(before):
+        if word.key not in _VERSE_WORDS:
+            break
+        start = word.start
+    return start
+
+
+def _one_letter(before: list[_Word], end: int) -> bool:
+    """T14:30, 2026-12-16T14:30: a letter written against the number is no name."""
+    return bool(before) and before[-1].end == end and (
+        len(before[-1].key) == 1 or any(char.isdigit() for char in before[-1].key))
+
+
+def _echo(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= _MAX_ECHO else text[:_MAX_ECHO - 1].rstrip() + "…"
+
+
+# ── The source's texts ────────────────────────────────────────────────────────
+
+def _verses_between(source: Source, name: str, first: str, last: str) -> list[str] | None:
+    """Every verse from `first` to `last`, or None when one is missing."""
+    texts, lasts = source.texts[name], source.last_verse[name]
+    (chapter, verse), (end_chapter, end_verse) = (tuple(map(int, number.split(":"))) for number in (first, last))
+    if (end_chapter, end_verse) < (chapter, verse) or first not in texts or last not in texts:
+        return None
+    found: list[str] = []
+    while chapter <= end_chapter:
+        if chapter not in lasts:
+            return None
+        for number in range(verse, (end_verse if chapter == end_chapter else lasts[chapter]) + 1):
+            if f"{chapter}:{number}" not in texts:
+                return None
+            found.append(f"{chapter}:{number}")
+        chapter, verse = chapter + 1, 1
+    return found
+
+
+def _numbers(source: Source, name: str, entry: _Entry) -> list[str] | None:
+    """The numbers of `name` that `entry` asks for, or None: not found."""
+    texts = source.texts[name]
+    if entry.bad or entry.first not in texts:
+        return None
+    if entry.last is None:
+        return [entry.first]
+    if entry.last not in texts:
+        return None
+    if source.format == "chapter_verse":
+        return _verses_between(source, name, entry.first, entry.last)
+    order = list(texts)
+    first, last = order.index(entry.first), order.index(entry.last)
+    return order[first:last + 1] if first <= last else None
+
+
+def _label(name: str, numbers: list[str]) -> str:
+    return f"{name} {numbers[0]}" if len(numbers) == 1 else f"{name} {numbers[0]} to {numbers[-1]}"
+
+
+def look_up(question: str, source: Source) -> Lookup | None:
+    """The text of every reference in `question`, or what stands in the way of it.
+    None when the question has no reference."""
+    blocks: dict[tuple[str, str], str] = {}
+    problems: list[str] = []
+    missing = False
+    try:
+        references = _references(question, source)
+        if not references:
+            return None
+        characters = 0
+        for reference in references:
+            having = {name: numbers for name in reference.names
+                      if (numbers := _numbers(source, name, reference.entry)) is not None}
+            if not having:
+                missing = True
+                problems.append(f'"{reference.echo}" was not found in {source.label}.')
+                continue
+            if len(reference.names) > 1:
+                candidates = ", ".join(_label(name, having[name]) for name in list(having)[:_MAX_CANDIDATES])
+                problems.append(f'"{reference.echo}" could mean more than one text in {source.label}: {candidates}. '
+                                "Please name the one you mean.")
+                continue
+            (name, numbers), = having.items()
+            for number in numbers:
+                if (name, number) in blocks:
+                    continue
+                text = source.texts[name][number]
+                characters += len(text)
+                if len(blocks) >= MAX_ENTRIES or characters > MAX_CHARACTERS:
+                    raise _TooMany
+                blocks[name, number] = f"{name} {number} (source: {source.label})\n{text}"
+    except _TooMany:
+        return Lookup(_TOO_LONG, False)
+    if not problems:
+        return Lookup("\n\n".join(blocks.values()), True, tuple(f"{name} {number}" for name, number in blocks))
+    lines = list(dict.fromkeys(problems)) + ([_ASK_AGAIN] if missing else [])
+    return Lookup("\n\n".join([*blocks.values(), "\n".join(lines)]), False)
 ```
 
 ### api/services/batch_write.py
@@ -5036,7 +6350,7 @@ DISTANCE_MAP = {
     "l2-squared": VectorDistances.L2_SQUARED,
 }
 
-COLLECTION_PROPERTIES = [
+STANDARD_PROPERTIES = [
     Property(name="content", data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
     Property(name="source_file", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
     Property(name="source_type", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
@@ -5046,6 +6360,28 @@ COLLECTION_PROPERTIES = [
     Property(name="chunk_overlap", data_type=DataType.INT, index_filterable=True),
     Property(name="created_at", data_type=DataType.DATE, index_filterable=True),
 ]
+
+# Where a passage comes from, for its citation (#1108). Optional: a value that
+# isn't known is left out. Kept out of embeddings, keyword search and filters.
+CITATION_PROPERTIES = [
+    Property(name="source_url", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # Text, because it can be a year, a year and month, or a full date.
+    Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
+    Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+    Property(name="end_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+]
+CITATION_FIELDS = tuple(p.name for p in CITATION_PROPERTIES)
+
+COLLECTION_PROPERTIES = STANDARD_PROPERTIES + CITATION_PROPERTIES
 
 
 def get_client() -> weaviate.WeaviateClient:
@@ -5353,9 +6689,12 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
     # Property names/types and skip/name flags also determine provider input.
     # Refuse unknown module options and custom properties instead of copying
     # old vectors into the fixed schema with different future insert rules.
+    # A collection from before the citation properties may lack them (#1108).
     expected_properties = {p.name: p._to_dict() for p in COLLECTION_PROPERTIES}
     properties = list(getattr(cfg, "properties", None) or [])
-    compatible = compatible and len(properties) == len(expected_properties) and {p.name for p in properties} == set(expected_properties)
+    names = {p.name for p in properties}
+    compatible = (compatible and len(properties) == len(names)
+                  and {p.name for p in STANDARD_PROPERTIES} <= names <= set(expected_properties))
     for prop in properties:
         expected = expected_properties.get(prop.name)
         rules = getattr(prop, "vectorizer_config", None)
@@ -5373,6 +6712,38 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
                          "re-embed with the configured model first")
 
 
+def _add_citation_properties(coll) -> list[str]:
+    """Add the citation properties a standard collection lacks (#1108), and return
+    their names. Only the schema changes: no object is written or re-embedded. A
+    collection without all the standard properties isn't ours and is left alone."""
+    cfg = telemetry.call("weaviate.config", coll.config.get)
+    present = {p.name for p in getattr(cfg, "properties", None) or []}
+    if not {p.name for p in STANDARD_PROPERTIES} <= present:
+        return []
+    missing = [p for p in CITATION_PROPERTIES if p.name not in present]
+    for prop in missing:
+        telemetry.call("weaviate.config", coll.config.add_property, prop)
+    return [p.name for p in missing]
+
+
+@collection_writes.serialized("name")
+def _upgrade_collection_sync(name: str) -> list[str]:
+    return _add_citation_properties(get_client().collections.get(name))
+
+
+def upgrade_collections() -> list[str]:
+    """Give every existing collection the citation properties (#1108); the names
+    of those changed. One that fails is logged and gets them when a passage that
+    needs them is stored."""
+    upgraded = []
+    for name in sorted(telemetry.call("weaviate.list", get_client().collections.list_all, simple=True)):
+        try:
+            if _upgrade_collection_sync(name):
+                upgraded.append(name)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to collection %r", name)
+    return upgraded
+
 
 # Just after a collection is created under a name that was dropped moments
 # earlier, Weaviate can reject writes until the new index is loaded.
@@ -5386,6 +6757,9 @@ _INSERT_RETRY_DELAY = 1.0
 def _insert_chunks_sync(collection_name: str, chunks: list[dict]) -> None:
     client = get_client()
     coll = client.collections.get(collection_name)
+    if any(chunk.get(field) is not None for chunk in chunks for field in CITATION_FIELDS):
+        # Added here too in case the startup upgrade didn't reach this one (#1108).
+        _add_citation_properties(coll)
     for attempt in range(1, _INSERT_ATTEMPTS + 1):
         try:
             # The writer verifies persisted records and removes only UUIDs
@@ -5609,6 +6983,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -5619,16 +7009,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5648,16 +7032,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5677,17 +7055,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 
@@ -5818,9 +7190,11 @@ def same_model(a: str, b: str) -> bool:
 
 
 def required_models() -> list[str]:
-    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    """The embedding, answer and build models, `name:tag`, each once, in that order.
+    The answer model isn't needed when the Anthropic API answers (#1105)."""
     seen: list[str] = []
-    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+    answer = () if settings.hosted_answers else (settings.answer_model,)
+    for model in (settings.embed_model, *answer, settings.build_model):
         if tagged(model) not in seen:
             seen.append(tagged(model))
     return seen
@@ -5875,9 +7249,13 @@ async def loaded_models() -> list[dict]:
 async def check_health(with_version: bool = True) -> dict:
     """`llm` is the answer model, `build_llm` the build model (#671). A model is
     present only when Ollama lists its exact `name:tag` (#673). `with_version`
-    adds `version` (`GET /api/version`), for /health/details."""
+    adds `version` (`GET /api/version`), for /health/details. With hosted answers
+    (#1105) `llm` names the Claude model and is never checked: a call costs money,
+    and an outage there must not mark this stack unhealthy."""
     answer, build = settings.answer_model, settings.build_model
-    same = same_model(answer, build)
+    hosted = ({"status": "ok", "latency_ms": None, "model": settings.anthropic_model,
+               "provider": "anthropic"} if settings.hosted_answers else None)
+    same = hosted is None and same_model(answer, build)
     start = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -5890,7 +7268,7 @@ async def check_health(with_version: bool = True) -> dict:
                 ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
-            result = {"llm": entry(answer), "build_llm": entry(build),
+            result = {"llm": hosted or entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
@@ -5898,7 +7276,7 @@ async def check_health(with_version: bool = True) -> dict:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
         return {
-            "llm": {"status": "error", "latency_ms": latency_ms, "model": answer},
+            "llm": hosted or {"status": "error", "latency_ms": latency_ms, "model": answer},
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
@@ -5908,6 +7286,145 @@ async def check_health(with_version: bool = True) -> dict:
     if with_version:
         result["version"] = await version()
     return result
+```
+
+### api/services/anthropic_client.py
+
+```python
+"""The optional hosted answer model (#1105): Claude through the Anthropic API.
+
+Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
+(its rewrite and its answer). Each question, the passages retrieved for it
+(with their source file names in the engineer format), the collection's
+answer instructions (#1106) and the names of the references shown (#1107, never
+their text) leave this host; embeddings and every other model call stay with Ollama.
+
+Nothing here may log, or pass on, the API key, a request's text or Anthropic's
+response body: an exception from the SDK holds the body, so none leaves here.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from config import settings
+from services import telemetry
+
+_log = logging.getLogger(__name__)
+
+# Fixed, so no ANTHROPIC_BASE_URL in the environment can send the key and the
+# passages elsewhere.
+BASE_URL = "https://api.anthropic.com"
+# The model's thinking counts towards it, so it is far above an answer's length.
+MAX_TOKENS = 16000
+ATTEMPT_SECONDS = 120.0
+CONNECT_SECONDS = 5.0
+MAX_RETRIES = 2
+# One call, its retries and waits included: a question makes two, and the proxy
+# gives it 300 s.
+CALL_SECONDS = 140.0
+
+# AnswerModelError.reason by HTTP status. 408, 409 and 5xx are `unavailable`,
+# and any other status is `request_refused`.
+_REASONS = {401: "key_refused", 403: "key_refused", 402: "billing", 404: "model_not_found",
+            429: "rate_limited", 408: "unavailable", 409: "unavailable"}
+
+# The stop reasons a log line may name; anything else is logged without its text.
+_STOPS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn",
+          "model_context_window_exceeded"}
+
+
+class AnswerModelError(Exception):
+    """The hosted model gave no usable answer. `reason` is one of `unavailable`,
+    `rate_limited`, `key_refused`, `billing`, `model_not_found`,
+    `request_refused`, `declined` and `incomplete`."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _sdk():
+    """The SDK, imported on first use so that an instance answering with Ollama never loads it."""
+    import anthropic
+    # At DEBUG these log whole requests, and ANTHROPIC_LOG or a root logger set
+    # to DEBUG would turn that on.
+    for name in ("anthropic", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return anthropic
+
+
+def _http_client(sdk):
+    # The SDK's own client follows redirects, which could carry the key to another host.
+    return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
+
+
+async def _send(sdk, system: str, user: str):
+    async with sdk.AsyncAnthropic(
+        api_key=settings.anthropic_api_key.get_secret_value(),
+        base_url=BASE_URL,
+        timeout=sdk.Timeout(ATTEMPT_SECONDS, connect=CONNECT_SECONDS),
+        max_retries=MAX_RETRIES,
+        http_client=_http_client(sdk),
+        # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
+        open_telemetry={"traces": False, "propagation": False},
+    ) as client:
+        return await client.messages.create(
+            model=settings.anthropic_model,
+            max_tokens=MAX_TOKENS,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+
+
+def _failure(reason: str, kind: str, status=None, request_id=None,
+             cause: Exception | None = None) -> AnswerModelError:
+    """The error to raise, after its one log line. `cause` is a blank exception
+    that only tells telemetry a timeout from a connection failure."""
+    if not (isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id)):
+        request_id = None
+    _log.warning("The Anthropic API gave no answer: %s (%s, HTTP status %s, request ID %s)",
+                 reason, kind, status or "none", request_id or "none")
+    error = AnswerModelError(reason)
+    error.__cause__ = cause
+    return error
+
+
+def _failed_call(sdk, exc: Exception) -> AnswerModelError:
+    kind = type(exc).__name__
+    if isinstance(exc, (TimeoutError, sdk.APITimeoutError)):
+        return _failure("unavailable", kind, cause=TimeoutError())
+    if isinstance(exc, sdk.APIConnectionError):
+        return _failure("unavailable", kind, cause=ConnectionError())
+    if isinstance(exc, sdk.APIStatusError):
+        status = exc.status_code
+        reason = "unavailable" if status >= 500 else _REASONS.get(status, "request_refused")
+        return _failure(reason, kind, status, exc.request_id)
+    return _failure("unavailable", kind)      # a reply that can't be read
+
+
+@telemetry.traced("anthropic.chat")
+async def chat(system: str, user: str) -> str:
+    """The hosted model's reply to one system and one user text, or AnswerModelError."""
+    sdk = await asyncio.to_thread(_sdk)
+    failure = None
+    try:
+        message = await asyncio.wait_for(_send(sdk, system, user), CALL_SECONDS)
+        if not isinstance(message, sdk.types.Message) or getattr(message, "type", None) != "message":
+            raise TypeError("not a message")
+        stop, request_id = message.stop_reason, message._request_id
+        # Only text: a thinking block is never returned, logged or stored.
+        text = "".join(block.text for block in message.content if block.type == "text")
+    except Exception as exc:                          # noqa: BLE001
+        failure = _failed_call(sdk, exc)
+    if failure is not None:
+        raise failure           # outside the handler, so it doesn't carry the SDK's exception
+    if stop == "refusal":
+        raise _failure("declined", "refusal", 200, request_id)
+    if stop != "end_turn" or not text.strip():
+        raise _failure("incomplete", f"stop reason {stop if stop in _STOPS else 'unknown'}", 200, request_id)
+    return text
 ```
 
 ### api/services/ollama_startup.py
@@ -6017,6 +7534,19 @@ def _get_semantic_model():
     return _semantic_model
 
 
+class Merged(str):
+    """Chunks joined by _enforce_min_chunk_size. Their text can overlap in the
+    file, so each piece's own position is looked up (#1108, positions.locate)."""
+
+    pieces: list[str]
+
+
+def _join(first: str, second: str) -> Merged:
+    joined = Merged(first + " " + second)
+    joined.pieces = [*getattr(first, "pieces", [first]), second]
+    return joined
+
+
 def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
     if not chunks or min_size <= 0:
         return chunks
@@ -6025,7 +7555,7 @@ def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
         # Merge a short chunk into the previous one, unless that would take the
         # previous one over the ceiling: then it stays short rather than long.
         if len(chunk) < min_size and result and len(result[-1]) + 1 + len(chunk) <= MAX_CHUNK_CHARACTERS:
-            result[-1] = result[-1] + " " + chunk
+            result[-1] = _join(result[-1], chunk)
         else:
             result.append(chunk)
     return [c for c in result if c.strip()] or chunks
@@ -6039,6 +7569,10 @@ def _cap_chunk_length(chunks: list[str]) -> list[str]:
     """
     capped: list[str] = []
     for chunk in chunks:
+        if len(chunk) <= MAX_CHUNK_CHARACTERS:
+            if chunk:
+                capped.append(chunk)                # as it is: it may be a Merged
+            continue
         start, end = 0, len(chunk)
         while end - start > MAX_CHUNK_CHARACTERS:
             limit = start + MAX_CHUNK_CHARACTERS
@@ -6319,7 +7853,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from services import chunker
+from services import chunker, positions
 from services.chunker import ChunkLimitError
 
 _BLOCK = 1024 * 1024
@@ -6362,7 +7896,7 @@ class Settings:
 # ── types ────────────────────────────────────────────────────────────────────
 
 def file_type(path: Path) -> str:
-    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`)."""
+    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`, `.srt`, `.vtt`)."""
     from services import ingest_pipeline as ip
     if ip._is_jsonl(path.name):
         return "jsonl"
@@ -6495,11 +8029,17 @@ def _cut_text(text: str, limit: int) -> list[str]:
 
 
 def _new_element(element: Any, text: str) -> Any:
+    """A piece of a cut element, which keeps its page or its time (#1108)."""
+    if hasattr(element, "with_text"):
+        return element.with_text(text)
     try:
-        return type(element)(text=text)
+        piece = type(element)(text=text)
     except Exception:
         from unstructured.documents.elements import Text
-        return Text(text=text)
+        piece = Text(text=text)
+    if hasattr(element, "metadata"):
+        piece.metadata = element.metadata
+    return piece
 
 
 def _csv_row(cells: list[str], dialect: Any) -> str:
@@ -6779,7 +8319,7 @@ def _chunk_units(source: _Source, units: list[Unit]) -> Iterator[list[str]]:
             raise
         yield from _chunk_units(source, pieces)
         return
-    yield chunks
+    yield positions.locate(source.path, chunks, elements, source.settings)
 
 
 # ── a file (S2, S3.1) ────────────────────────────────────────────────────────
@@ -6874,7 +8414,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
             except ChunkLimitError:
                 pass
             else:
-                yield "whole", chunks
+                yield "whole", positions.locate(path, chunks, elements, settings)
                 return
         source.check_header()
         yield from _parts(source, first, pending, units)
@@ -7026,6 +8566,216 @@ def _parts(source: _Source, first: list[Unit], pending: Unit | None,
         if alone or isinstance(exc, StoredTextTooLarge):
             raise
         raise PartError(number + 1, exc) from exc
+```
+
+### api/services/subtitles.py
+
+```python
+"""Subtitle files, .srt and .vtt, read into cues that keep their times (#1108)."""
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+from services import splitter
+
+EXTENSIONS = {".srt", ".vtt"}
+MAX_SUBTITLE_BYTES = 50_000_000
+
+_LINES = re.compile(r"\r\n|\r|\n")
+_SRT_TIME = r"([0-9]{1,5}):([0-5][0-9]):([0-5][0-9])[,.]([0-9]{3})"
+_VTT_TIME = r"(?:([0-9]{1,5}):)?([0-5][0-9]):([0-5][0-9])\.([0-9]{3})"
+# What follows the end time is VTT cue settings, or SRT coordinates: ignored.
+_SRT_CUE = re.compile(rf"\s*{_SRT_TIME}\s*-->\s*{_SRT_TIME}(?:\s.*)?")
+_VTT_CUE = re.compile(rf"\s*{_VTT_TIME}\s*-->\s*{_VTT_TIME}(?:\s.*)?")
+# A time line written wrong, such as `0:01 -> 0:02`, so that it isn't read as text.
+_ALMOST = re.compile(r"\s*[0-9][0-9:.,]*\s*-+>")
+# No `<` or `{` inside, so a long run of them is read once. Tags start with a
+# letter or a slash, or are a VTT time, so `1 < 2` stays.
+_MARKUP = re.compile(r"</?[A-Za-z][^<>]*>|</>|<[0-9:.]+>|\{\\[^{}]*\}")
+_VTT_SKIPPED = re.compile(r"(?:NOTE(?:\s.*)?|STYLE\s*|REGION\s*)")
+
+
+class Cue:
+    """One subtitle, shaped as the chunkers and the splitter use a parsed element."""
+
+    category = "NarrativeText"
+
+    def __init__(self, text: str, start: float, end: float) -> None:
+        self.text, self.start, self.end = text, start, end
+
+    def __str__(self) -> str:
+        return self.text
+
+    def with_text(self, text: str) -> "Cue":
+        """A piece of this cue, when it is cut: the same times."""
+        return Cue(text, self.start, self.end)
+
+
+def _seconds(hours: str | None, minutes: str, seconds: str, millis: str) -> float:
+    return (int(hours or 0) * 3_600_000 + int(minutes) * 60_000
+            + int(seconds) * 1000 + int(millis)) / 1000
+
+
+def _plain(lines: list[str]) -> str:
+    return " ".join(html.unescape(_MARKUP.sub("", " ".join(lines))).split())
+
+
+def parse(path: Path) -> list[Cue]:
+    """The cues with text, in file order. ValueError names the line that is wrong."""
+    if path.stat().st_size > MAX_SUBTITLE_BYTES:
+        raise ValueError(f"is over {MAX_SUBTITLE_BYTES // 1_000_000} MB, the most a subtitle file can be")
+    text = path.read_bytes().decode(splitter.text_encoding(path)).removeprefix("\ufeff")
+    vtt = path.suffix.lower() == ".vtt"
+    cue_line = _VTT_CUE if vtt else _SRT_CUE
+    lines = _LINES.split(text)
+    if vtt and not re.match(r"WEBVTT(?:\s|$)", lines[0]):
+        raise ValueError("is not a WebVTT file: its first line must start with WEBVTT")
+
+    found: list[tuple[float, float, list[str]]] = []
+    current: list[str] | None = None        # the open cue's text lines
+    skipping = False                        # inside a VTT comment, style or region
+    fresh = True                            # at a block's start: a blank line, or its counter, came before
+    previous_counter = False                # the line just read was digits, added to the open SRT cue
+    for number, line in enumerate(lines, 1):
+        if vtt and number == 1:
+            fresh = False
+            continue
+        if not line.strip():
+            fresh, skipping, previous_counter = True, False, False
+            if vtt:
+                current = None
+            continue
+        if skipping:
+            continue
+        if vtt and fresh and current is None and _VTT_SKIPPED.fullmatch(line):
+            skipping = True
+            continue
+        match = cue_line.fullmatch(line) if "-->" in line else None
+        if match:
+            # An SRT counter, right before its time line, was read as the last
+            # line of the cue before it. Digits with a blank line after them are text.
+            if previous_counter:
+                current.pop()
+            start, end = _seconds(*match.groups()[:4]), _seconds(*match.groups()[4:])
+            if end < start:
+                raise ValueError(f"has a subtitle that ends before it starts, at line {number}")
+            current = []
+            found.append((start, end, current))
+            fresh = previous_counter = False
+            continue
+        counter = not vtt and fresh and line.strip().isdecimal()
+        # A time line written wrong counts only where a time line is expected;
+        # inside a cue, `3 -> 4 today` is text.
+        expected = fresh or current is None
+        if not counter and (("-->" in line and (vtt or fresh)) or (expected and _ALMOST.match(line))
+                            or (not vtt and current is None)):
+            raise ValueError(f"has no valid time line where one is expected, at line {number}")
+        if current is not None:
+            current.append(line)
+        previous_counter = not vtt and current is not None and line.strip().isdecimal()
+        fresh = counter
+
+    cues = [Cue(text, start, end) for start, end, kept in found if (text := _plain(kept))]
+    if not cues:
+        raise ValueError("has no subtitles with text")
+    return cues
+```
+
+### api/services/positions.py
+
+```python
+"""The page or the time each chunk of a file comes from (#1108).
+
+The chunkers return text alone. Each chunk is found again in the parsed
+elements, in order, so every strategy, every part of a split file and every
+re-chunk gets positions the same way, and no chunk's text changes.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import accumulate
+from pathlib import Path
+from typing import Any
+
+# How far past the previous chunk the next one is looked for, in compared
+# characters. It is right there unless chunks in between weren't found.
+_AHEAD = 200_000
+_REPEATING = ("overlap", "language")
+
+
+class Located(str):
+    """A chunk with the position properties to store with it."""
+
+    position: dict[str, Any]
+
+
+def of(chunk: str) -> dict[str, Any]:
+    return dict(getattr(chunk, "position", {}))
+
+
+def _compared(text: str) -> str:
+    # Whitespace and full stops are all the chunkers add or remove.
+    return "".join(text.split()).replace(".", "")
+
+
+def _page(first: Any, last: Any) -> dict[str, Any]:
+    page = getattr(getattr(first, "metadata", None), "page_number", None)
+    return {} if page is None else {"page": page}
+
+
+def _time(first: Any, last: Any) -> dict[str, Any]:
+    if last.end < first.start:                  # cues out of order
+        return {"start_seconds": first.start}
+    return {"start_seconds": first.start, "end_seconds": last.end}
+
+
+_POSITIONS = {".pdf": _page, ".srt": _time, ".vtt": _time}
+
+
+def locate(path: Path, chunks: list[str], elements: list[Any] | None, settings: Any) -> list[str]:
+    """The same chunks, each with its position when the file's type has one."""
+    position = _POSITIONS.get(path.suffix.lower())
+    if position is None or not elements:
+        return chunks
+    texts = [_compared(str(element)) for element in elements]
+    text = "".join(texts)
+    starts = [0, *accumulate(len(t) for t in texts)][:-1]
+    # These two repeat up to chunk_overlap characters of the chunk before.
+    overlap = settings.chunk_overlap if settings.strategy in _REPEATING else 0
+    end = 0
+    previous = ""
+
+    def find(piece: str) -> tuple[int, int] | None:
+        nonlocal end, previous
+        needle = _compared(piece)
+        repeated = len(_compared(previous[-overlap:])) if overlap else 0
+        previous = piece
+        if not needle:
+            return None
+        # From where the repeat can start, and never a match that ends before
+        # the previous chunk did.
+        begin = text.find(needle, max(end - repeated, end - len(needle), 0),
+                          end + _AHEAD + len(needle))
+        if begin < 0:
+            return None
+        end = begin + len(needle)
+        return begin, end
+
+    located = []
+    for chunk in chunks:
+        found = [span for piece in getattr(chunk, "pieces", [chunk]) if (span := find(piece))]
+        chunk = Located(chunk)
+        chunk.position = {}
+        if found:
+            # An element with nothing to compare shares its start with the next
+            # one; bisect_right takes the one the character is in.
+            first = elements[bisect_right(starts, found[0][0]) - 1]
+            last = elements[bisect_right(starts, found[-1][1] - 1) - 1]
+            chunk.position = position(first, last)
+        located.append(chunk)
+    return located
 ```
 
 ### api/services/ingest_estimate.py
@@ -7331,7 +9081,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, parts, sources, splitter
+from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -7411,6 +9161,11 @@ def _is_jsonl(name: str) -> bool:
 
 def _skip_reason(name: str) -> str:
     """Why a file is not ingested, for the job's `skipped` list."""
+    # Ingest takes both of these; only document preparation skips them (#1108).
+    if origins.is_metadata_file(name):
+        return "upload it in an import, together with the files it describes"
+    if Path(name.lower()).suffix in subtitles.EXTENSIONS:
+        return "subtitles need no preparation; import the file as it is"
     return f"unsupported type '{Path(name.lower()).suffix or 'none'}'"
 
 
@@ -7953,6 +9708,8 @@ def _parse_file(path: Path) -> tuple[str, list[Any]]:
         elements = partition_csv(filename=str(path))
     elif ext == ".json":
         return _parse_json(path)
+    elif ext in subtitles.EXTENSIONS:
+        elements = subtitles.parse(path)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
 
@@ -8137,6 +9894,7 @@ def _process_job_sync(
     min_chunk_size: int,
     labels: dict[Path, str] | None = None,
     names: dict[Path, str] | None = None,
+    origin_of: dict[Path, dict[str, str]] | None = None,
 ) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
@@ -8164,6 +9922,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -8181,7 +9942,7 @@ def _process_job_sync(
                         source = name if kind == "whole" else parts.part_name(name, part_count)
                         weaviate_chunks = [
                             {
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -8189,6 +9950,8 @@ def _process_job_sync(
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
                                 "created_at": now,
+                                **origins.properties(origin),
+                                **positions.of(c),
                             }
                             for i, c in enumerate(chunks)
                         ]
@@ -8240,6 +10003,7 @@ def _process_job_sync(
                         path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
+                        origin=origin,
                     )
                 except (OSError, ValueError) as exc:
                     # Retention failing must not fail an otherwise good ingest;
@@ -8743,7 +10507,28 @@ def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
         safe_name)
 
 
-def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
+def _accepted(name: str, collector: origins.Collector | None) -> bool:
+    """Whether an uploaded file or ZIP member is a document this upload takes.
+    Subtitles only where a metadata file is too: in an import (#1108)."""
+    suffix = PurePosixPath(name).suffix.lower()
+    return (suffix in SUPPORTED_EXTENSIONS or _is_jsonl_gz(name)
+            or (collector is not None and suffix in subtitles.EXTENSIONS))
+
+
+def _collect(collector: origins.Collector, data: bytes, folder: str, label: str,
+             safe_name: str) -> None:
+    """Read one rag-metadata.json; a wrong one refuses the whole upload (#1108)."""
+    try:
+        collector.add(data, folder)
+    except ValueError as exc:
+        raise _rejected(
+            "METADATA_INVALID",
+            f"'{label}' can't be used: {exc}. Nothing was imported. Correct it and upload again.",
+            safe_name) from exc
+
+
+def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget,
+                 collector: origins.Collector | None = None) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
     Every member is read to its end first, including the ones that will be
@@ -8870,8 +10655,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} (macOS metadata (AppleDouble), not a document)")
                 continue
-            if not (PurePosixPath(logical).suffix.lower() in SUPPORTED_EXTENSIONS
-                    or _is_json_gz(basename) or _is_jsonl_gz(basename)):
+            if origins.is_metadata_file(logical) and collector is not None:
+                with z.open(member) as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                _collect(collector, data, posixpath.dirname(logical),
+                         f"{safe_name}:{member.filename}", safe_name)
+                continue
+            if origins.is_metadata_file(logical) or not (
+                    _accepted(logical, collector) or _is_json_gz(basename)):
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} ({_skip_reason(member.filename)})")
                 continue
@@ -8893,14 +10684,17 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
 
 
 async def stage_uploads(files: list[Any], tmp_dir: Path,
-                        names: list[str] | None = None) -> tuple["_Queue", list[str]]:
+                        names: list[str] | None = None,
+                        collector: origins.Collector | None = None,
+                        ) -> tuple["_Queue", list[str]]:
     """Save an upload's files under tmp_dir and queue every supported one, ZIPs
     validated and expanded (#290, #298, #28): the queue and the skipped list.
     Ingest and document preparation (#638) stage uploads the same way.
 
     `names`, when given, is each file's logical name in place of its file name
-    (#638: a prepared part keeps its folder path). The caller removes tmp_dir
-    when this raises."""
+    (#638: a prepared part keeps its folder path). `collector`, when given,
+    takes the upload's metadata files, and subtitles are queued too (#1108).
+    The caller removes tmp_dir when this raises."""
     # Files the caller sent that this build cannot parse, and inputs replaced by
     # a later one with the same name. Dropping them without a word makes a ZIP
     # of 8 files silently report 6, with nothing saying which two or why.
@@ -8930,10 +10724,18 @@ async def stage_uploads(files: list[Any], tmp_dir: Path,
 
         if safe_name.lower().endswith(".zip"):
             # Off the event loop, like the copy above (#298).
-            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget)
+            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget, collector)
             os.remove(dest)
-        elif (Path(safe_name).suffix.lower() in SUPPORTED_EXTENSIONS
-              or _is_jsonl_gz(safe_name)):
+        elif origins.is_metadata_file(safe_name) and names is None:
+            # Given names are prepared parts, documents whatever they are called.
+            if collector is None:
+                skipped.append(f"{safe_name} ({_skip_reason(safe_name)})")
+            else:
+                with dest.open("rb") as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                await asyncio.to_thread(_collect, collector, data, "", safe_name, safe_name)
+            os.remove(dest)
+        elif _accepted(safe_name, collector):
             # A directly uploaded .json.gz is still skipped (#291 scope).
             queue.add(dest, logical, logical)
         else:
@@ -8985,7 +10787,8 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     # The prefix is how the startup sweep finds a killed job's staging (#377).
     tmp_dir = Path(tempfile.mkdtemp(prefix="ingest-", dir=settings.upload_dir))
     try:
-        queue, skipped = await stage_uploads(files, tmp_dir, names)
+        collector = origins.Collector() if names is None else None
+        queue, skipped = await stage_uploads(files, tmp_dir, names, collector)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -8995,6 +10798,11 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     file_paths = [path for path, _ in queue.entries.values()]
     labels = {path: label for path, label in queue.entries.values()}
     names = {path: logical for logical, (path, _) in queue.entries.items()}
+    origin_of = {}
+    if collector is not None:
+        skipped.extend(collector.unmatched(queue.entries))
+        origin_of = {path: collector.entries[logical] for path, logical in names.items()
+                     if logical in collector.entries}
 
     if not file_paths:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -9085,6 +10893,7 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
         min_chunk_size,
         labels,
         names,
+        origin_of,
     )
     future.add_done_callback(_on_done)
 
@@ -11104,13 +12913,17 @@ async def collection_exists(collection: str) -> bool:
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
+from config import settings
 from models.schemas import QueryRequest
-from services import answer_config
+from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -11163,6 +12976,15 @@ async def _from_ollama(call):
         raise ServiceUnavailable("Ollama") from exc
 
 
+async def _answer_llm(system: str, user: str, **options) -> str:
+    """The answer model's reply: the local one's, or with ANSWER_LLM_PROVIDER=anthropic
+    the Anthropic API's (#1105). `options` are Ollama's only: every current Claude
+    model refuses a temperature."""
+    if settings.hosted_answers:
+        return await anthropic_client.chat(system, user)
+    return await _from_ollama(ollama.chat(system, user, **options))
+
+
 async def _from_weaviate(call, embedder: str | None = None):
     """Await a Weaviate query; any error from it is ServiceUnavailable."""
     try:
@@ -11206,9 +13028,50 @@ def _answer_system(base: str, config: dict | None) -> str:
                      f"reply with exactly this text and nothing else:\n{config['no_answer_reply']}")
     if config.get("rules"):
         parts.append(f"When you answer, also follow these rules:\n{config['rules']}")
+    if config.get("shown_references"):
+        references = "\n".join(f"- {reference}" for reference in config["shown_references"])
+        parts.append("The exact text of these references is already shown to the user above your answer:\n"
+                     f"{references}\n"
+                     "Do not quote, repeat or restate that text. Answer the question from the context.")
     if not parts:
         return base
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
+
+
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
+def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
+    """The text of the references in `question`, from the source `name` (#1107)."""
+    return reference_lookup.look_up(question, reference_source.load(name))
 
 
 @telemetry.traced("rag.query")
@@ -11229,11 +13092,28 @@ async def run_query(
     # The named collection's own answer settings (#1106), read once, before any
     # model or retrieval call: settings that can't be used refuse the question.
     answer_settings = await asyncio.to_thread(answer_config.load, config.collection)
+    # Text asked for by its reference (#1107) is written here, by code. The models
+    # get the names of what is shown, never the text.
+    found = None
+    if (answer_settings or {}).get("reference_source"):
+        found = await asyncio.to_thread(_reference, question, answer_settings["reference_source"])
+        if found and not found.complete:
+            # Something wasn't found or isn't certain: no model may fill it in.
+            return {
+                "answer": found.text,
+                "reference_text": found.text,
+                "citations": [] if include_citations else None,
+                "retrieval_latency_ms": 0,
+                "llm_latency_ms": 0,
+                "chunks_retrieved": 0,
+            }
+        if found:
+            answer_settings = {**answer_settings, "shown_references": found.shown}
     temperature = (answer_settings or {}).get("temperature")
     answer_options = {} if temperature is None else {"temperature": temperature}
     with telemetry.span("rag.reformulate"):
-        reformulated = await _from_ollama(
-            ollama.chat(REFORMULATE_SYSTEM, f"Original question: {question}"))
+        reformulated = await _answer_llm(
+            REFORMULATE_SYSTEM, f"Original question: {question}")
         reformulated = reformulated.strip()
 
     t0 = time.monotonic()
@@ -11253,14 +13133,14 @@ async def run_query(
     with telemetry.span("rag.synthesis"):
         if response_format == "engineer":
             context = _build_context_engineer(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_ENGINEER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
         else:
             context = _build_context_end_user(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_END_USER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
     llm_ms = int((time.monotonic() - t1) * 1000)
 
     citations = None
@@ -11271,12 +13151,17 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]
 
+    answer = answer.strip()
+    if found:
+        answer = f"{found.text}\n\n{reference_lookup.ANSWER_LINE}\n\n{answer}"
     return {
-        "answer": answer.strip(),
+        "answer": answer,
+        "reference_text": found.text if found else None,
         "citations": citations,
         "retrieval_latency_ms": retrieval_ms,
         "llm_latency_ms": llm_ms,
@@ -12723,7 +14608,14 @@ from services import weaviate_client as wc
 
 _log = logging.getLogger(__name__)
 
-PACKAGE_FORMAT = 1
+# The highest format this version reads. A package is written as 1 unless a chunk
+# has a source_url, source_date, page, start_seconds or end_seconds (#1108), so a
+# version from before them can import it.
+PACKAGE_FORMAT = 2
+# The chunks' added dates by source_file (#1108). A file of their own, which a
+# version from before them ignores, so they don't change the format.
+ADDED_DATES = "added_dates.json"
+ADDED_DATES_MAX_BYTES = 16 * 1024 * 1024
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -12933,9 +14825,12 @@ def read_chunks(collection: str, documents: dict | None = None,
         if isinstance(vector, dict):
             vector = vector.get("default") or next(iter(vector.values()), None)
 
-        props = dict(obj.properties or {})
+        # Every chunk has the eight standard properties; a citation property only
+        # when it is known (#1108).
+        props = {name: value for name, value in (obj.properties or {}).items()
+                 if value is not None or name not in wc.CITATION_FIELDS}
         # source_sha256 is a sibling field, not a stored property: spec §4.5
-        # keeps the eight chunk properties unchanged. Resolve it from retention.
+        # keeps the chunk properties unchanged. Resolve it from retention.
         # A part `<name> (part N)` links to its original `<name>` (#621).
         source_file = props.get("source_file")
         listed = parts.resolve(source_file, by_filename) if isinstance(source_file, str) else None
@@ -13270,15 +15165,24 @@ def build(
         dimensions: int | None = None
         first_props: dict | None = None
         unresolved = 0
+        package_format = 1
+        added_dates: dict[str, str | None] = {}
+        differing: set[str] = set()
 
         def write_chunks(path: Path) -> None:
-            nonlocal chunk_count, dimensions, first_props, unresolved
+            nonlocal chunk_count, dimensions, first_props, unresolved, package_format
             with path.open("w", encoding="utf-8") as fh:
                 for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    added_at = record["properties"].pop("added_at", None)
+                    name = record["properties"].get("source_file")
+                    if isinstance(name, str) and added_dates.setdefault(name, added_at) != added_at:
+                        differing.add(name)
+                    if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
+                        package_format = 2
                     if record["source_sha256"] is None:
                         unresolved += 1
                     fh.write(json.dumps(record, sort_keys=True, default=_json_default))
@@ -13290,6 +15194,17 @@ def build(
         b.add("chunks.jsonl", write_chunks)
         if progress:
             progress(chunk_count)
+
+        # 1b. the added date of each name whose chunks all have the same one
+        dates = {name: added_at for name, added_at in added_dates.items()
+                 if added_at is not None and name not in differing}
+        if differing:
+            warnings.append(f"{len(differing)} document name(s) have chunks with different added "
+                            "dates, or some without one; the package has no added date for them")
+        if dates and b.add_json(ADDED_DATES, dates).stat().st_size > ADDED_DATES_MAX_BYTES:
+            b.discard([ADDED_DATES])
+            warnings.append(f"the added dates are over {ADDED_DATES_MAX_BYTES:,} bytes; "
+                            "the package was built without them")
 
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
@@ -13375,7 +15290,7 @@ def build(
             }
 
         manifest = {
-            "package_format": PACKAGE_FORMAT,
+            "package_format": package_format,
             "created_at": created_at,
             "produced_by": {
                 "platform": "rag-docker",
@@ -14750,7 +16665,7 @@ loads. Only a process that runs the API lifespan binds its stores.
 
 **When a change reaches the disk.** A record changed through its own methods is
 written at once when its `status` changes, and at once whenever its status is
-already terminal (import names its recovery copy after `finish`). Other changes
+already terminal. Other changes
 (progress counters, which export and import update every few hundred chunks) are
 written at most once a second per job, and never later than about a second
 after they were made. Changes made in place to a nested list or dict
@@ -16124,6 +18039,7 @@ from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
+from services import origins
 from services import packager
 from services import retrieval_config
 from services import sources
@@ -16726,6 +18642,10 @@ def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
             f"then import again.",
             {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
     notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    if settings.hosted_answers:
+        notes.append(f"the Anthropic API ({settings.anthropic_model}) answers questions here, so "
+                     "no local answer model was checked")
+        return notes
     answer_ref = ollama_client.tagged(settings.answer_model)
     answer = _ollama_reports(settings.answer_model)
     if answer is None:
@@ -16754,7 +18674,34 @@ def _create_from_package(name: str, pkg: Path, instance: str | None = None) -> N
     )
 
 
+def _added_dates(pkg: Path, manifest: dict) -> tuple[dict[str, str], str | None]:
+    """The package's valid added dates by source_file (#1108), and a note on what
+    couldn't be used. A bad date never refuses the import: its chunks have none."""
+    name = packager.ADDED_DATES
+    if name not in manifest.get("files", {}):
+        return {}, None
+    path = pkg / name
+    if path.stat().st_size > packager.ADDED_DATES_MAX_BYTES:
+        return {}, (f"the package's added dates were left out: {name} is over "
+                    f"{packager.ADDED_DATES_MAX_BYTES:,} bytes")
+    try:
+        stored = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        return {}, f"the package's added dates were left out: {name} is not a JSON object"
+    dates = {}
+    for source_file, value in stored.items():
+        try:
+            dates[source_file] = origins.check_added(value)
+        except ValueError:
+            pass
+    dropped = len(stored) - len(dates)
+    return dates, f"{dropped} added date(s) in {name} are not valid and were left out" if dropped else None
+
+
 def _package_records(pkg: Path, manifest: dict):
+    dates, _ = _added_dates(pkg, manifest)
     expected_dims = (manifest.get("embedding") or {}).get("dimensions")
     for record in packager.iter_chunks_file(pkg):
         try:
@@ -16769,6 +18716,12 @@ def _package_records(pkg: Path, manifest: dict):
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has no valid vector.")
         if expected_dims and len(vector) != expected_dims:
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has the wrong vector width.")
+        # The added date comes from added_dates.json only (#1108).
+        properties = record["properties"]
+        properties.pop("added_at", None)
+        source_file = properties.get("source_file")
+        if isinstance(source_file, str) and source_file in dates:
+            properties["added_at"] = dates[source_file]
         yield record
 
 
@@ -17128,11 +19081,9 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
     def progress(n: int) -> None:
         job["chunks_written"] = n
 
-    def finish(**fields) -> None:
-        # The registration ends before the status turns terminal, so a client
-        # that sees the import finish can delete the collection at once (#40).
-        collection_writes.end_job("import", job_id)
-        job.update(fields)
+    # How the import ended. Published last, once the cleanup is done and the
+    # claims are free (#1161); until then the job reads `running`.
+    outcome: dict = {}
 
     try:
         archive = packager.exports_dir() / Path(filename).name
@@ -17167,6 +19118,7 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
         brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
+        _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -17249,6 +19201,8 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                 # Their text is never in a note: it is the owner's (#1158).
                 notes.append("the package brought answer settings, which now apply to every answer "
                              f"from '{target}'; check them with GET /api/answer/config/{target}")
+            if added_note:
+                notes.append(added_note)
 
             if staged and temp_collection:
                 try:
@@ -17257,31 +19211,30 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                     _log.exception("Could not remove staging collection %r", temp_collection)
                 staged = False
 
-            finish(status="completed", collection=target, original_collection=original,
-                   chunks_written=written, renamed=(target != canonical(original)),
-                   notes=notes)
+            outcome.update(status="completed", collection=target, original_collection=original,
+                           chunks_written=written, renamed=(target != canonical(original)),
+                           notes=notes)
 
     except PackageError as exc:
         telemetry.outcome("error", exc)
-        finish(status="failed", error_code=exc.code, error=exc.message,
-               error_detail=exc.detail)
+        outcome.update(status="failed", error_code=exc.code, error=exc.message,
+                       error_detail=exc.detail)
         if staged and temp_collection:
             # The real build failed after the target was deleted. Keeping the
             # staging collection means the data is recoverable, not lost.
-            job["error"] = (exc.message + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] = (exc.message + f" The imported data is available as "
+                                f"'{temp_collection}'.")
+            outcome["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except Exception as exc:                          # noqa: BLE001
         telemetry.outcome("error", exc)
         _log.exception("Import of %r failed", filename)
-        finish(status="failed", error_code="IMPORT_FAILED",
-               error=f"{type(exc).__name__}: {exc}")
+        outcome.update(status="failed", error_code="IMPORT_FAILED",
+                       error=f"{type(exc).__name__}: {exc}")
         if staged and temp_collection:
-            job["error"] = (job["error"] + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {"recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] += f" The imported data is available as '{temp_collection}'."
+            outcome["error_detail"] = {"recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except asyncio.CancelledError:
         # A cancellation still ends the job (#871), with the code of an
         # unexpected failure. _build removed a partial target; one it could not
@@ -17296,45 +19249,52 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             error += f" The imported data is available as '{temp_collection}'."
             detail.update(recovered_as=temp_collection,
                           sidecar_snapshots=collection_recovery.sidecar_reference(ownership))
-        finish(status="failed", error_code="IMPORT_FAILED", error=error,
-               error_detail=detail or None)
+        outcome.update(status="failed", error_code="IMPORT_FAILED", error=error,
+                       error_detail=detail or None)
         raise
     finally:
-        # A handled failure already removed the partial collection, so the
-        # marker has nothing left to describe. Only a hard kill leaves one
-        # behind, which is the case the startup sweep exists for.
-        if marked and not (job.get("error_detail") or {}).get("cleanup_pending"):
-            try:
-                _mark_finished(marked)
-            except Exception:
-                _log.exception("Could not finish import marker for %r; startup will retry", marked)
-        if new_access and not built and job.get("status") == "failed":
-            # The state this job wrote goes back to what it replaced, unless a
-            # create of the same name wrote its own since (#606), but only once
-            # the collection is known to be gone: a build whose cleanup failed
-            # (cleanup_pending), or a create Weaviate applied but answered with
-            # an error, leaves a partial collection, which keeps the
-            # restriction (#788). A collection it did build keeps its state.
-            if ((job.get("error_detail") or {}).get("cleanup_pending")
-                    or exists_fail_closed(new_access[0])):
-                _log.warning("Import into %r failed but the collection may still exist; "
-                             "its access state stays", new_access[0])
-            else:
+        try:
+            # A handled failure already removed the partial collection, so the
+            # marker has nothing left to describe. Only a hard kill leaves one
+            # behind, which is the case the startup sweep exists for.
+            if marked and not (outcome.get("error_detail") or {}).get("cleanup_pending"):
                 try:
-                    auth_store.put_back(*new_access)
-                except Exception:                         # noqa: BLE001
-                    _log.exception("Could not put back the access state of %r after a failed import",
-                                   new_access[0])
-        if ownership and ownership["state"] == "scratch":
-            try:
-                collection_recovery.discard(ownership, wc.get_client())
-            except Exception:
-                _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
-        shutil.rmtree(work, ignore_errors=True)
-        collection_writes.end_job("import", job_id)
-        with _lock:
-            _active.discard(_package_key(filename))
-        _release_targets(job_id)
+                    _mark_finished(marked)
+                except Exception:
+                    _log.exception("Could not finish import marker for %r; startup will retry", marked)
+            if new_access and not built and outcome.get("status") == "failed":
+                # The state this job wrote goes back to what it replaced, unless a
+                # create of the same name wrote its own since (#606), but only once
+                # the collection is known to be gone: a build whose cleanup failed
+                # (cleanup_pending), or a create Weaviate applied but answered with
+                # an error, leaves a partial collection, which keeps the
+                # restriction (#788). A collection it did build keeps its state.
+                if ((outcome.get("error_detail") or {}).get("cleanup_pending")
+                        or exists_fail_closed(new_access[0])):
+                    _log.warning("Import into %r failed but the collection may still exist; "
+                                 "its access state stays", new_access[0])
+                else:
+                    try:
+                        auth_store.put_back(*new_access)
+                    except Exception:                         # noqa: BLE001
+                        _log.exception("Could not put back the access state of %r after a failed import",
+                                       new_access[0])
+            if ownership and ownership["state"] == "scratch":
+                try:
+                    collection_recovery.discard(ownership, wc.get_client())
+                except Exception:
+                    _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
+            shutil.rmtree(work, ignore_errors=True)
+        finally:
+            # The registration and the claims end before the status turns
+            # terminal, so a client that sees the import finish can delete the
+            # collection (#40) or import the package again (#1161) at once. They
+            # end after the cleanup, so a new import can't race it.
+            collection_writes.end_job("import", job_id)
+            _release_package(_package_key(filename))
+            _release_targets(job_id)
+            if outcome:
+                job.update(outcome)
 
 
 def _worker(job_id: str, filename: str, on_conflict: str, passphrase: str | None = None,
@@ -17943,7 +19903,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -18425,6 +20385,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -18435,7 +20398,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -18443,6 +20406,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:
@@ -19989,9 +21954,11 @@ from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
 from services.answer_config import InvalidAnswerSettings
+from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
 from services import weaviate_client as wc
-from utils import answer_settings_invalid, api_error, collection_check_unavailable
+from services.anthropic_client import AnswerModelError
+from utils import answer_settings_invalid, api_error, collection_check_unavailable, reference_source_invalid
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -20013,7 +21980,40 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
 
 
-@router.post("", response_model=QueryResponse)
+# A failure of the hosted answer model (#1105): status, code and what went wrong,
+# by AnswerModelError.reason. Never 401 or 403, which mean the caller's own login.
+_HOSTED_FAILURES = {
+    "unavailable": (503, "SERVICE_UNAVAILABLE",
+                    "the Anthropic API could not be reached, timed out or returned an error. "
+                    "Try again when the Anthropic API is available."),
+    "rate_limited": (503, "ANSWER_MODEL_ERROR",
+                     "the Anthropic API's rate limit for this instance's key is reached. Try again later."),
+    "key_refused": (502, "ANSWER_MODEL_ERROR",
+                    "the Anthropic API refused this instance's API key. Its operator has to check the key."),
+    "billing": (502, "ANSWER_MODEL_ERROR",
+                "the Anthropic API reported a billing problem. This instance's operator has to check "
+                "its Anthropic account."),
+    "model_not_found": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API doesn't offer the configured model to this instance's key. "
+                        "Its operator has to check ANTHROPIC_MODEL."),
+    "request_refused": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API refused the request. The API log has its status and request ID."),
+    "declined": (502, "ANSWER_MODEL_ERROR", "the hosted model declined to answer it."),
+    "incomplete": (502, "ANSWER_MODEL_ERROR", "the hosted model's answer was cut off or empty. Try again."),
+}
+
+
+def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
+    """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
+    status, code, message = _HOSTED_FAILURES[exc.reason]
+    detail = {"collection": collection}
+    if exc.reason != "unavailable":
+        detail["reason"] = exc.reason
+    return api_error(status, code, f"The question was not answered: {message}", detail=detail)
+
+
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
@@ -20045,17 +22045,27 @@ async def run_query(body: QueryRequest, request: Request = None):
     except rag_pipeline.ServiceUnavailable as exc:
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
+    except AnswerModelError as exc:
+        return _hosted_failure(body.collection, exc)
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).
         return answer_settings_invalid(body.collection, "The question was not answered")
+    except InvalidReferenceSource:
+        # Also logged where it was read. Without the source a model would write
+        # the text of a reference itself (#1107).
+        return reference_source_invalid(
+            body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
+                             "answered. The API's log says what is wrong with it.")
 
-    await metrics.record(
-        collection=body.collection,
-        retrieval_mode=body.retrieval_mode,
-        retrieval_ms=result["retrieval_latency_ms"],
-        llm_ms=result["llm_latency_ms"],
-        chunks_retrieved=result["chunks_retrieved"],
-    )
+    # A reply without a model call has no latency to count (#1107).
+    if result["answer"] != result.get("reference_text"):
+        await metrics.record(
+            collection=body.collection,
+            retrieval_mode=body.retrieval_mode,
+            retrieval_ms=result["retrieval_latency_ms"],
+            llm_ms=result["llm_latency_ms"],
+            chunks_retrieved=result["chunks_retrieved"],
+        )
 
     return QueryResponse(**result)
 ```
@@ -20117,8 +22127,8 @@ import asyncio
 from fastapi import APIRouter, Request
 
 from models.schemas import AnswerConfigResponse, CollectionName, SaveAnswerConfigBody
-from services import answer_config, audit
-from utils import answer_settings_invalid, usable_collection
+from services import answer_config, audit, reference_source
+from utils import answer_settings_invalid, reference_source_invalid, usable_collection
 
 router = APIRouter(prefix="/answer")
 
@@ -20142,6 +22152,12 @@ async def save_answer_config(body: SaveAnswerConfigBody, request: Request = None
     refusal = await usable_collection(request, body.collection, "No settings were saved")
     if refusal is not None:
         return refusal
+    if body.reference_source:
+        # Checked now, so a mistake shows here and not at the next question (#1107).
+        try:
+            await asyncio.to_thread(reference_source.load, body.reference_source)
+        except reference_source.InvalidReferenceSource as exc:
+            return reference_source_invalid(body.collection, f"{exc} No settings were saved.")
     cfg = body.model_dump()
     await asyncio.to_thread(answer_config.save, cfg)
     return AnswerConfigResponse(is_default=False, **cfg)
@@ -21260,6 +23276,7 @@ it won't be listed.
 manifest.json           what this package is; authoritative
 collection.json         schema, stored embedding_model, index type, distance metric, HNSW parameters
 chunks.jsonl            one JSON object per chunk, with its vector
+added_dates.json        when each document was uploaded, for the chunks that have it
 ingest_config.json      chunking settings, if the collection had any saved
 answer_config.json      rules for its answers, if the collection had any saved
 retrieval_config.json   the retrieval settings the collection was tuned with
@@ -25881,6 +27898,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention
@@ -25897,6 +27923,12 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        if settings.hosted_answers:
+            # A warning, so the default log level shows it (#1105).
+            log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
+                        "retrieved for it, the collection's answer instructions and the names of the "
+                        "exact references shown leave this host.",
+                        settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
         from services import ollama_startup
@@ -26912,9 +28944,12 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
+// `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
-  answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
+  answer: string; reference_text: string | null; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
 }
 export interface GenerateBody { collection: string; sample_size: number; seed?: number }
 export interface GenerateResult { session_id: string; status: string; pairs_total: number; pairs_completed: number }
@@ -27041,7 +29076,9 @@ export interface HealthResult {
     ollama: {
       // `llm` answers questions; `build_llm` prepares documents and writes gold
       // standard pairs; `same_model` says they are one model (#671).
-      llm: { status: string; latency_ms: number; model: string }
+      // `provider` is there only when a hosted model answers (#1105): it isn't
+      // checked, so it has no latency.
+      llm: { status: string; latency_ms: number | null; model: string; provider?: string }
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean
@@ -27333,6 +29370,25 @@ export default function NavBar() {
 ```typescript
 import { Citation } from '../api/client'
 
+function clock(seconds: number): string {
+  const s = Math.floor(seconds)
+  const mmss = `${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
+}
+
+// The document's date, or else the day it was added, and the passage's page or time, when known (#1108).
+function origin(c: Citation): string {
+  const parts: string[] = []
+  if (c.transcript) parts.push('transcript')
+  if (c.source_date) parts.push(c.source_date)
+  else if (c.added_at) parts.push(`added on ${new Date(c.added_at).toLocaleDateString()}`)
+  if (c.page !== undefined) parts.push(`page ${c.page}`)
+  if (c.start_seconds !== undefined) {
+    parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))
+  }
+  return parts.join(' · ')
+}
+
 export default function CitationsPanel({ citations }: { citations: Citation[] }) {
   return (
     <div className="mt-4 border-t pt-4">
@@ -27341,9 +29397,14 @@ export default function CitationsPanel({ citations }: { citations: Citation[] })
         {citations.map((c, i) => (
           <div key={i} className="text-xs bg-gray-50 border rounded p-2">
             <div className="flex justify-between mb-1">
-              <span className="font-medium">{c.source_file}</span>
+              <span className="font-medium">
+                {c.link
+                  ? <a href={c.link} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{c.source_file}</a>
+                  : c.source_file}
+              </span>
               <span className="text-gray-500">chunk {c.chunk_index} · score {c.score === null ? 'n/a' : c.score.toFixed(3)}</span>
             </div>
+            {origin(c) && <p className="text-gray-500 mb-1">{origin(c)}</p>}
             <p className="text-gray-700 italic">{c.excerpt}</p>
           </div>
         ))}
@@ -27920,6 +29981,8 @@ export default function QAPage() {
   const [question, setQuestion] = useState('')
   const [loading, setLoading] = useState(false)
   const [answer, setAnswer] = useState('')
+  // What `answer` begins with when code, not a model, wrote it (#1107).
+  const [referenceText, setReferenceText] = useState('')
   const [citations, setCitations] = useState<Citation[] | null>(null)
   const [showCitations, setShowCitations] = useState(false)
   const [latency, setLatency] = useState<{ ret: number; llm: number } | null>(null)
@@ -27960,6 +30023,7 @@ export default function QAPage() {
     setLoading(true)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     try {
@@ -27974,6 +30038,7 @@ export default function QAPage() {
       })
       if (ticket !== generation.current) return
       setAnswer(result.answer)
+      setReferenceText(result.reference_text ?? '')
       setCitations(result.citations)
       setLatency({ ret: result.retrieval_latency_ms, llm: result.llm_latency_ms })
     } catch (e: unknown) {
@@ -27992,6 +30057,7 @@ export default function QAPage() {
     setLoading(false)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     setCollection(name)
@@ -28003,6 +30069,9 @@ export default function QAPage() {
       submit()
     }
   }
+
+  // The rest of the answer is a model's. Empty when no model was asked.
+  const modelAnswer = answer.slice(referenceText.length)
 
   return (
     <div className="max-w-3xl mx-auto">
@@ -28050,15 +30119,21 @@ export default function QAPage() {
       {error && <p className="text-red-600 text-sm mb-3">{error}</p>}
       {answer && (
         <div className="bg-white border rounded p-4">
-          <div className="prose prose-sm max-w-none">
-            <ReactMarkdown components={NO_IMAGES}>{answer}</ReactMarkdown>
-          </div>
-          {latency && (
+          {/* Exact text: shown as it is, never read as Markdown (#1107). */}
+          {referenceText && (
+            <div data-testid="reference-text" className="text-sm whitespace-pre-wrap break-words mb-3">{referenceText}</div>
+          )}
+          {modelAnswer && (
+            <div className="prose prose-sm max-w-none">
+              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
+            </div>
+          )}
+          {modelAnswer && latency && (
             <p className="text-xs text-gray-400 mt-3">
               Retrieved in {latency.ret}ms · Generated in {latency.llm}ms
             </p>
           )}
-          {showCitations && citations && <CitationsPanel citations={citations} />}
+          {modelAnswer && showCitations && citations && <CitationsPanel citations={citations} />}
         </div>
       )}
     </div>
@@ -28292,8 +30367,8 @@ export default function ImportPage() {
         onClick={() => document.getElementById('file-input')?.click()}
       >
         <p className="text-gray-500">Drop files here or click to browse</p>
-        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
-        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip"
+        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
+        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip"
           onChange={e => setFiles(prev => [...prev, ...Array.from(e.target.files || [])])} />
       </div>
       {/* A static file of the UI build (ui/public), so it is in every install,
@@ -30822,7 +32897,11 @@ export default function HealthPage() {
                   <StatusBadge status={health.services.ollama.llm.status} />
                   Answer LLM ({health.services.ollama.llm.model})
                 </div>
-                <div className="text-xs text-gray-500">{health.services.ollama.llm.latency_ms}ms</div>
+                <div className="text-xs text-gray-500">
+                  {health.services.ollama.llm.provider === 'anthropic'
+                    ? 'Hosted (Anthropic API), not checked'
+                    : `${health.services.ollama.llm.latency_ms}ms`}
+                </div>
               </div>
               <div className="bg-white border rounded p-4">
                 <div className="flex items-center text-sm font-medium mb-1">
@@ -32562,7 +34641,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -32704,7 +34785,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -33083,6 +35167,19 @@ all deleted, in batches.
 page shows "Replaced N chunk(s) from a previous version" only when `chunks_replaced` is above
 0, and the plain "N file(s) skipped:" heading with each entry's own reason.
 
+`scripts/tests/test_citation_metadata.py` (#1108) checks a citation's date, page, time and link
+with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wrong, conflicting
+and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
+each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
+refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
+package format; and adding the properties to a collection that lacks them. `citation_fields.py`
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
+no record or vector, an insert with them reads back, and a reindex completes. It also prints,
+without judging it, what Weaviate answers when an insert or a query names a property the
+collection lacks.
+
 `scripts/tests/test_split_parts.py` (#621) checks that a file over the per-file limits is
 stored as parts `<name> (part N)` instead of failing, with Weaviate replaced by an in-memory
 collection that keeps the replacement helpers' contract (`accept` included): 13,000 JSON Lines
@@ -33268,6 +35365,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -33275,7 +35374,10 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
 | `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -33535,7 +35637,7 @@ make no backend calls; like the other modules, the file runs standalone with
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
 API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
@@ -33543,6 +35645,10 @@ and latency) and an error already shown; after the switch Ask is enabled at once
 an answer, and a failure, for A that arrive while B's query is in flight show nothing and leave
 B awaited; and changing the collection keeps the question and the citations toggle. All but the
 last fail on the code before #511.
+
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
 
 Three more cases cover an account that can use no collection (#1128): an empty list shows "No
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
@@ -40306,6 +42412,96 @@ rm -f /tmp/vfy_qo_key.txt
 curl -s -o /dev/null -m 600 "$API/packages/$kpkg"
 
 summary
+```
+
+### scripts/verify/anthropic_config.py
+
+```python
+"""The hosted answer model's overlay, resolved without starting it (#1105). Host-side, standard library, Python 3.9+.
+
+    python3 anthropic_config.py CHECKOUT
+
+Resolves CHECKOUT's docker-compose.yml, alone and with each other mode file, with
+and without docker-compose.anthropic.yml through `docker compose config` (which
+creates no container, volume or network), under a project name that is neither
+rag-docker nor rag-verify, with no .env file and none of the caller's COMPOSE_*,
+RAG_* or ANTHROPIC_* variables. Checks that the overlay adds only the api's three
+settings and the key file's secret, and that Compose refuses it without
+ANTHROPIC_API_KEY_FILE. The key file is a made-up path that is never read.
+Prints each problem; exits 0 or 1.
+"""
+import json
+import os
+import subprocess
+import sys
+
+PROJECT = "rag-anthropic-config"
+KEY_FILE = "/nonexistent/anthropic_api_key"
+OVERLAY = "docker-compose.anthropic.yml"
+MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
+         "docker-compose.references.yml")
+SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
+
+
+def compose(checkout, files, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_"))}
+    args = [arg for name in files if name for arg in ("-f", os.path.join(checkout, name))]
+    return subprocess.run(
+        ["docker", "compose", "--env-file", os.devnull, "-p", PROJECT, *args, "config", "--format", "json"],
+        cwd=checkout, env={**env, **extra}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+
+
+def resolve(checkout, files, **extra):
+    result = compose(checkout, files, **extra)
+    if result.returncode != 0:
+        raise RuntimeError("docker compose config failed: " + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def problems(base, hosted):
+    """What the overlay changes other than its own settings and secret."""
+    found = []
+    changed = json.loads(json.dumps(hosted))
+    api = changed["services"]["api"]
+    added = {name: api["environment"].pop(name, None) for name in SETTINGS}
+    if added != SETTINGS:
+        found.append("the api's settings must be {}, not {}".format(SETTINGS, added))
+    mounts = [(m.get("source"), m.get("target")) for m in api.pop("secrets", [])]
+    if mounts not in ([("anthropic_api_key", SETTINGS["ANTHROPIC_API_KEY_FILE"])], [("anthropic_api_key", None)]):
+        found.append("the api must mount only the key's secret, not {}".format(mounts))
+    files = {name: secret.get("file") for name, secret in changed.pop("secrets", {}).items()}
+    if files != {"anthropic_api_key": KEY_FILE}:
+        found.append("the only secret must be the host's key file, not {}".format(files))
+    if changed != base:
+        found.append("the overlay changes more than the api's three settings and its secret")
+    return found
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    checkout = os.path.realpath(argv[1])
+    found = []
+    try:
+        for mode in MODES:
+            files = ["docker-compose.yml", mode]
+            pair = resolve(checkout, files), resolve(checkout, files + [OVERLAY], ANTHROPIC_API_KEY_FILE=KEY_FILE)
+            found += ["{}: {}".format(mode or "docker-compose.yml alone", p) for p in problems(*pair)]
+        refused = compose(checkout, ["docker-compose.yml", OVERLAY])
+        if refused.returncode == 0 or "ANTHROPIC_API_KEY_FILE" not in refused.stderr:
+            found.append("without ANTHROPIC_API_KEY_FILE, Compose must refuse the overlay and name it")
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        found.append(str(exc))
+    for problem in found:
+        print("    " + problem, file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
 ```
 
 ### scripts/verify/query_only_config.py
@@ -51300,6 +53496,7 @@ is unlisted, the chunks.jsonl record shape, source content-addressing, and the
 generated README and retrieve.py.
 """
 import ast, hashlib, json, os, re, sys, tarfile, tempfile
+from datetime import datetime
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -51308,6 +53505,14 @@ fails = []
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
     if not ok: fails.append(name)
+
+def is_time(value):
+    """A real time written YYYY-MM-DDTHH:MM:SSZ."""
+    try:
+        return (re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value) is not None
+                and datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") is not None)
+    except (TypeError, ValueError):
+        return False
 
 # E5 — filename (§4.1)
 NAME_RE = re.compile(r"^ragpkg-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([1-9][0-9]*))?\.tar\.gz(?:\.age)?$")
@@ -51384,7 +53589,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk has one of the five in CITATION below, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",
@@ -51413,19 +53619,40 @@ with tempfile.TemporaryDirectory() as td:
           f"{len(lines)} lines vs {manifest['collection']['chunk_count']}")
     EIGHT = {"content","source_file","source_type","chunk_index",
              "chunk_strategy","chunk_size","chunk_overlap","created_at"}
+    # Format 2 only: never null, and at least one chunk has one (#1108).
+    CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
+    allowed = CITATION if manifest.get("package_format") == 2 else set()
+    cited = False
+    names = set()
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
         if set(rec) != {"id","vector","properties","source_sha256"}:
             probs.append(f"line {i+1}: keys {sorted(rec)}")
-        elif set(rec["properties"]) != EIGHT:
+        elif set(rec["properties"]) - allowed != EIGHT:
             probs.append(f"line {i+1}: properties {sorted(rec['properties'])}")
+        elif nulls := sorted(k for k in allowed if rec["properties"].get(k, 0) is None):
+            probs.append(f"line {i+1}: null {nulls}")
         elif len(rec["vector"]) != manifest["embedding"]["dimensions"]:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
-    check("§4.5 every chunk has the 4 fields, 8 properties and a full vector",
+        names.add((rec.get("properties") or {}).get("source_file"))
+        cited = cited or bool(allowed & set(rec.get("properties") or ()))
+    check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
+    if allowed:
+        check("§4.5 a format 2 package has a chunk with a citation property", cited)
+
+    # §4.2 — the added dates, in either format (#1108)
+    if (pkg / "added_dates.json").is_file():
+        dates = json.loads((pkg / "added_dates.json").read_text())
+        check("§4.2 added_dates.json is an object, not empty", isinstance(dates, dict) and bool(dates))
+        dates = dates if isinstance(dates, dict) else {}
+        strange = sorted(set(dates) - names)
+        check("§4.2 every added date names a chunk's source_file", not strange, str(strange[:3]))
+        bad = [name for name, value in dates.items() if not is_time(value)]
+        check("§4.2 every added date is a real time in UTC", not bad, str(bad[:3]))
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())
@@ -53283,6 +55510,90 @@ check "files over the per-file limits are split into parts: regressions (#621)" 
 # re-upload replacing every part, and a bad line after part 1 storing nothing.
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/split_parts.py)
 check "files over the per-file limits are stored as parts in the real Weaviate, replaced whole, all or nothing (#621)" $?
+
+# ── a citation's date, page, time and link (#1108) ───────────────────────────
+# Controlled cases: the metadata file, subtitles, positions for every strategy,
+# links, the response shape, re-chunk, package format, upgrading a collection.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
+check "citation dates, positions and links: regressions (#1108)" $?
+# In the real Weaviate, on a scratch collection made without the six new
+# properties: the queries before and after the upgrade, the upgrade changing no
+# record, an insert with the properties, and a reindex.
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
+check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
+
+# Reviewer (PR #1176): the same end to end, through the proxy: a metadata file
+# uploaded with a subtitle file, a PDF and a text file, the real worker and
+# Weaviate, then a query's citations.
+CITE="${PREFIX}CiteEnd"
+CITE_TMP=$(mktemp -d)
+cat > "$CITE_TMP/talk.srt" <<'SRT'
+1
+00:00:01,000 --> 00:00:04,500
+The harbour lights are checked every evening at dusk.
+
+2
+00:01:05,250 --> 00:01:09,000
+Overtime for the harbour crew is approved by the shift lead.
+SRT
+printf 'Overtime for the office team is approved by the manager.\n' > "$CITE_TMP/notes.txt"
+cp "$FIX/policies.pdf" "$CITE_TMP/policies.pdf"
+cat > "$CITE_TMP/rag-metadata.json" <<'META'
+{"talk.srt": {"url": "https://www.youtube.com/watch?v=abc123", "date": "2024-05"},
+ "policies.pdf": {"url": "https://example.org/policies.pdf", "date": "2023-01-15"},
+ "missing.txt": {"date": "2001"}}
+META
+drop_collection "$CITE"; make_collection "$CITE"
+ingest "$CITE" fixed 200 0 "$CITE_TMP/rag-metadata.json" "$CITE_TMP/talk.srt" "$CITE_TMP/policies.pdf" "$CITE_TMP/notes.txt"
+python3 - "$CITE_TMP" <<'PY'
+import json, sys
+job = json.load(open("/tmp/vfy_job.json"))
+print("  job:", job.get("status"), "skipped:", job.get("skipped"))
+ok = (job.get("status") == "completed"
+      and any("missing.txt" in s and "rag-metadata.json" in s for s in job.get("skipped") or [])
+      and not any(s.startswith("rag-metadata.json") for s in job.get("skipped") or []))
+sys.exit(0 if ok else 1)
+PY
+check "an upload with rag-metadata.json and a subtitle file completes, and lists the name it has no file for (#1108)" $?
+api_post "/query" "{\"question\":\"who approves overtime for the harbour crew?\",\"collection\":\"$CITE\",\"top_k\":50,\"include_citations\":true}" > "$CITE_TMP/answer.json"
+python3 - "$CITE_TMP/answer.json" <<'PY'
+import json, re, sys
+body = json.load(open(sys.argv[1]))
+cites = body.get("citations") or []
+by = {}
+for c in cites:
+    by.setdefault(c["source_file"], []).append(c)
+problems = []
+srt, pdf, txt = by.get("talk.srt", []), by.get("policies.pdf", []), by.get("notes.txt", [])
+if not (srt and pdf and txt):
+    problems.append(f"files cited: {sorted(by)}")
+for c in srt:
+    if not (c.get("transcript") is True and c.get("source_date") == "2024-05" and "added_at" not in c
+            and isinstance(c.get("start_seconds"), (int, float)) and c.get("end_seconds", -1) >= c["start_seconds"]
+            and c.get("link") == f"https://www.youtube.com/watch?v=abc123&t={int(c['start_seconds'])}"
+            and "page" not in c):
+        problems.append(f"subtitle citation: {c}")
+starts = sorted(c["start_seconds"] for c in srt if "start_seconds" in c)
+if srt and starts[:1] != [1.0]:
+    problems.append(f"the first cue's start: {starts}")
+# A chunk whose text isn't found in the parsed pages has no page, and links to the file itself.
+if pdf and not any("page" in c for c in pdf):
+    problems.append(f"no PDF citation has a page: {pdf}")
+for c in pdf:
+    link = "https://example.org/policies.pdf" + (f"#page={c['page']}" if "page" in c else "")
+    if not ((isinstance(c.get("page"), int) and c["page"] >= 1 or "page" not in c)
+            and c.get("source_date") == "2023-01-15" and c.get("link") == link
+            and "transcript" not in c and "start_seconds" not in c and "added_at" not in c):
+        problems.append(f"PDF citation: {c}")
+for c in txt:
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", c.get("added_at") or "")
+            and set(c) == {"source_file", "chunk_index", "score", "excerpt", "added_at"}):
+        problems.append(f"text citation: {c}")
+print("  " + ("; ".join(problems) if problems else f"{len(cites)} citations as expected"))
+sys.exit(1 if problems else 0)
+PY
+check "a query's citations carry the date, added date, page, times, transcript label and link the upload gave (#1108)" $?
+drop_collection "$CITE"; rm -rf "$CITE_TMP"
 
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
@@ -57420,7 +59731,7 @@ def write(src, kind, out):
         elif kind == "badmanifest":
             (root / "manifest.json").write_text("{not json")
         elif kind == "newformat":
-            edit_manifest(root, lambda m: m.update(package_format=m["package_format"] + 1))
+            edit_manifest(root, lambda m: m.update(package_format=99))
         elif kind == "badname":
             edit_manifest(root, lambda m: m["collection"].update(name="1bad-name"))
         elif kind == "countup":
@@ -59371,7 +61682,7 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
   }
 
   // ── import file types (#291) ───────────────────────────────────────────────
-  // The picker offers JSON Lines, plain and gzipped, and the hint names it.
+  // The picker offers JSON Lines, plain and gzipped, and subtitles (#1108), and the hint names them.
   r.section('import file types');
   {
     const s = await session(browser, BASE, 'developer');
@@ -59381,11 +61692,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         const input = document.querySelector('#file-input');
         return input ? input.getAttribute('accept') : null;
       });
-      r.check('the file picker accepts .jsonl and .jsonl.gz',
-              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip', String(accept));
+      r.check('the file picker accepts .jsonl, .jsonl.gz, .srt and .vtt',
+              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip', String(accept));
       const hint = await bodyText(s.page);
-      r.check('the drop zone hint names JSONL among the types',
-              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to 512 MB per upload'),
+      r.check('the drop zone hint names JSONL, SRT and VTT among the types',
+              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to 512 MB per upload'),
               hint.slice(0, 200));
     } finally {
       await s.ctx.close();
@@ -63795,9 +66106,17 @@ check "settings embedded implementation copies match runtime" $?
 section "Settings refused before work, backends mocked (#386)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_settings_validation.py)
 check "test_settings_validation.py registered regression checks" $?
+section "Hosted answer model, the API mocked (#1105)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py)
+check "test_anthropic_answer.py registered regression checks" $?
+python3 ./anthropic_config.py "$(cd ../.. && pwd)"
+check "docker-compose.anthropic.yml adds only the api's three settings and the key's secret, with each mode file" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
+section "Exact text for references in a question, backends mocked (#1107)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_reference_lookup.py)
+check "test_reference_lookup.py registered regression checks" $?
 section "Damaged answer settings on the running API (#1106)"
 ANSWERS="${PREFIX}Answers"
 # Also release the verify lock: this trap replaces the one lock.sh set.
@@ -63818,6 +66137,17 @@ check_eq "a question is refused, not answered without the rules" \
 check_eq "reading the damaged settings is refused" "$(api_code "$API/answer/config/$ANSWERS")" 409
 check_eq "saving them again repairs them" "$(api_post_code /answer/config "$SAVE")" 201
 check_eq "the repaired settings are read back" "$(api_get "/answer/config/$ANSWERS" | jfield "['rules']")" "Be brief."
+# Exact references (#1107) in the built image, without docker-compose.references.yml:
+# the folder isn't there, so no source can be named or used.
+REF_SAVE="{\"collection\":\"$ANSWERS\",\"rules\":\"Other.\",\"reference_source\":\"absent\"}"
+check_eq "a save naming a reference source that isn't there is refused (#1107)" \
+  "$(api_post /answer/config "$REF_SAVE" | answer_error)" REFERENCE_SOURCE_INVALID
+check_eq "the refused save changed nothing (#1107)" \
+  "$(api_get "/answer/config/$ANSWERS" | jfield "['rules'], d['reference_source']")" "Be brief. None"
+answer_file "import json; d = json.loads(p.read_text()); d['reference_source'] = 'absent'; p.write_text(json.dumps(d))"
+check "the saved settings name a reference source that isn't there" $?
+check_eq "a question is refused, not answered without the source (#1107)" \
+  "$(api_post /query "$ASK" | answer_error)" REFERENCE_SOURCE_INVALID
 drop_collection "$ANSWERS"
 answer_file "assert not p.exists()"
 check "deleting the collection removes its answer settings" $?
@@ -64632,7 +66962,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(self.backend.data['OwnedReindex'],self.original);self.stale.assert_not_called()
     def test_vectorizer_validation_checks_model_endpoint_type_and_named_vectors(self):
         from config import settings
-        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
+        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
@@ -64646,11 +66976,19 @@ class ReindexTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
     def test_vectorizer_refuses_extra_module_options_and_changed_property_inputs(self):
         from config import settings
-        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
+        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
         cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=props)
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
+            # A collection from before the citation properties reindexes; one
+            # without a standard property, or with a repeated one, doesn't (#1108).
+            for kept,accepted in [(props[:8],True),(props[:10],True),(props[1:],False),(props+props[-1:],False)]:
+                cfg.properties=kept
+                if accepted:validate_vectorizer('Owned')
+                else:
+                    with self.assertRaises(ValueError):validate_vectorizer('Owned')
+            cfg.properties=props
             cfg.vectorizer_config.model['source_properties']=['content']
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
             cfg.vectorizer_config.model.pop('source_properties')
@@ -64953,7 +67291,7 @@ print('PASS independent API lifespan restores recovery, exact records and histor
 async def additional_vectorizer_and_import_checks(api,client,name,temp,created,jobs,check):
     custom=name+'Custom'
     def create_custom():
-        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content')) for p in wc.COLLECTION_PROPERTIES]
+        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content' or p._to_dict()['skip_vectorization'])) for p in wc.COLLECTION_PROPERTIES]
         client.collections.create(name=custom,vectorizer_config=wc.Configure.Vectorizer.text2vec_ollama(api_endpoint='http://127.0.0.1:1',model=settings.embed_model,vectorize_collection_name=False),properties=properties)
         created.append(custom)
         client.collections.get(custom).data.insert(properties={'content':'Owned custom vectorizer input'},vector=[.125]*768)
@@ -67996,6 +70334,7 @@ import tarfile
 import tempfile
 import time
 import os
+import urllib.error
 import urllib.request
 import uuid
 
@@ -68009,8 +70348,14 @@ def run(api, collection, package):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(api.rstrip('/') + path, data=data,
                                      headers={'Content-Type': 'application/json', **auth_headers.headers()})
-        with urllib.request.urlopen(req, timeout=60) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            # The refusal says which request and why (#1161); it is not sent again.
+            print(f"{req.get_method()} {path}: HTTP {exc.code}: {exc.read().decode(errors='replace')}",
+                  file=sys.stderr)
+            raise
 
     def collections():
         return sorted((c['name'], c['object_count'])
@@ -68444,6 +70789,15 @@ async function runHealthPageTests(browser, base, reporter) {
       assert.equal(await cards(page), 'Weaviate=green, Answer=green, Build=green, Embed=green');
       const t = await text(page);
       assert.ok(t.includes('44ms') && t.includes('22ms'), t.slice(0, 300));
+    }],
+    ['a hosted answer model (#1105) is named, and shown as not checked', async page => {
+      const body = healthBody('ok', { status: 'ok', model: 'phi3.5' });
+      body.services.ollama.llm = { status: 'ok', latency_ms: null, model: 'claude-opus-5-5', provider: 'anthropic' };
+      await load(page, 1, { status: 200, body }, { body: metricsBody(1) });
+      assert.deepEqual(await labels(page), ['Weaviate', 'Answer LLM (claude-opus-5-5)', 'Build LLM (phi3.5)', 'Embed (nomic-embed-text)']);
+      const t = await text(page);
+      assert.ok(t.includes('Hosted (Anthropic API), not checked'), t.slice(0, 300));
+      assert.ok(!t.includes('nullms') && t.includes('44ms'), t.slice(0, 300));
     }],
     ['a missing build model (503) shows only the build card red', async page => {
       await load(page, 1, { status: 503, body: healthBody('ok', { status: 'error', model: 'qwen2.5:0.5b' }) }, { body: metricsBody(1) });
@@ -70816,6 +73170,36 @@ function qaCases() {
       const panel = await s.page.evaluate(() => [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources')?.parentElement.innerText.replace(/\s+/g, ' '));
       for (const want of ['alpha.txt', `chunk 2 ${DOT} score 0.123`, 'First excerpt.', 'beta.txt', `chunk 0 ${DOT} score n/a`, 'Second excerpt.']) assert.ok(panel.includes(want), `${want} in ${panel}`);
     } },
+    // #1108: a citation's date (or "added on"), page or times, transcript label and link.
+    { name: 'The Sources panel shows a citation\'s date or added date, page or times, transcript label and link, and nothing more for a plain one', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: [
+      { source_file: 'talk.vtt', chunk_index: 1, score: 0.5, excerpt: 'Talk excerpt.', start_seconds: 3725.9, end_seconds: 3790, link: 'https://youtu.be/x?t=3725', transcript: true },
+      { source_file: 'report.pdf', chunk_index: 0, score: 0.4, excerpt: 'Report excerpt.', source_date: '2020-05', page: 7, link: 'https://example.org/report.pdf#page=7' },
+      { source_file: 'notes.txt', chunk_index: 3, score: 0.3, excerpt: 'Notes excerpt.', added_at: '2026-12-17T10:00:00Z' },
+      { source_file: 'plain.txt', chunk_index: 4, score: 0.2, excerpt: 'Plain excerpt.' },
+    ] })) }), async run(s) {
+      await waitSelected(s.page, 0);
+      await s.page.click('input[type=checkbox]');
+      await askQuestion(s.page);
+      await waitText(s.page, 'Sources');
+      const cards = await s.page.evaluate(() => {
+        const panel = [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources').parentElement;
+        return [...panel.querySelectorAll('div.rounded')].map(card => ({
+          lines: [...card.querySelectorAll('p')].map(p => p.textContent.trim()),
+          link: card.querySelector('a') && { href: card.querySelector('a').getAttribute('href'), text: card.querySelector('a').textContent,
+            target: card.querySelector('a').getAttribute('target'), rel: card.querySelector('a').getAttribute('rel') },
+        }));
+      });
+      const added = await s.page.evaluate(() => new Date('2026-12-17T10:00:00Z').toLocaleDateString());
+      assert.equal(cards.length, 4, JSON.stringify(cards));
+      assert.deepEqual(cards[0].lines, [`transcript ${DOT} 1:02:05\u20131:03:10`, 'Talk excerpt.']);
+      assert.deepEqual(cards[0].link, { href: 'https://youtu.be/x?t=3725', text: 'talk.vtt', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[1].lines, [`2020-05 ${DOT} page 7`, 'Report excerpt.']);
+      assert.deepEqual(cards[1].link, { href: 'https://example.org/report.pdf#page=7', text: 'report.pdf', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[2].lines, [`added on ${added}`, 'Notes excerpt.']);
+      assert.equal(cards[2].link, null);
+      assert.deepEqual(cards[3].lines, ['Plain excerpt.']);
+      assert.equal(cards[3].link, null);
+    } },
     { name: 'Unchecking the citations box hides the panel of the answer on screen and checking it brings it back without a new query', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: CITATIONS })) }), async run(s) {
       await waitSelected(s.page, 0);
       await s.page.click('input[type=checkbox]');
@@ -72039,6 +74423,29 @@ function qaCases() {
     const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
     assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
   });
+  // T12: the exact text for references is never read as Markdown or HTML, the model's part is (#1107).
+  add('The exact text for references is shown as written, and the latency only when a model answered', async (s, held) => {
+    const exact = 'Rivers 4:8 (Invented edition):\n# The *first* line\n  <b>and</b> the [second](http://x.invalid) _line_';
+    const exactShown = () => s.page.evaluate(() => {
+      const block = document.querySelector('[data-testid=reference-text]');
+      return block && { text: block.innerText, elements: block.children.length };
+    });
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'What does Rivers 4:8 say?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply(exact + '\n\nAnswer from the documents:\n\nIt is *about* water.', { reference_text: exact })), 'What does Rivers 4:8 say?');
+    assert.deepEqual(await exactShown(), { text: exact, elements: 0 }, 'the exact text was changed');
+    let got = await shown(s.page);
+    assert.deepEqual([got.answer.replace(/\s+/g, ' '), got.latency, got.sources], ['Answer from the documents: It is about water.', true, true]);
+    const missing = '"Rivers 9:9" was not found in Invented edition.';
+    await ask(s.page, 'What does Rivers 9:9 say?');
+    await untilQueries(s, 2);
+    await release(s, held[1], json(200, reply(missing, { reference_text: missing, citations: [], retrieval_latency_ms: 0, llm_latency_ms: 0, chunks_retrieved: 0 })), 'What does Rivers 9:9 say?');
+    assert.deepEqual(await exactShown(), { text: missing, elements: 0 });
+    got = await shown(s.page);
+    assert.deepEqual([got.answer, got.latency, got.sources], [null, false, false], 'a reply no model wrote shows a latency, Sources or Markdown part');
+  });
   return cases;
 }
 
@@ -72664,14 +75071,14 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
-    "ollama.version", "ollama.ps",
+    "ollama.version", "ollama.ps", "anthropic.chat",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
 
 # Separate finite metric schemas: correlation never enters SDK aggregation.
 JOB_NAMES = frozenset("rag." + v for v in ("ingest", "export", "import", "tuning", "evaluation"))
-DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("ollama.", "weaviate.")))
+DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("anthropic.", "ollama.", "weaviate.")))
 ENUMS.update({"http.method": frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "unknown")),
               "rag.dependency": DEPENDENCIES})
 ENUMS["http.status_class"] |= {"unknown"}
@@ -80497,6 +82904,698 @@ class IngestRecordTests(TempUploadCase):
         self.assertEqual(record["files"], ["notes.txt", "skip.exe"])
         self.assertEqual(record["owner"], owner())
         self.assertIsNotNone(record["created_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+```
+
+### scripts/tests/test_anthropic_answer.py
+
+```python
+"""The optional hosted answer model (#1105): its settings, the request sent to
+the Anthropic API, every failure, where the key must not appear, a collection's
+answer settings with each provider, the health and model checks, and the overlay.
+
+The Anthropic API is mocked at the HTTP transport, under the real SDK: no
+network, no key. Runs with the API's dependencies: in the built API image with
+no network, as `07_settings.sh` does,
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py
+
+or on the host with them installed.
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
+sys.path.insert(0, API_DIR)
+ROOT = Path(API_DIR).parent
+
+import httpx
+import httpx2
+from pydantic import SecretStr, ValidationError
+
+import test_answer_config as rules  # the script's own directory: collections with answer settings (#1106)
+import config
+from config import settings
+from models.schemas import QueryRequest
+from routers import query
+from services import anthropic_client, importer, ollama_client, rag_pipeline, telemetry
+from services.anthropic_client import AnswerModelError
+
+KEY = "made-up-key-0123456789"
+QUESTION = "What does the zebra clause say?"
+PASSAGE = "The zebra clause says seven days."
+NAMES = ("ANSWER_LLM_PROVIDER", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE")
+
+
+def load(**env):
+    """config.Settings() with only these four settings set."""
+    with patch.dict(os.environ, env):
+        for name in NAMES:
+            if name not in env:
+                os.environ.pop(name, None)
+        return config.Settings(_env_file=None)
+
+
+def message(*content, stop="end_turn"):
+    content = content or ({"type": "thinking", "thinking": "private thoughts", "signature": "s"},
+                          {"type": "text", "text": "Seven "}, {"type": "text", "text": "days."})
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": list(content), "stop_reason": stop, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def reply(status=200, body=None, **headers):
+    return lambda request: httpx2.Response(
+        status, json=message() if body is None else body,
+        headers={"request-id": "req_test1", **{k.replace("_", "-"): v for k, v in headers.items()}})
+
+
+def error(status, **headers):
+    """An error whose body repeats the question, as a real one may."""
+    return reply(status, {"type": "error", "error": {"type": "x", "message": f"bad: {QUESTION}"}}, **headers)
+
+
+@contextmanager
+def hosted(handler=None, key=KEY, model="claude-opus-5-5"):
+    """The hosted mode, with the requests that reach `handler` collected. The
+    SDK's waits between retries are recorded, not waited."""
+    requests, waits = [], []
+    handler = handler or reply()
+
+    async def transport(request):
+        requests.append(request)
+        result = handler(request)
+        return await result if asyncio.iscoroutine(result) else result
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    def client(sdk):
+        return sdk.DefaultAsyncHttpxClient(follow_redirects=False,
+                                           transport=httpx2.MockTransport(transport))
+
+    with patch.object(settings, "answer_llm_provider", "anthropic"), \
+            patch.object(settings, "anthropic_model", model), \
+            patch.object(settings, "anthropic_api_key", SecretStr(key)), \
+            patch.object(anthropic_client, "_http_client", client), \
+            patch("anyio.sleep", no_wait):
+        yield SimpleNamespace(requests=requests, waits=waits)
+
+
+@contextmanager
+def all_logs():
+    """Everything logged at DEBUG by any logger, as text."""
+    out, root = io.StringIO(), logging.getLogger()
+    handler, level = logging.StreamHandler(out), root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield out
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+
+def ask(system="System text", user=QUESTION):
+    return asyncio.run(anthropic_client.chat(system, user))
+
+
+# ── Start-up ─────────────────────────────────────────────────────────────────
+
+class StartupTests(unittest.TestCase):
+    SCRIPT = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+
+    def start(self, **extra):
+        """What the API logs while it starts, in a process of its own."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if k not in NAMES}
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    def test_the_hosted_mode_warns_that_questions_leave_the_host(self):
+        logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
+        self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
+        self.assertIn("leave this host", logged)
+        self.assertNotIn(KEY, logged)
+
+    def test_the_local_mode_says_nothing_about_it(self):
+        self.assertNotIn("Anthropic", self.start())
+
+
+# ── Settings ─────────────────────────────────────────────────────────────────
+
+class SettingsTests(unittest.TestCase):
+    def refused(self, **env):
+        with self.assertRaises(ValidationError) as caught:
+            load(**env)
+        lines = config.refusal_lines(caught.exception)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("Settings refused: "), lines)
+        for text in (lines[0], str(caught.exception)):
+            self.assertNotIn("made-up-key", text)
+        return lines[0]
+
+    def test_the_default_is_the_local_model(self):
+        for env in ({}, {"ANSWER_LLM_PROVIDER": ""}, {"ANSWER_LLM_PROVIDER": "ollama"}):
+            with self.subTest(env=env):
+                self.assertFalse(load(**env).hosted_answers)
+
+    def test_with_ollama_the_other_three_cannot_stop_the_api(self):
+        found = load(ANTHROPIC_MODEL="not a model!", ANTHROPIC_API_KEY="made-up-key x",
+                     ANTHROPIC_API_KEY_FILE="/nonexistent/key")
+        self.assertFalse(found.hosted_answers)
+
+    def test_key_from_the_variable(self):
+        found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=f" {KEY}\n", ANTHROPIC_API_KEY_FILE="",
+                     ANTHROPIC_MODEL="")
+        self.assertTrue(found.hosted_answers)
+        self.assertEqual(found.anthropic_model, "claude-opus-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found) + str(found) + found.model_dump_json())
+
+    def test_key_from_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            path.write_text(KEY + "\n")
+            found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path),
+                         ANTHROPIC_MODEL="claude-haiku-5-5")
+        self.assertEqual(found.anthropic_model, "claude-haiku-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found))
+
+    def test_unknown_provider(self):
+        for value in ("Anthropic", "claude", "openai", " ollama"):
+            with self.subTest(value=value):
+                self.assertEqual(self.refused(ANSWER_LLM_PROVIDER=value),
+                                 "Settings refused: ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    def test_exactly_one_key_setting(self):
+        self.assertIn("neither is set", self.refused(ANSWER_LLM_PROVIDER="anthropic"))
+        self.assertIn("both are set", self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY,
+                                                   ANTHROPIC_API_KEY_FILE="/nonexistent/key"))
+
+    def test_malformed_keys(self):
+        for value in ("made-up-key with-space", "made-up-key\nsecond", "made-up-key-\u00e9", "made-up-key" * 100):
+            with self.subTest(value=value[:30]):
+                self.assertIn("ANTHROPIC_API_KEY doesn't hold a key",
+                              self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=value))
+        self.assertIn("ANTHROPIC_API_KEY holds no key",
+                      self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="  "))
+
+    def test_bad_key_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            cases = ((b"", "holds no key"), (b"\n \n", "holds no key"), (b"made-up-key\nmade-up-key", "doesn't hold"),
+                     (b"made-up-key\xff", "doesn't hold"), (b"made-up-key" * 5000, "doesn't hold"))
+            for content, problem in cases:
+                with self.subTest(content=content[:20]):
+                    path.write_bytes(content)
+                    line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path))
+                    self.assertIn(f"ANTHROPIC_API_KEY_FILE {problem}", line)
+            for missing, kind in ((str(path) + "2", "FileNotFoundError"), (folder, "IsADirectoryError")):
+                line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=missing)
+                self.assertTrue(line.endswith(f"ANTHROPIC_API_KEY_FILE can't be read ({kind})"), line)
+
+    def test_bad_model_ids(self):
+        for value in ("claude opus", "claude/opus", "x" * 101, "claude\n"):
+            with self.subTest(value=value[:20]):
+                self.assertIn("ANTHROPIC_MODEL must be", self.refused(
+                    ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY, ANTHROPIC_MODEL=value))
+
+    def test_the_api_stops_with_one_line(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        env.update(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="made-up-key second")
+        run = subprocess.run([sys.executable, "-c", "import config"], cwd=API_DIR, env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+        self.assertNotIn("made-up-key", run.stdout + run.stderr)
+
+
+# ── The request ──────────────────────────────────────────────────────────────
+
+class RequestTests(unittest.TestCase):
+    def test_what_is_sent_and_returned(self):
+        with hosted(model="claude-sonnet-5-5") as calls:
+            self.assertEqual(ask(), "Seven days.")        # the text blocks, without the thinking
+        (request,) = calls.requests
+        self.assertEqual((request.method, str(request.url)), ("POST", "https://api.anthropic.com/v1/messages"))
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")     # how this SDK sends the key
+        self.assertNotIn(KEY, str(request.url) + request.content.decode())
+        self.assertNotIn("traceparent", request.headers)
+        # The whole body: no temperature, no streaming, no metadata about the caller.
+        self.assertEqual(json.loads(request.content), {
+            "model": "claude-sonnet-5-5", "max_tokens": 16000, "system": "System text",
+            "messages": [{"role": "user", "content": QUESTION}]})
+
+    def test_the_environment_cannot_redirect_it(self):
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other"}), hosted() as calls:
+            ask()
+        self.assertEqual(calls.requests[0].url.host, "api.anthropic.com")
+        self.assertEqual(calls.requests[0].headers["authorization"], f"Bearer {KEY}")
+
+    def test_a_redirect_is_not_followed(self):
+        with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        self.assertEqual(caught.exception.reason, "request_refused")
+        self.assertEqual({r.url.host for r in calls.requests}, {"api.anthropic.com"})
+
+    def test_the_real_client_does_not_follow_redirects(self):
+        self.assertFalse(anthropic_client._http_client(anthropic_client._sdk()).follow_redirects)
+
+    def test_with_ollama_the_sdk_is_not_imported(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        code = "import sys; import routers.query; sys.exit('anthropic' in sys.modules)"
+        run = subprocess.run([sys.executable, "-c", code], cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-500:])
+
+
+# ── Failures ─────────────────────────────────────────────────────────────────
+
+class FailureTests(unittest.TestCase):
+    def fails(self, handler, reason, requests=1):
+        with hosted(handler) as calls, all_logs() as logs:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        exc = caught.exception
+        self.assertEqual((exc.reason, str(exc)), (reason, reason))
+        self.assertEqual(len(calls.requests), requests)
+        ours = [line for line in logs.getvalue().splitlines() if "gave no answer" in line]
+        self.assertEqual(len(ours), 1, logs.getvalue())
+        for text in (KEY, QUESTION, "zebra", "private thoughts"):
+            self.assertNotIn(text, logs.getvalue())
+        # Nothing of the SDK's exception, whose text holds the response body.
+        self.assertIsNone(exc.__context__)
+        self.assertEqual(str(exc.__cause__ or ""), "")
+        return exc, ours[0]
+
+    def test_by_status(self):
+        cases = {400: "request_refused", 401: "key_refused", 402: "billing", 403: "key_refused",
+                 404: "model_not_found", 413: "request_refused", 418: "request_refused", 422: "request_refused"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                _, line = self.fails(error(status), reason)
+                self.assertIn(f"HTTP status {status}, request ID req_test1", line)
+
+    def test_retried_statuses(self):
+        cases = {408: "unavailable", 409: "unavailable", 429: "rate_limited", 500: "unavailable",
+                 503: "unavailable", 529: "unavailable"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                self.fails(error(status), reason, requests=3)
+
+    def test_a_retry_can_answer(self):
+        replies = [error(529), error(429, retry_after="7"), reply()]
+        with hosted(lambda request: replies.pop(0)(request)) as calls:
+            self.assertEqual(ask(), "Seven days.")
+        self.assertEqual(len(calls.waits), 2)
+        self.assertEqual(calls.waits[1], 7)
+
+    def test_connection_and_timeout(self):
+        def raising(exc):
+            def handler(request):
+                raise exc
+            return handler
+        exc, _ = self.fails(raising(httpx2.ConnectError("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "connection")
+        exc, _ = self.fails(raising(httpx2.ReadTimeout("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+
+    def test_the_overall_limit(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.05):
+            exc, _ = self.fails(slow, "unavailable")
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+        # A question's two calls fit in the proxy's 300 s.
+        self.assertLess(2 * anthropic_client.CALL_SECONDS, 300)
+
+    def test_a_long_retry_after_ends_at_the_overall_limit(self):
+        async def forever(seconds):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.2), hosted(error(429, retry_after="50")) as calls, \
+                patch("anyio.sleep", forever), self.assertRaises(AnswerModelError) as caught:
+            ask()
+        self.assertEqual((caught.exception.reason, len(calls.requests)), ("unavailable", 1))
+
+    def test_unreadable_replies(self):
+        for name, response in (
+                ("text", httpx2.Response(200, text="zebra", headers={"content-type": "text/plain"})),
+                ("broken JSON", httpx2.Response(200, text="{zebra", headers={"content-type": "application/json"})),
+                ("another object", httpx2.Response(200, json={"zebra": 1})),
+                ("a list", httpx2.Response(200, json=["zebra"]))):
+            with self.subTest(name):
+                self.fails(lambda request, response=response: response, "unavailable")
+
+    def test_unusable_answers(self):
+        text = {"type": "text", "text": "Half an answ"}
+        self.fails(reply(body=message(text, stop="refusal")), "declined")
+        for stop in ("max_tokens", "pause_turn", "model_context_window_exceeded", "zebra"):
+            with self.subTest(stop=stop):
+                self.fails(reply(body=message(text, stop=stop)), "incomplete")
+        self.fails(reply(body=message({"type": "thinking", "thinking": "private thoughts", "signature": "s"})),
+                   "incomplete")
+        self.fails(reply(body=message({"type": "text", "text": " \n"})), "incomplete")
+
+    def test_a_strange_request_id_is_not_logged(self):
+        _, line = self.fails(error(400, request_id="zebra zebra"), "request_refused")
+        self.assertIn("request ID none", line)
+
+    def test_cancellation_passes_through(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+
+        async def run():
+            task = asyncio.create_task(anthropic_client.chat("s", "u"))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await task
+        # asyncio's own sleep here: hosted() replaces only anyio's.
+        with hosted(slow), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run())
+
+
+class SecrecyTests(unittest.TestCase):
+    def test_nothing_private_is_logged_after_a_success(self):
+        # A subprocess, so that the SDK is imported with its debug logging asked for.
+        code = (
+            "import asyncio, logging, sys\n"
+            "logging.basicConfig(level=logging.DEBUG)\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import test_anthropic_answer as t\n"
+            "with t.hosted():\n"
+            "    assert t.ask() == 'Seven days.'\n")
+        env = {**os.environ, "ANTHROPIC_LOG": "debug", "RAG_TEST_API_DIR": API_DIR}
+        run = subprocess.run([sys.executable, "-c", code, str(Path(__file__).resolve().parent)],
+                             cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-1000:])
+        self.assertIn("DEBUG", run.stderr)         # debug logging was on
+        for text in (KEY, "zebra", "System text", "Seven", "private thoughts"):
+            self.assertNotIn(text, run.stdout + run.stderr)
+
+    def test_telemetry_gets_only_the_name(self):
+        self.assertIn("anthropic.chat", telemetry.SPAN_NAMES)
+        self.assertIn("anthropic.chat", telemetry.DEPENDENCIES)
+        seen = []
+        real = telemetry.span
+
+        def span(name, *args, **kwargs):
+            seen.append((name, args, kwargs))
+            return real(name, *args, **kwargs)
+        with patch.object(telemetry, "span", span), hosted():
+            ask()
+        self.assertEqual(seen, [("anthropic.chat", (), {})])
+
+
+# ── A question, with each provider ───────────────────────────────────────────
+
+class QueryTests(unittest.TestCase):
+    def ask(self, response_format="end_user", chat=None):
+        chunks = [{"content": PASSAGE, "source_file": "a.txt", "chunk_index": 0, "score": 0.9}]
+        self.embed = AsyncMock(return_value=[0.1])
+        self.chat = chat or AsyncMock(side_effect=["Rewritten", "Local answer"])
+        body = QueryRequest(question=QUESTION, collection="Docs", retrieval_mode="hnsw",
+                            response_format=response_format)
+        with patch.object(ollama_client, "chat", self.chat), patch.object(ollama_client, "embed", self.embed), \
+                patch.object(rag_pipeline.wc, "near_vector_query", AsyncMock(return_value=chunks)), \
+                patch.object(query.access, "check", AsyncMock(return_value=True)), \
+                patch.object(query.wc, "collection_exists", AsyncMock(return_value=True)), \
+                patch.object(query.metrics, "record", AsyncMock()):
+            return asyncio.run(query.run_query(body))
+
+    def test_ollama_answers_by_default(self):
+        with patch.object(anthropic_client, "chat", AsyncMock()) as claude:
+            result = self.ask()
+        self.assertEqual(result.answer, "Local answer")
+        self.assertEqual(self.chat.await_count, 2)
+        self.embed.assert_awaited_once_with("Rewritten")
+        claude.assert_not_called()
+
+    def test_claude_rewrites_and_answers(self):
+        for response_format in ("end_user", "engineer"):
+            with self.subTest(response_format), hosted() as calls:
+                result = self.ask(response_format)
+                self.assertEqual(len(calls.requests), 2)
+                self.chat.assert_not_called()           # no local answer
+                self.embed.assert_awaited_once()        # the embedding stays local
+                rewrite, answer = (json.loads(r.content) for r in calls.requests)
+                self.assertEqual(rewrite["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                self.assertNotIn(PASSAGE, json.dumps(rewrite))
+                self.assertIn(PASSAGE, answer["messages"][0]["content"])
+                self.assertIn("Seven days.", result.model_dump_json())
+                self.assertNotIn("private thoughts", result.model_dump_json())
+
+    def test_a_temperature_is_not_sent(self):
+        with hosted() as calls:
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        self.assertNotIn("temperature", json.loads(calls.requests[0].content))
+        chat = AsyncMock(return_value="x")
+        with patch.object(ollama_client, "chat", chat):
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        chat.assert_called_once_with("s", "u", temperature=0.2)
+
+    def test_the_error_answers(self):
+        cases = ((error(401), 502, "ANSWER_MODEL_ERROR", "key_refused"),
+                 (error(402), 502, "ANSWER_MODEL_ERROR", "billing"),
+                 (error(404), 502, "ANSWER_MODEL_ERROR", "model_not_found"),
+                 (error(400), 502, "ANSWER_MODEL_ERROR", "request_refused"),
+                 (error(429), 503, "ANSWER_MODEL_ERROR", "rate_limited"),
+                 (error(529), 503, "SERVICE_UNAVAILABLE", None),
+                 (reply(body=message(stop="refusal")), 502, "ANSWER_MODEL_ERROR", "declined"),
+                 (reply(body=message(stop="max_tokens")), 502, "ANSWER_MODEL_ERROR", "incomplete"))
+        for handler, status, code, reason in cases:
+            with self.subTest(reason=reason), hosted(handler):
+                response = self.ask()
+                body = json.loads(response.body)["error"]
+                self.assertEqual((response.status_code, body["code"]), (status, code))
+                self.assertEqual(body["detail"], {"collection": "Docs", **({"reason": reason} if reason else {})})
+                self.assertNotIn("zebra", response.body.decode())
+                self.assertNotIn(KEY, response.body.decode())
+                self.chat.assert_not_called()           # never falls back to the local model
+                if reason is None:
+                    self.assertIn("the Anthropic API could not be reached", body["message"])
+
+    def test_every_reason_has_an_answer(self):
+        reasons = {*anthropic_client._REASONS.values(), "request_refused", "declined", "incomplete"}
+        self.assertEqual(set(query._HOSTED_FAILURES), reasons)
+
+    def test_a_local_failure_still_names_the_local_model(self):
+        response = self.ask(chat=AsyncMock(side_effect=httpx.ConnectError("x")))
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Ollama", json.loads(response.body)["error"]["message"])
+
+
+# ── A collection's answer settings (#1106), with each provider ───────────────
+
+class CollectionRulesTests(rules.RouteCase):
+    """The same settings give both providers the same prompt; `test_answer_config.py`
+    has what that prompt must be."""
+
+    def claude(self, collection="Corpus", response_format="end_user"):
+        """The (rewrite, answer) requests Claude gets for one question."""
+        rules.Ollama.bodies = []
+        with hosted() as calls:
+            asyncio.run(self.query(collection, response_format))
+        self.assertEqual(rules.Ollama.bodies, [])       # none went to the local model
+        self.assertEqual(len(calls.requests), 2)
+        return [json.loads(request.content) for request in calls.requests]
+
+    def test_every_setting_reaches_both_providers_alike(self):
+        cases = (None, {}, {"temperature": 0}, {"temperature": 0.2}, {"rules": "R1"}, {"scope": "S1"},
+                 {"scope": "S1", "out_of_scope_reply": "O1"}, {"no_answer_reply": "N1"},
+                 {"handoff_topics": ["T1"], "handoff_reply": "H1"}, rules.FULL)
+        for fields in cases:
+            if fields is not None:
+                self.put("Corpus", **fields)
+            # Code uses these two; no model gets the source's name (#1107).
+            texts = [text for name, value in (fields or {}).items() if name not in ("temperature", "reference_source")
+                     for text in (value if isinstance(value, list) else [value])]
+            for response_format, base in rules.BASES.items():
+                with self.subTest(fields=fields, response_format=response_format):
+                    local = self.ask(response_format=response_format)
+                    claude = self.claude(response_format=response_format)
+                    for ours, theirs in zip(local, claude):
+                        system, user = (m["content"] for m in ours["messages"])
+                        # The whole request, so no temperature or other option is in it.
+                        self.assertEqual(theirs, {"model": "claude-opus-5-5", "max_tokens": 16000, "system": system,
+                                                  "messages": [{"role": "user", "content": user}]})
+                    self.assertEqual(claude[0]["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                    if texts:
+                        self.assertTrue(claude[1]["system"].startswith(base + "\n\n"))
+                        self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
+                        for text in texts:
+                            self.assertIn(text, claude[1]["system"])
+                        if "reference_source" in fields:
+                            self.assertNotIn(fields["reference_source"], json.dumps(claude))
+                    else:
+                        self.assertEqual(claude[1]["system"], base)
+                    # The local model still gets the temperature, with the answer only.
+                    self.assertNotIn("temperature", local[0]["options"])
+                    self.assertEqual(local[1]["options"].get("temperature"), (fields or {}).get("temperature"))
+
+    def test_claude_gets_only_the_named_collections_settings(self):
+        self.cols.create("Plain")
+        self.put("Corpus", rules="corpus-rule", temperature=0)
+        self.put("Other", rules="other-rule")
+        names = ("Corpus", "Other", "Plain")
+
+        async def slow(request):
+            await asyncio.sleep(0)                      # lets questions asked together interleave
+            return reply()(request)
+
+        async def together():
+            await asyncio.gather(*(self.query(name) for name in names * 5))
+        with hosted(slow) as calls:
+            asyncio.run(together())
+        bodies = [json.loads(request.content) for request in calls.requests]
+        answers = [body for body in bodies if "a passage of " in body["messages"][0]["content"]]
+        self.assertEqual((len(bodies), len(answers)), (30, 15))
+        answers += [self.claude(name)[1] for name in names]     # and one after the other
+        for body in answers:
+            name = next(n for n in names if f"a passage of {n}" in body["messages"][0]["content"])
+            for owner, text in (("Corpus", "corpus-rule"), ("Other", "other-rule")):
+                self.assertEqual(text in body["system"], name == owner, (name, body["system"]))
+            if name == "Plain":
+                self.assertEqual(body["system"], rag_pipeline.SYNTHESIS_END_USER_SYSTEM)
+
+    def test_damaged_settings_send_nothing_to_claude(self):
+        self.put("Corpus", rules="Be brief.")
+        self.path("Corpus").write_text("{")
+        with hosted() as calls, self.assertLogs("services.answer_config", "WARNING"):
+            self.code(self.question(), 409, "ANSWER_SETTINGS_INVALID")
+            self.assertEqual(calls.requests, [])
+            self.assertEqual(self.save(rules="repaired").status_code, 201)
+            self.assertEqual(self.question().status_code, 200)
+            self.assertIn("repaired", json.loads(calls.requests[1].content)["system"])
+        self.assertEqual(rules.Ollama.bodies, [])
+
+    def test_a_failed_call_does_not_repeat_the_settings(self):
+        self.put("Corpus", rules=rules.MARK)
+        refused = reply(400, {"type": "error", "error": {"type": "x", "message": rules.MARK}})
+
+        def handler(request):
+            return (refused if rules.MARK in request.content.decode() else reply())(request)
+        with hosted(handler) as calls, all_logs() as logs:
+            answer = self.question()
+        self.assertEqual(len(calls.requests), 2)        # the answer's call carried them, and failed
+        self.code(answer, 502, "ANSWER_MODEL_ERROR")
+        self.assertNotIn("Zebra", answer.text + logs.getvalue())
+
+
+# ── Health and model checks ──────────────────────────────────────────────────
+
+class ModelCheckTests(unittest.TestCase):
+    MODELS = {"embed_model": "embed:1", "answer_llm_model": "answer:1", "build_llm_model": "build:1"}
+
+    def setUp(self):
+        for name, value in self.MODELS.items():
+            patcher = patch.object(settings, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def health(self, up=True):
+        def tags(request):
+            if not up:
+                raise httpx.ConnectError("down")
+            return httpx.Response(200, json={"models": [{"name": "embed:1"}, {"name": "build:1"}]})
+        real = httpx.AsyncClient
+        with patch.object(ollama_client.httpx, "AsyncClient",
+                          lambda **kw: real(**{**kw, "transport": httpx.MockTransport(tags)})):
+            return asyncio.run(ollama_client.check_health())
+
+    def test_required_models(self):
+        self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1", "build:1"])
+        with hosted():
+            self.assertEqual(ollama_client.required_models(), ["embed:1", "build:1"])
+            with patch.object(settings, "build_llm_model", "answer:1"):
+                self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1"])
+
+    def test_health(self):
+        entry = {"status": "ok", "latency_ms": None, "model": "claude-opus-5-5", "provider": "anthropic"}
+        for up in (True, False):
+            with self.subTest(up=up), hosted() as calls:
+                found = self.health(up)
+                self.assertEqual(found["llm"], entry)
+                self.assertFalse(found["same_model"])
+                self.assertEqual(found["build_llm"]["status"], "ok" if up else "error")
+                self.assertEqual(calls.requests, [])            # never calls Anthropic
+        self.assertNotIn("provider", self.health()["llm"])
+        self.assertNotEqual(self.health()["llm"]["status"], "ok")   # answer:1 is missing, as today
+
+    def test_the_import_note(self):
+        def notes(asked):
+            with tempfile.TemporaryDirectory() as folder, \
+                    patch.object(importer.model_bundle, "bundled_models", return_value=[]), \
+                    patch.object(importer, "_ollama_reports", lambda model: asked.append(model) or model == "embed:1"):
+                return importer._ensure_models_external(Path(folder), {})
+        asked = []
+        self.assertIn("ollama pull answer:1", notes(asked)[-1])
+        self.assertEqual(asked, ["embed:1", "answer:1"])
+        asked = []
+        with hosted():
+            self.assertEqual(notes(asked), [
+                "model 'embed:1' reported by the external Ollama",
+                "the Anthropic API (claude-opus-5-5) answers questions here, so no local answer model was checked"])
+        self.assertEqual(asked, ["embed:1"])
+
+
+# ── The overlay and the files around it ──────────────────────────────────────
+
+class OverlayTests(unittest.TestCase):
+    def test_it_changes_only_the_api(self):
+        text = (ROOT / "docker-compose.anthropic.yml").read_text()
+        body = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(body, [
+            "services:", "  api:", "    environment:",
+            "      ANSWER_LLM_PROVIDER: anthropic",
+            '      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"',
+            "      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key",
+            "    secrets:", "      - anthropic_api_key",
+            "secrets:", "  anthropic_api_key:",
+            '    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"'])
+        self.assertIn("DATA LEAVES THIS HOST", text)
+
+    def test_the_base_file_says_nothing_about_it(self):
+        base = (ROOT / "docker-compose.yml").read_text()
+        self.assertNotIn("ANTHROPIC", base)
+        self.assertNotIn("ANSWER_LLM_PROVIDER", base)
 
 
 if __name__ == "__main__":

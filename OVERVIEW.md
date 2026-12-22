@@ -46,7 +46,8 @@ rag-docker keeps the documents, the search and the AI on a machine the organizat
 5. **The language model answers.** It writes an answer from those passages and lists them as
    its sources.
 
-All of this runs on your own computer. Documents are kept in **collections**: named groups of
+All of this runs on your own computer. (One option, off by default, has a hosted Claude model write
+the answers. It sends each question, the passages found for it, the collection's answer rules and the names of any exact references shown to Anthropic.) Documents are kept in **collections**: named groups of
 documents, for example one per department or per project. Each question is asked of one
 collection.
 
@@ -64,8 +65,8 @@ collection.
 
 ## What it can do
 
-- **Read common document types:** PDF, Word (.docx), plain text, Markdown, CSV and JSON files,
-  and ZIP files holding them.
+- **Read common document types:** PDF, Word (.docx), plain text, Markdown, CSV, JSON and
+  subtitle files (.srt, .vtt), and ZIP files holding them.
 - **Read scanned PDFs:** a PDF that is only a picture of a page is read with OCR (optical
   character recognition: software that turns a picture of text into text).
 - **Clean up documents first, if you want:** the language model can tidy raw documents and add
