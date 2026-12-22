@@ -47,8 +47,10 @@ rag-docker keeps the documents, the search and the AI on a machine the organizat
    its sources.
 
 All of this runs on your own computer. (One option, off by default, has a hosted Claude model write
-the answers. It sends each question, the passages found for it, the collection's answer rules and the names of any exact references shown to Anthropic.) Documents are kept in **collections**: named groups of
-documents, for example one per department or per project. Each question is asked of one
+the answers. It sends each question, the passages found for it (with their source file names, in
+the engineer format), the collection's answer rules and the names of any exact references shown to
+Anthropic.) Documents are kept in **collections**: named groups of documents, for example one per
+department or per project. Each question is asked of one
 collection.
 
 ## What an organization gets
@@ -57,8 +59,10 @@ collection.
   Sharing it with an office network is an option, and then it uses HTTPS, the same encrypted
   connection banks and shops use on the web. It can even be installed on a machine with no
   internet connection, from a bundle prepared elsewhere.
-- **No per-question cloud fees.** The language model and the model that makes embeddings run
-  inside the system on your machine. Questions and documents aren't sent to a paid AI service.
+- **By default, no per-question cloud fees.** The language model and the model that makes
+  embeddings run inside the system on your machine. By default, questions and documents aren't
+  sent to a paid AI service; the hosted Claude option described above sends each question and the
+  passages found for it to Anthropic, which bills each question.
 - **Control over its data.** You decide who may use each collection. A log records who did what.
   Collections can be exported to files, encrypted by default, and brought back in, the system's
   data can be backed up into encrypted files, and a whole collection can be deleted.

@@ -552,24 +552,27 @@ whose host path is the host's `ANTHROPIC_API_KEY_FILE`. Compose refuses to run w
 and a model ID of 1 to 100 letters, digits and `. _ : -`. A refusal names the setting, never the value. The key is read
 once, and no prefix is checked.
 
-**Calls.** `api/services/anthropic_client.py`, with the official SDK, imported on first use. The two LLM calls of a query
-(§3.1.4's steps 1 and 4) are one non-streaming Messages request each, to the fixed address `https://api.anthropic.com`,
-redirects refused: the model, `max_tokens` 16000, the system text and one user message. No temperature or other sampling
-parameter is sent: current Claude models refuse them. So a collection's saved `temperature` (§3.1.4) has no effect here;
-it stays saved for the local model. Its other answer settings apply as with the local model (§6.3.1). The reply is its text blocks joined; thinking is dropped. An
-attempt may take 120 s (5 s to connect), with at most 2 retries (connection failures, 408, 409, 429, 5xx, honouring
-`retry-after`), and the whole call 140 s. Failures are in §3.1.4; there is no fallback to the local model. Anthropic's
-Citations feature isn't used: `citations` are the retrieved chunks, as always.
+**Calls.** `api/services/anthropic_client.py`, with the official SDK, imported on first use. The two LLM calls of a
+query (§3.1.4's steps 1 and 4) are one non-streaming Messages request each, to the fixed address
+`https://api.anthropic.com`, redirects refused: the model, `max_tokens` 16000, the system text and one user message. No
+temperature or other sampling parameter is sent: current Claude models refuse them. So a collection's saved
+`temperature` (§3.1.4) has no effect here; it stays saved for the local model. Its other answer settings apply as with
+the local model (§6.3.1). The reply is its text blocks joined; thinking is dropped. An attempt may take 120 s (5 s to
+connect), with at most 2 retries (connection failures, 408, 409, 429, 5xx, honouring `retry-after`), and the whole call
+140 s. Failures are in §3.1.4; there is no fallback to the local model. Anthropic's Citations feature isn't used:
+`citations` are the retrieved chunks, as always.
 
 **The key** is held in memory, masked when printed, and sent only in the request's header. Neither it, the question, the
 passages nor Anthropic's response body is logged, at any log level. A failure logs one line: the reason, the error's
 type, the HTTP status and Anthropic's request ID. Telemetry has one dependency name, `anthropic.chat`, and the SDK's own
 tracing is off.
 
-**Checks.** The API logs one warning at start that questions leave the host. No check calls Anthropic. `/health/details`
-reports `llm` as `{"status": "ok", "latency_ms": null, "model": <Claude model>, "provider": "anthropic"}` and
-`same_model` false. The start-up model check, `python -m ollama_check` and, with an external Ollama, an import leave out
-the local answer model, unless it is also the build model.
+**Checks.** The API logs one warning at start, naming the Claude model: each question, the passages retrieved for it
+(with their source file names in the `engineer` format), the collection's answer instructions and the names of the exact
+references shown leave the host. No check calls Anthropic. `/health/details` reports `llm` as
+`{"status": "ok", "latency_ms": null, "model": <Claude model>, "provider": "anthropic"}` and `same_model` false. The
+start-up model check, `python -m ollama_check` and, with an external Ollama, an import leave out the local answer model,
+unless it is also the build model.
 
 **Offline.** The offline bundle needs nothing extra. Without outbound HTTPS the API starts and each question answers the
 503 of §3.1.4.
@@ -5015,7 +5018,7 @@ now lives once, in `api/services/ingest_config.py`.
       A 513 MB sparse file gets 413.*
 
 - [x] Overlap windows recover all nonblank parsed text with exact repeated overlap and the documented tail bound; output exceeding per-file budgets fails before storage.
-      *19 controlled runtime groups plus one five-source documentation group pass. Suite08, called by suite02, passes eight real parser/window/text-storage checks with vectorization disabled. Focused production ingest plus the nested check passes 19 checks in 1m19s. Optional production-model checks are separate; two prior attempts failed embedding timeouts covered by PR61.*
+      *22 controlled runtime groups plus one five-source documentation group pass. Suite08, called by suite02, passes eight real parser/window/text-storage checks with vectorization disabled. Focused production ingest plus the nested check passes 22 checks in 1m19s. Optional production-model checks are separate; two prior attempts failed embedding timeouts covered by PR61.*
 
 - [x] Deleting a collection while an ingest, export, import, tune or gold-standard generation job is active for it (either spelling) answers `409 COLLECTION_BUSY` naming the job's kind and id, deletes nothing and does not wait for the job; once the job's status is terminal the delete succeeds (#40).
       *Issue #40 reported a `DELETE` during an ingest returning `200`, the job failing
@@ -6018,13 +6021,16 @@ A Claude model answers questions through the Anthropic API (§2.8). These are ti
 - [ ] With nothing set, the local model rewrites and answers, the SDK isn't imported, and the health report has no
       `provider`. `docker-compose.anthropic.yml` changes only the api service, and the base file doesn't mention it.
       *Evidence: `test_anthropic_answer.py` `SettingsTests`, `RequestTests`, `QueryTests`, `ModelCheckTests` and
-      `OverlayTests` (suite 07).*
+      `OverlayTests` (suite 07); `anthropic_config.py` (suite 07).*
 - [ ] The key comes from the file or the variable. Neither, both, an unreadable file, an empty or malformed key, a bad
       model ID and an unknown provider each stop the API with one line that doesn't show the key.
       *Evidence: `SettingsTests`.*
 - [ ] With it on, the rewrite and the answer go to `api.anthropic.com` whatever the environment says, with no
       temperature, and the question's embedding stays local.
       *Evidence: `RequestTests` and `QueryTests`.*
+- [ ] With it on, the API logs one warning at start, naming the model and what leaves the host, and none with the local
+      model.
+      *Evidence: `StartupTests`.*
 - [ ] A collection's answer settings (#1106) give Claude the same system prompt as the local model, in both formats and
       for that collection only; a saved temperature goes to the local model and never to Claude; settings that can't be
       used send nothing to Anthropic.
@@ -6033,7 +6039,8 @@ A Claude model answers questions through the Anthropic API (§2.8). These are ti
       passage or response body, at debug level too.
       *Evidence: `FailureTests`, `SecrecyTests` and `QueryTests`.*
 - [ ] No check calls Anthropic, and the model checks leave out the local answer model.
-      *Evidence: `ModelCheckTests`; the UI build (`tsc && vite build`) and review for the Health page.*
+      *Evidence: `ModelCheckTests`; the UI build (`tsc && vite build`) and `scripts/verify/browser/health_page.js`
+      (suite 06) for the Health page.*
 - [ ] With a reference source (#1107), no request to Anthropic holds a source's text or label; the answer's request names
       the references shown. A reply that one wasn't found or is ambiguous, or that a limit is passed, sends nothing.
       *Evidence: `test_reference_lookup.py` (`HostedAnswerTests`).*

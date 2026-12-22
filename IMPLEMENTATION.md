@@ -1607,9 +1607,10 @@ class Settings(BaseSettings):
     # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
     # passages retrieved for it (with their source file names in the engineer
     # format), the collection's answer instructions and the names of the
-    # references shown (#1107) leave this host. The three settings below are used, and
-    # checked, only then. The key comes from exactly one of the last two and is
-    # read once, at start; code reads `hosted_answers` below, never the provider.
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
     answer_llm_provider: str = "ollama"
     anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
     anthropic_api_key: SecretStr = SecretStr("")
@@ -5165,6 +5166,7 @@ MAX_TEXT = 20000
 MAX_NUMBER = 64
 _MAX_PROBLEMS = 5
 _MAX_CACHED = 4
+_MAX_CACHED_BYTES = 64 * 1024 * 1024   # the files' total size; each parsed source takes more
 _FIELDS = ("version", "label", "format", "names", "texts")
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -5340,7 +5342,7 @@ def _path(name: str) -> Path:
 
 # The last sources used, by path: what the file was, and the Source or what is
 # wrong with it. The lock is held while a file is read, so questions that arrive
-# together read it once.
+# together read it once. Its total file size is bounded too.
 _cache: dict[str, tuple[tuple, Source | str]] = {}
 _lock = threading.Lock()
 
@@ -5378,7 +5380,8 @@ def _load(name: str) -> Source:
             known = (_identity(info), result)
             _cache.pop(str(path), None)
             if _identity(os.fstat(file.fileno())) == known[0] and len(data) == info.st_size:
-                while len(_cache) >= _MAX_CACHED:
+                while _cache and (len(_cache) >= _MAX_CACHED or sum(entry[0][2] for entry in _cache.values())
+                                  + len(data) > _MAX_CACHED_BYTES):
                     del _cache[next(iter(_cache))]
                 _cache[str(path)] = known
     if isinstance(known[1], str):
@@ -5594,6 +5597,11 @@ class _Word:
         return bool(self.key.isdigit() or self.key in _ORDINALS or _ORDINAL.fullmatch(self.key) or roman)
 
     @property
+    def year(self) -> bool:
+        """Four digits, as in "In 2024"."""
+        return self.key.isdigit() and len(self.key) == 4
+
+    @property
     def ends_sentence(self) -> bool:
         """A dot after a longer word ends a sentence; after a short one it may be an abbreviation."""
         return self.raw.endswith(".") and len(self.key) > 4
@@ -5685,7 +5693,7 @@ def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | st
         if known:
             names, place = known
             before = found[place - 1] if place else None
-            if before and before.distinctive and not before.ends_sentence:
+            if before and before.distinctive and not before.ends_sentence and not before.year:
                 return _Name((), _unknown_start(found, place - 1), end, near=True)
             return _Name(names, found[place].start, end)
         last = found[-1]
@@ -5711,8 +5719,7 @@ def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | st
     if last.common:
         return _NAMELESS
     if not any(char.isalpha() for char in last.key):
-        year = last.key.isdigit() and len(last.key) == 4
-        return _Name((), _unknown_start(found, place), end) if marked and not year else _NAMELESS
+        return _Name((), _unknown_start(found, place), end) if marked and not last.year else _NAMELESS
     if verses or last.capital or last.number:
         return _Name((), _unknown_start(found, place), end)
     return _NO_REFERENCE                    # "our lease, section 5"
@@ -6024,10 +6031,17 @@ def look_up(question: str, source: Source) -> Lookup | None:
                 missing = True
                 problems.append(f'"{reference.echo}" was not found in {source.label}.')
                 continue
-            if len(reference.names) > 1:
+            if len(reference.names) > 1 and len(having) > 1:
                 candidates = ", ".join(_label(name, having[name]) for name in list(having)[:_MAX_CANDIDATES])
                 problems.append(f'"{reference.echo}" could mean more than one text in {source.label}: {candidates}. '
                                 "Please name the one you mean.")
+                continue
+            if len(reference.names) > 1:
+                names = ", ".join(reference.names[:_MAX_CANDIDATES])
+                more = ", …" if len(reference.names) > _MAX_CANDIDATES else ""
+                (name, numbers), = having.items()
+                problems.append(f'"{reference.echo}" could mean more than one name in {source.label} ({names}{more}); '
+                                f"only {_label(name, numbers)} is there. Please name the one you mean.")
                 continue
             (name, numbers), = having.items()
             for number in numbers:
@@ -7713,8 +7727,9 @@ async def check_health(with_version: bool = True) -> dict:
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
 (its rewrite and its answer). Each question, the passages retrieved for it
 (with their source file names in the engineer format), the collection's
-answer instructions (#1106) and the names of the references shown (#1107, never
-their text) leave this host; embeddings and every other model call stay with Ollama.
+answer instructions (#1106) and the names of the references shown (#1107,
+never their text) leave this host; embeddings and every other model call stay
+with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.
@@ -7735,6 +7750,9 @@ _log = logging.getLogger(__name__)
 BASE_URL = "https://api.anthropic.com"
 # The model's thinking counts towards it, so it is far above an answer's length.
 MAX_TOKENS = 16000
+# A retry after an attempt that timed out has under 20 s of CALL_SECONDS left, and
+# sends the passages again. The attempt limit stays, as a shorter one would cut
+# long answers.
 ATTEMPT_SECONDS = 120.0
 CONNECT_SECONDS = 5.0
 MAX_RETRIES = 2
@@ -7774,6 +7792,9 @@ def _sdk():
 
 def _http_client(sdk):
     # The SDK's own client follows redirects, which could carry the key to another host.
+    # The proxy variables of the api container's environment (HTTPS_PROXY, ALL_PROXY,
+    # NO_PROXY) apply, on purpose, for sites that reach the internet only through a
+    # proxy; through one, the TLS connection still ends at api.anthropic.com.
     return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
 
 
@@ -7787,6 +7808,9 @@ async def _send(sdk, system: str, user: str):
         # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
         open_telemetry={"traces": False, "propagation": False},
     ) as client:
+        # The SDK adds ANTHROPIC_CUSTOM_HEADERS from the environment after its own headers, so it could
+        # replace the key's header or add one of its own: none is sent.
+        client._custom_headers = {}
         return await client.messages.create(
             model=settings.anthropic_model,
             max_tokens=MAX_TOKENS,
@@ -28607,8 +28631,9 @@ async def lifespan(app: FastAPI):
         if settings.hosted_answers:
             # A warning, so the default log level shows it (#1105).
             log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
-                        "retrieved for it, the collection's answer instructions and the names of the "
-                        "exact references shown leave this host.",
+                        "retrieved for it (with their source file names, in the engineer format), the "
+                        "collection's answer instructions and the names of the exact references shown "
+                        "leave this host.",
                         settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
@@ -43173,7 +43198,7 @@ PROJECT = "rag-anthropic-config"
 KEY_FILE = "/nonexistent/anthropic_api_key"
 OVERLAY = "docker-compose.anthropic.yml"
 MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
-         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml")
+         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml", "docker-compose.telemetry.yml")
 SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
             "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
 
@@ -66554,9 +66579,20 @@ REFUSAL = 'not the top level of a git checkout'
 COMMITTED_README = 'Scratch project.\n'
 GIT = ['git', '-c', 'user.name=Package Test', '-c', 'user.email=package-test@example.invalid',
        '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=develop']
-# The scratch repository and both scripts read no system or global (or XDG) git
-# config, so a user's core.hooksPath or attributes can't change the result (#447).
-GIT_ISOLATION = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+
+
+def isolated_git_environment(source, root):
+    """Keep user and system Git config, attributes and ignores out of archive fixtures."""
+    env = dict(source)
+    for key in tuple(env):
+        if key.startswith('GIT_CONFIG_'):
+            env.pop(key)
+    home, xdg = root / 'home', root / 'xdg'
+    home.mkdir(parents=True, exist_ok=True)
+    xdg.mkdir(parents=True, exist_ok=True)
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ATTR_NOSYSTEM='1', HOME=str(home), XDG_CONFIG_HOME=str(xdg))
+    return env
 
 # Answers what package-offline.sh asks of docker, and logs each call.
 STUB_DOCKER = r'''#!/usr/bin/env bash
@@ -66594,19 +66630,22 @@ class PackageArchiveTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
-        self.git_env = dict(os.environ, **GIT_ISOLATION)
-        self.repo = self.tmp / 'project'
+        self._setup_project('project', os.environ)
+
+    def _setup_project(self, project_name, source_env):
+        self.git_env = isolated_git_environment(source_env, self.tmp)
+        self.repo = self.tmp / project_name
         self.repo.mkdir()
-        for name in SCRIPTS + ('.gitignore',):
-            shutil.copy(ROOT / name, self.repo / name)
+        for script_name in SCRIPTS + ('.gitignore',):
+            shutil.copy(ROOT / script_name, self.repo / script_name)
         # package-offline.sh reads the model names the entrypoint pulls (#647), resolved
         # from the compose settings by these two scripts (#671).
-        for name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
-            write(self.repo / 'ollama' / name, (ROOT / 'ollama' / name).read_text())
+        for script_name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
+            write(self.repo / 'ollama' / script_name, (ROOT / 'ollama' / script_name).read_text())
         write(self.repo / 'install-offline.sh', '#!/usr/bin/env bash\necho install\n', 0o755)
         # package-offline.sh tags and saves the age image of the backup scripts (#852).
-        for name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
-            write(self.repo / name, (ROOT / name).read_text())
+        for script_name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
+            write(self.repo / script_name, (ROOT / script_name).read_text())
         write(self.repo / 'README.md', COMMITTED_README)
         write(self.repo / 'ingest-inbox' / '.gitkeep', '')
         write(self.repo / 'exports' / '.gitkeep', '')
@@ -66622,9 +66661,9 @@ class PackageArchiveTests(unittest.TestCase):
         with open(self.repo / 'README.md', 'a') as handle:
             handle.write('UNCOMMITTED EDIT\n')
         self.assertEqual(set(self.git('ls-files').split()), self.tracked)
-        bin_dir = self.tmp / 'bin'
+        bin_dir = self.tmp / f'bin-{project_name}'
         write(bin_dir / 'docker', STUB_DOCKER, 0o755)
-        self.log = self.tmp / 'docker.log'
+        self.log = self.tmp / f'{project_name}-docker.log'
         self.env = dict(self.git_env, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
                         STUB_DOCKER_LOG=str(self.log))
 
@@ -66705,11 +66744,28 @@ class PackageArchiveTests(unittest.TestCase):
         marker = hostile / 'hook-ran'
         write(hostile / 'hooks' / 'pre-commit', f'#!/bin/sh\ntouch "{marker}"\nexit 1\n', 0o755)
         write(hostile / 'attributes', 'README.md export-ignore\n')
+        write(hostile / '.config' / 'git' / 'attributes', 'README.md export-ignore\n')
+        write(hostile / 'xdg' / 'git' / 'attributes', 'README.md export-ignore\n')
         write(hostile / 'gitconfig', f'[core]\n\thooksPath = {hostile / "hooks"}\n'
-                                     f'\tattributesFile = {hostile / "attributes"}\n')
-        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(hostile / 'gitconfig')):
-            # A fresh scratch repository, built while the caller's global config is hostile.
-            self.setUp()
+                                     f'\tattributesFile = {hostile / "attributes"}\n'
+                                     f'\texcludesFile = {hostile / "ignore"}\n')
+        write(hostile / 'ignore', 'README.md\n')
+        hostile_env = {
+            'HOME': str(hostile),
+            'XDG_CONFIG_HOME': str(hostile / 'xdg'),
+            'GIT_CONFIG_GLOBAL': str(hostile / 'gitconfig'),
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'core.attributesFile',
+            'GIT_CONFIG_VALUE_0': str(hostile / 'attributes'),
+            'GIT_CONFIG_PARAMETERS': f"'core.hooksPath={hostile / 'hooks'}'",
+        }
+        with mock.patch.dict(os.environ, hostile_env):
+            # Rebuild through the fixture helper while every user config channel is hostile.
+            self._setup_project('isolated-project', os.environ)
+            self.assertEqual(self.git_env['HOME'], str(self.tmp / 'home'))
+            self.assertEqual(self.git_env['XDG_CONFIG_HOME'], str(self.tmp / 'xdg'))
+            self.assertEqual({k for k in self.git_env if k.startswith('GIT_CONFIG_')},
+                             {'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'})
             self.assert_archives_hold_the_tracked_files(self.repo)
         self.assertIn('README.md', self.tracked)
         self.assertFalse(marker.exists(), 'the global pre-commit hook ran')
@@ -69126,6 +69182,31 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with writes.guard('Owned'):raise RuntimeError('Owned failure')
         self.assertNotIn('Owned',writes._registry)
+
+    def test_bounded_guard_times_out_without_releasing_holder_and_is_reentrant(self):
+        held=threading.Event();release=threading.Event();entered=threading.Event()
+        def holder():
+            with writes.guard('Owned'):
+                held.set()
+                if not release.wait(5):raise TimeoutError('Owned holder release')
+        def blocking():
+            with writes.guard('owned'):entered.set()
+        def bounded(timeout):
+            with writes.guard('owned',timeout=timeout):return True
+        with ThreadPoolExecutor() as pool:
+            owner=pool.submit(holder);self.assertTrue(held.wait(2))
+            with self.assertRaises(writes.CollectionBusyError):pool.submit(bounded,.02).result(timeout=2)
+            self.assertTrue(issubclass(writes.CollectionBusyError,TimeoutError))
+            self.assertEqual(writes._registry['Owned'][1],1)
+            waiter=pool.submit(blocking);self.assertFalse(entered.wait(.05))
+            late=pool.submit(bounded,2);self.assertFalse(late.done())
+            release.set();owner.result(timeout=2);waiter.result(timeout=2);self.assertTrue(late.result(timeout=2))
+            self.assertTrue(entered.is_set())
+        with writes.guard('Owned'):
+            with writes.guard('owned',timeout=0):self.assertEqual(writes._registry['Owned'][1],2)
+        self.assertTrue(bounded(0))
+        self.assertNotIn('Owned',writes._registry)
+
     def test_backend_case_aliases_share_the_same_guard(self):
         entered=threading.Event()
         def worker():
@@ -77507,7 +77588,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api'))
+def _api_dir():
+    return os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api')
+
+sys.path.insert(0, _api_dir())
 from services.telemetry import Config, Runtime, TelemetryConfigError, bootstrap, sanitize_wire, _session, safe_attributes
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
@@ -77585,6 +77669,11 @@ def no_file_reads():
         yield
 
 class TelemetryTests(unittest.TestCase):
+    def test_empty_api_dir_uses_repository_api_directory(self):
+        expected = str(Path(__file__).resolve().parents[2] / 'api')
+        with patch.dict(os.environ, {'RAG_TEST_API_DIR': ''}):
+            self.assertEqual(_api_dir(), expected)
+
     def test_disabled_never_constructs_transport_or_reads_secrets(self):
         with patch('services.telemetry._session', side_effect=AssertionError), no_file_reads():
             runtime = bootstrap({'RAG_OTEL_HEADERS_FILE': SECRET, 'RAG_OTEL_ENDPOINT': SECRET})
@@ -78249,7 +78338,7 @@ class TelemetryTests(unittest.TestCase):
         from contextlib import asynccontextmanager
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
-        api=Path(os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2]/'api'))
+        api=Path(_api_dir())
         tree=ast.parse((api/'main.py').read_text())
         function=next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name=='lifespan')
         namespace={'asynccontextmanager':asynccontextmanager,'FastAPI':object}
@@ -84506,7 +84595,9 @@ asyncio.run(run())
         """What the API logs while it starts, in a process of its own."""
         with tempfile.TemporaryDirectory() as folder:
             env = {k: v for k, v in os.environ.items() if k not in NAMES}
-            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources",
+                       AUDIT_DIR=f"{folder}/audit", PREPARATION_DIR=f"{folder}/preparation",
+                       OLLAMA_MODELS_DIR=f"{folder}/ollama-models", AUTH_DIR=f"{folder}/auth", **extra)
             result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
                                     text=True, timeout=120, cwd=API_DIR, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -84517,6 +84608,7 @@ asyncio.run(run())
         logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
         self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
         self.assertIn("leave this host", logged)
+        self.assertIn("(with their source file names, in the engineer format)", logged)  # #1167
         self.assertNotIn(KEY, logged)
 
     def test_the_local_mode_says_nothing_about_it(self):
@@ -84630,11 +84722,18 @@ class RequestTests(unittest.TestCase):
             "messages": [{"role": "user", "content": QUESTION}]})
 
     def test_the_environment_cannot_redirect_it(self):
-        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
-                                     "ANTHROPIC_AUTH_TOKEN": "other"}), hosted() as calls:
+        with hosted() as plain:
             ask()
-        self.assertEqual(calls.requests[0].url.host, "api.anthropic.com")
-        self.assertEqual(calls.requests[0].headers["authorization"], f"Bearer {KEY}")
+        planted = "authorization: Bearer other\nanthropic-version: 1999-01-01\nx-planted: yes"
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other", "ANTHROPIC_CUSTOM_HEADERS": planted}), \
+                hosted() as calls:
+            ask()
+        (request,) = calls.requests
+        self.assertEqual(request.url.host, "api.anthropic.com")
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")
+        self.assertEqual(request.headers["anthropic-version"], plain.requests[0].headers["anthropic-version"])
+        self.assertNotIn("x-planted", request.headers)
 
     def test_a_redirect_is_not_followed(self):
         with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:
@@ -85042,6 +85141,18 @@ class OverlayTests(unittest.TestCase):
         base = (ROOT / "docker-compose.yml").read_text()
         self.assertNotIn("ANTHROPIC", base)
         self.assertNotIn("ANSWER_LLM_PROVIDER", base)
+
+    def test_the_implementation_copies_match(self):
+        # IMPLEMENTATION.md's copies of the hosted-answer files (#1167); api/main.py and
+        # api/config.py are checked by test_auth.py.
+        document = (ROOT / "IMPLEMENTATION.md").read_text()
+        for name in ("api/services/anthropic_client.py", "scripts/verify/anthropic_config.py",
+                     "scripts/tests/test_anthropic_answer.py"):
+            with self.subTest(name=name):
+                header = "### " + name + "\n\n```"
+                start = document.index("\n", document.index(header) + len(header)) + 1
+                end = document.index("\n```\n", start)
+                self.assertEqual(document[start:end], (ROOT / name).read_text().rstrip("\n"))
 
 
 if __name__ == "__main__":

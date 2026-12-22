@@ -944,12 +944,17 @@ answer questions through the Anthropic API instead (#1105). It is opt-in:
 without the overlay below, nothing changes and nothing is sent.
 
 > **Your questions and passages leave this machine.** With this option, each
-> question, the passages retrieved from your documents to answer it (with
-> their file names, in the `engineer` format), and the collection's
-> [answer instructions](#rules-for-a-collections-answers), if it has any, are
-> sent to Anthropic. So are the names of the [exact references](#exact-references)
-> shown above an answer ("Rivers 4:8"), never their text. Anthropic bills your account for each question. How long Anthropic keeps the data, and what
-> it may do with it, is set by its terms, not by this platform: read
+> question, the passages retrieved from your documents to answer it (with their
+> file names, in the `engineer` format), and the collection's [answer
+> instructions](#rules-for-a-collections-answers), if it has any, are sent to
+> Anthropic. So are the names of the [exact references](#exact-references) shown
+> above an answer ("Rivers 4:8"), never their text. Anthropic bills your account
+> for each question. Any signed-in user, an End User included, can ask
+> questions, and each question that reaches Claude makes two billed calls (its
+> rewrite and its answer). This platform limits neither their length nor their
+> number, so use a separate API key, in a workspace of its own with a spend
+> limit set in the Anthropic Console. How long Anthropic keeps the data, and
+> what it may do with it, is set by its terms, not by this platform: read
 > [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
 > and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
 > first, and tell the people who ask questions here.
@@ -1263,7 +1268,7 @@ Some questions name a text by its standard reference: "What does Rivers 4:8 mean
    | `names` | each full name with its other spellings (the list can be empty); at most 2000 names of 100 characters |
    | `texts` | for each of those names, its numbers and their exact texts; a text has at most 20000 characters |
 
-   The file is at most 32 MiB of UTF-8, and a regular file, not a link. An unknown field, or the same key twice, is refused. Leave out spellings that are everyday words ("Is", "Am"): they would match ordinary questions. Add the ones people do use, such as "42 E.C.".
+   The file is at most 32 MiB of UTF-8, and a regular file, not a link. The API keeps the sources it used last in memory, up to 64 MiB of files; a source takes about 1.5 to 4 times its file's size there, the most for many short texts. An unknown field, or the same key twice, is refused. Leave out spellings that are everyday words ("Is", "Am"): they would match ordinary questions. Add the ones people do use, such as "42 E.C.".
 
 2. **Start with the overlay,** which mounts the folder into the API, read-only. Add the file to the ones you already use, every time you start the stack:
 
@@ -1303,7 +1308,7 @@ Please check the reference and ask again.
 
 - **Only exact entries count.** `12-301(a)` isn't found when the file holds only `12-301`, and neither is a range with a verse missing inside it. A text missing at the end of a chapter, or a section missing inside a range of sections, can't be noticed: the file doesn't say it should be there.
 - **Another name is never taken for yours.** `2 Rivers 4:8` or `Upper Rivers 4:8` isn't `Rivers 4:8`. When in doubt the reply is "not found", so a question can be refused that a person would understand.
-- **Not looked up:** a whole chapter or book, a bare `4:8`, times and scores, and "section 5 of our lease". The model answers those from the passages, as without a source.
+- **Not looked up:** a whole chapter or book, a bare `4:8`, a time or score with no capitalized word right before it ("at 4:30", "won 3:1"), and "section 5 of our lease". The model answers those from the passages, as without a source. A time or ratio right after a capitalized word, as in "Room 4:30" or "Water 3:1", reads like a reference to a name the file doesn't have, and gets "not found".
 - **Limits.** One question can ask for 20 references, 50 texts and 20000 characters.
 - **The model's part is still the model's.** It is told which references are already shown and not to repeat them, but it can quote a text from the passages, and get it wrong. Only the part above "Answer from the documents:" is exact. API clients get that part alone in `reference_text`.
 - **Hosted Claude never gets the text.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, a question whose references are all found is sent to Anthropic like any other, with the names of the references shown ("Rivers 4:8"), as your file spells them. The source's text and its `label` aren't sent. A reply that something wasn't found, or could mean more than one text, sends nothing.
@@ -1921,7 +1926,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `LLM_MODEL` | `llama3.1:8b` | Ollama model name for the LLM: the default for both `BUILD_LLM_MODEL` and `ANSWER_LLM_MODEL` |
 | `BUILD_LLM_MODEL` | empty | The LLM that prepares documents and writes gold standard pairs. Empty means `LLM_MODEL` |
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
-| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends questions and passages to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
+| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends each question, the passages retrieved for it (with their source file names, in the `engineer` format), the collection's answer instructions and the names of the exact references shown to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | The Claude model's ID. Used only with `anthropic` |
 | `ANTHROPIC_API_KEY_FILE` | empty | The file that holds the Anthropic API key. With `docker-compose.anthropic.yml`, its path on the host; in the api container, the mounted secret's. Used only with `anthropic`, which needs this or `ANTHROPIC_API_KEY`, not both |
 | `ANTHROPIC_API_KEY` | empty | The key itself, instead of a file. `docker inspect` shows it, so prefer the file |
