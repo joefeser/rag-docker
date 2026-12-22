@@ -31,6 +31,7 @@ MAX_TEXT = 20000
 MAX_NUMBER = 64
 _MAX_PROBLEMS = 5
 _MAX_CACHED = 4
+_MAX_CACHED_BYTES = 64 * 1024 * 1024   # the files' total size; each parsed source takes more
 _FIELDS = ("version", "label", "format", "names", "texts")
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -206,7 +207,7 @@ def _path(name: str) -> Path:
 
 # The last sources used, by path: what the file was, and the Source or what is
 # wrong with it. The lock is held while a file is read, so questions that arrive
-# together read it once.
+# together read it once. Its total file size is bounded too.
 _cache: dict[str, tuple[tuple, Source | str]] = {}
 _lock = threading.Lock()
 
@@ -244,7 +245,8 @@ def _load(name: str) -> Source:
             known = (_identity(info), result)
             _cache.pop(str(path), None)
             if _identity(os.fstat(file.fileno())) == known[0] and len(data) == info.st_size:
-                while len(_cache) >= _MAX_CACHED:
+                while _cache and (len(_cache) >= _MAX_CACHED or sum(entry[0][2] for entry in _cache.values())
+                                  + len(data) > _MAX_CACHED_BYTES):
                     del _cache[next(iter(_cache))]
                 _cache[str(path)] = known
     if isinstance(known[1], str):

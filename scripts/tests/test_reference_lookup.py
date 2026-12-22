@@ -159,6 +159,12 @@ class ChapterVerseTests(ParserCase):
         self.check(one_book(), {question: question for question in (
             "verse 4:8 of 2 Rivers", "verse 4:8 (Elder", "verse 4:8, Elder", "verse 4:8 in Elder")})
 
+    def test_a_year_before_a_name(self):
+        # A year doesn't make another name; any other number still does.
+        self.check(rivers(), {"In 2024 Rivers 4:8 was cited": rv("4:8"), "In 2024 1 Lakes 1:1": ["1 Lakes 1:1"],
+                              "2 Rivers 4:8": "2 Rivers 4:8", "12024 Rivers 4:8": "12024 Rivers 4:8"})
+        self.check(code(), {"In 2024 Example Code § 5": ["Example Code 5"]})
+
     def test_what_is_no_reference(self):
         self.check(rivers(), dict.fromkeys((
             "When are you open?", "Rivers", "Rivers chapter 4", "Rivers verse 8", "What is 4:8?", "Is it 5:1 or 4:8?",
@@ -177,6 +183,10 @@ class ChapterVerseTests(ParserCase):
         self.assertEqual((found.complete, found.text), (
             False, f'"verse 4:8" could mean more than one text in {LABEL}: Rivers 4:8, 1 Lakes 4:8. '
                    "Please name the one you mean."))
+        found = reference_lookup.look_up("verse 1:1", source)
+        self.assertEqual((found.complete, found.text), (
+            False, f'"verse 1:1" could mean more than one name in {LABEL} (Rivers, 1 Lakes, Song of Hills); '
+                   "only 1 Lakes 1:1 is there. Please name the one you mean."))
         self.check(rivers(), {"verse 9:9": "verse 9:9"})
 
     def test_a_spelling_of_two_names_is_never_resolved(self):
@@ -184,13 +194,18 @@ class ChapterVerseTests(ParserCase):
         found = reference_lookup.look_up("Ponds 4:8 and Rivers 4:9", parse(rivers()))
         self.assertEqual((found.complete, found.text), (
             False, f"Rivers 4:9 (source: {LABEL})\nRivers 4:9 text\n\n"
-                   f'"Ponds 4:8" could mean more than one text in {LABEL}: Rivers 4:8. Please name the one you mean.'))
+                   f'"Ponds 4:8" could mean more than one name in {LABEL} (Rivers, Song of Hills); '
+                   "only Rivers 4:8 is there. Please name the one you mean."))
 
     def test_at_most_five_candidates_are_offered(self):
         names = [f"Book {letter}" for letter in "ABCDEFG"]
         content = {**one_book(), "names": {name: ["Same"] for name in names}, "texts": {n: {"1:1": "t"} for n in names}}
         text = reference_lookup.look_up("Same 1:1", parse(content)).text
         self.assertIn("Book A 1:1, Book B 1:1, Book C 1:1, Book D 1:1, Book E 1:1. Please", text)
+        content["texts"]["Book G"]["1:2"] = "t"
+        text = reference_lookup.look_up("Same 1:2", parse(content)).text
+        self.assertIn(f"could mean more than one name in {LABEL} (Book A, Book B, Book C, Book D, Book E, …); "
+                      "only Book G 1:2 is there. Please", text)
 
 
 class SectionTests(ParserCase):
@@ -238,10 +253,12 @@ class SectionTests(ParserCase):
             "Water Act § 5": ["Water Act 5"], "water act section 9": ["Water Act 9"],
             "section 5 of the Water Act and section 5 of the Example Code": ["Water Act 5", "Example Code 5"],
             "§ 77": "§ 77"})
-        for question, names in (("section 5", "Example Code 5, Water Act 5"), ("§ 9", "Water Act 9")):
+        for question, text in (("section 5", f"could mean more than one text in {CODE}: Example Code 5, Water Act 5. "),
+                               ("§ 9", f"could mean more than one name in {CODE} (Example Code, Water Act); "
+                                       "only Water Act 9 is there. ")):
             found = reference_lookup.look_up(question, parse(two_codes()))
             self.assertFalse(found.complete)
-            self.assertIn(f"could mean more than one text in {CODE}: {names}. ", found.text)
+            self.assertIn(text, found.text)
 
 
 class ReplyTests(unittest.TestCase):
@@ -416,6 +433,15 @@ class SourceFileTests(SourceCase):
             reference_source.load(f"s{number}")
         self.assertEqual(len(reference_source._cache), 4)
 
+    def test_the_cache_is_bounded_by_size(self):
+        self.assertLessEqual(reference_source.MAX_BYTES, reference_source._MAX_CACHED_BYTES)
+        size = len(json.dumps(one_book()).encode())
+        with patch.object(reference_source, "_MAX_CACHED_BYTES", size * 5 // 2):
+            for number in range(3):
+                self.write(one_book(), f"s{number}")
+                reference_source.load(f"s{number}")
+        self.assertEqual([Path(path).name for path in reference_source._cache], ["s1.json", "s2.json"])
+
 
 class SettingTests(unittest.TestCase):
     def test_the_name(self):
@@ -494,7 +520,8 @@ class QueryTests(ApiCase):
 
     def test_not_found_or_ambiguous_asks_no_model(self):
         missing = f'"Rivers 9:9" was not found in {LABEL}.{ASK_AGAIN}'
-        several = f'"Ponds 4:8" could mean more than one text in {LABEL}: Rivers 4:8. Please name the one you mean.'
+        several = (f'"Ponds 4:8" could mean more than one name in {LABEL} (Rivers, Song of Hills); '
+                   "only Rivers 4:8 is there. Please name the one you mean.")
         for question, text in (("Rivers 9:9", missing), ("Ponds 4:8", several),
                                ("Rivers 4:8 and Rivers 9:9", f"{BLOCK}\n\n{missing}")):
             for include in (True, False):
@@ -563,7 +590,7 @@ class HostedAnswerTests(ApiCase):
     def test_a_reply_without_a_model_sends_nothing(self):
         many = " and ".join(f"Rivers 4:{verse}" for verse in range(1, 13)) + ", " + \
             " and ".join(f"Rivers 9:{verse}" for verse in range(1, 13))
-        for question, text in (("Rivers 9:9", "was not found"), ("Ponds 4:8", "could mean more than one text"),
+        for question, text in (("Rivers 9:9", "was not found"), ("Ponds 4:8", "could mean more than one name"),
                                ("Rivers 4:8 and Rivers 9:9", "was not found"), (many, "more text than can be shown")):
             with self.subTest(question=question[:40]), anthropic.hosted() as calls:
                 body = self.question(question).json()

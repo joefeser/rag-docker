@@ -189,6 +189,11 @@ class _Word:
         return bool(self.key.isdigit() or self.key in _ORDINALS or _ORDINAL.fullmatch(self.key) or roman)
 
     @property
+    def year(self) -> bool:
+        """Four digits, as in "In 2024"."""
+        return self.key.isdigit() and len(self.key) == 4
+
+    @property
     def ends_sentence(self) -> bool:
         """A dot after a longer word ends a sentence; after a short one it may be an abbreviation."""
         return self.raw.endswith(".") and len(self.key) > 4
@@ -280,7 +285,7 @@ def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | st
         if known:
             names, place = known
             before = found[place - 1] if place else None
-            if before and before.distinctive and not before.ends_sentence:
+            if before and before.distinctive and not before.ends_sentence and not before.year:
                 return _Name((), _unknown_start(found, place - 1), end, near=True)
             return _Name(names, found[place].start, end)
         last = found[-1]
@@ -306,8 +311,7 @@ def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | st
     if last.common:
         return _NAMELESS
     if not any(char.isalpha() for char in last.key):
-        year = last.key.isdigit() and len(last.key) == 4
-        return _Name((), _unknown_start(found, place), end) if marked and not year else _NAMELESS
+        return _Name((), _unknown_start(found, place), end) if marked and not last.year else _NAMELESS
     if verses or last.capital or last.number:
         return _Name((), _unknown_start(found, place), end)
     return _NO_REFERENCE                    # "our lease, section 5"
@@ -619,10 +623,17 @@ def look_up(question: str, source: Source) -> Lookup | None:
                 missing = True
                 problems.append(f'"{reference.echo}" was not found in {source.label}.')
                 continue
-            if len(reference.names) > 1:
+            if len(reference.names) > 1 and len(having) > 1:
                 candidates = ", ".join(_label(name, having[name]) for name in list(having)[:_MAX_CANDIDATES])
                 problems.append(f'"{reference.echo}" could mean more than one text in {source.label}: {candidates}. '
                                 "Please name the one you mean.")
+                continue
+            if len(reference.names) > 1:
+                names = ", ".join(reference.names[:_MAX_CANDIDATES])
+                more = ", …" if len(reference.names) > _MAX_CANDIDATES else ""
+                (name, numbers), = having.items()
+                problems.append(f'"{reference.echo}" could mean more than one name in {source.label} ({names}{more}); '
+                                f"only {_label(name, numbers)} is there. Please name the one you mean.")
                 continue
             (name, numbers), = having.items()
             for number in numbers:
