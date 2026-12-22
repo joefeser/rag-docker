@@ -618,6 +618,48 @@ class QueryResponse(BaseModel):
     reference_text: Optional[str] = None
 
 
+# ── Anonymous questions (#1109) ───────────────────────────────────────────────
+
+class AnonymousQaSettingsRequest(BaseModel):
+    """The one collection open to anonymous questions; null closes it."""
+    model_config = ConfigDict(extra="forbid")
+    collection: Optional[CollectionName] = None
+    show_sources: bool = False
+    confirm_public: bool = False
+
+
+class AnonymousQaSettingsResponse(BaseModel):
+    enabled: bool
+    collection: Optional[str]
+    show_sources: bool
+    state: Literal["closed", "open", "unavailable"]
+    limits: dict[str, int]
+    today: dict[str, Any]
+
+
+class AnonymousQuestion(BaseModel):
+    """A question without an account: no collection, mode or format to choose."""
+    model_config = ConfigDict(extra="forbid")
+    question: str
+
+
+class AnonymousCitation(BaseModel):
+    """A source shown to a visitor without an account: its file, place and
+    excerpt only. Where it comes from (#1108: dates, page, times, link,
+    transcript) stays out (maintainer decision, 2026-12-22)."""
+    model_config = ConfigDict(extra="ignore")
+    source_file: str
+    chunk_index: int
+    score: Optional[float]
+    excerpt: str
+
+
+class AnonymousAnswer(BaseModel):
+    answer: str
+    reference_text: Optional[str] = None
+    citations: Optional[list[AnonymousCitation]] = None
+
+
 # ── Gold Standard ─────────────────────────────────────────────────────────────
 
 class GenerateRequest(BaseModel):

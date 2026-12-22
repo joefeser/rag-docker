@@ -24,7 +24,8 @@ alongside the advisory.
 ## Scope
 
 This platform is built to run locally. Its API requires an account for every
-request but `/health` and the login (#25).
+request but `/health` and the login (#25) and, only when you turn it on,
+anonymous questions to one collection (#1109).
 
 - **Hosted answers send data out, only if you turn them on.** With
   `docker-compose.anthropic.yml` (#1105), each question, the passages
@@ -35,6 +36,19 @@ request but `/health` and the login (#25).
   log, telemetry, a backup, a package or a response. Anyone who can run Docker
   commands on the host, or read the key file, can read the key. It is off by
   default.
+- **Anonymous questions reach one collection, only if you turn them on.**
+  With `docker-compose.anonymous-qa.yml` (#1109) and an AI Engineer's
+  confirmed choice of one collection that every account may use,
+  `POST /api/anonymous-qa/query` answers anyone who can reach the instance,
+  with no account, from everything in that collection. Nothing else opens: the
+  caller can't name another collection or change the retrieval or the format,
+  and restricting or deleting the collection closes it. Questions are limited
+  per client address and per minute, per UTC day (counted on disk; required
+  with the hosted model, which bills each call) and by how many run at once,
+  and a browser request from another site is refused. Questions, answers and
+  addresses aren't written to the audit log, the proxy's access log or disk.
+  It is for an office network only: don't expose such an instance to the
+  internet. It is off by default.
 - **Accounts and roles.** Each person has their own account with one role
   (End User, Developer, AI Engineer), and the API enforces the role on every
   request. The first AI Engineer is created with the operator command

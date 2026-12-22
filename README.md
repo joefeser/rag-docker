@@ -1019,6 +1019,110 @@ Good to know:
 - **An air-gapped machine can't use it:** the API starts, and each question
   answers `503 SERVICE_UNAVAILABLE`. The offline bundle needs nothing extra.
 
+## Anonymous questions (one collection)
+
+You can let people on your office network ask questions of one collection
+without an account (#1109), for example a public handbook or a policy
+collection behind a help-desk page. It is off unless you turn it on, in two
+steps: the operator starts the stack with an overlay, then an AI Engineer opens
+one collection. Everything else still needs an account.
+
+> **Office network only.** Anyone who can reach the instance can ask questions
+> of the open collection, and get answers drawn from everything in it. Don't
+> expose an instance with this on to the internet: in v1.5.0 it is meant for an
+> office network only. A web page on another site can't use it (its browser
+> requests are refused), but any program on the network can.
+
+**1. Turn it on (the operator).** Add `docker-compose.anonymous-qa.yml` after
+the other files:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.anonymous-qa.yml up -d
+```
+
+With LAN mode, query-only mode or the hosted Claude model, keep their files and
+add this one last, for example
+`-f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.anonymous-qa.yml`.
+Use the same `-f` files with every later `docker compose` command.
+
+**2. Open one collection (an AI Engineer).** Signed in through a browser (the
+API's `/docs` page works), send `PUT /api/anonymous-qa/settings`:
+
+```json
+{"collection": "Handbook", "show_sources": false, "confirm_public": true}
+```
+
+`confirm_public` must be `true`: it says you know anyone on the network can
+ask. The collection must exist, must be one every account may use (its
+**Access** is open), and can't be a staging or recovery copy. Opening another
+collection replaces it: only one is open at a time. `show_sources: true` adds
+the sources (file name, chunk number, score, a short excerpt) to each answer,
+and nothing else about them: no date, page, time or link. By default there are
+none. `GET /api/anonymous-qa/settings` shows what is open,
+its state (`open`, `closed` or `unavailable`), the limits and today's count.
+Each change is in the audit log as `anonymous-qa.settings`. An API key can't
+make it: only an Engineer's browser session.
+
+**Close it:** send `{"collection": null}` to the same route. That works with
+the overlay on or off. Deleting the open collection, or restricting its access
+to some accounts, closes it too. Without the overlay nothing is answered, even
+with a collection open.
+
+**Ask a question.** No account or key:
+
+```bash
+curl -X POST https://<host>/api/anonymous-qa/query \
+  -H 'Content-Type: application/json' -d '{"question": "How many vacation days do I get?"}'
+```
+
+The answer is `{"answer": "...", "reference_text": null, "citations": null}`,
+in the End User format, with the collection's saved retrieval and answer
+settings. A caller can't pick the collection, the retrieval settings or the
+format. When nothing is open, the answer is `404 NOT_FOUND`; when a model or
+Weaviate can't answer, `503 SERVICE_UNAVAILABLE`. Neither names the collection
+or the cause, which the API's log has.
+
+**The limits.** Set them in `.env` or your shell before `up -d`; a value
+outside its range stops the API with a `Settings refused:` line:
+
+| Variable | Default | Allowed | What it limits |
+|---|---|---|---|
+| `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` | 5 | 1-1000 | questions from one client address in any 60 seconds |
+| `ANONYMOUS_QA_PER_MINUTE` | 20 | 1-10000 | questions from all addresses together in any 60 seconds |
+| `ANONYMOUS_QA_PER_DAY` | 500 | 0-1000000 | questions per UTC day; `0` means no daily cap |
+| `ANONYMOUS_QA_MAX_RUNNING` | 2 | 1-32 | anonymous questions being answered at once |
+| `ANONYMOUS_QA_MAX_QUESTION_CHARS` | 1000 | 1-4000 | characters in a question |
+
+A question over a limit gets `429` with a code naming it
+(`ADDRESS_RATE_LIMITED`, `RATE_LIMITED`, `DAILY_LIMIT_REACHED`,
+`TOO_MANY_RUNNING`) and a `Retry-After` header; a refused question counts
+toward nothing. The minute and running limits are kept in the API's memory, so
+a restart clears them. Today's count is on disk and survives a restart.
+
+Good to know:
+
+- **Cost.** Each question is up to two calls to the answer model. With the
+  [hosted Claude model](#hosted-claude-anthropic-api) each call is billed to
+  your Anthropic account, so the API refuses to start with anonymous questions
+  on and `ANONYMOUS_QA_PER_DAY=0`. With the local model the cost is its time,
+  shared with signed-in users: the running limit keeps anonymous questions from
+  taking all of it.
+- **Privacy.** Questions, answers and client addresses aren't stored or
+  logged: not in the audit log (even with `AUDIT_LOG_QUESTIONS=true`), not in
+  the proxy's access log (off for this route), not on disk. An address is held
+  in memory for the minute its limit needs. The proxy's error log may name an
+  address when the proxy itself fails. The metrics page counts anonymous
+  questions with the others, without their text.
+- **The daily count** is in `./uploads/anonymous_qa/usage.json`. If it is
+  damaged, every anonymous question answers `503` and the API logs the file's
+  path: remove the file to start today's count again. The setting is
+  `settings.json` beside it; a damaged one opens nothing until an Engineer
+  saves the setting again. Exports and imports of collections don't carry
+  either file; a backup of the volumes does, so a restore brings the setting
+  back.
+- **Client addresses** come from the proxy (`X-Real-IP`). Behind another proxy
+  or a NAT, many people share one address and its limit.
+
 ## Workflow
 
 ### 1. Create a collection
@@ -1801,7 +1905,7 @@ Requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud
 
 ## Configuration
 
-The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA` and `RAG_LAN_MODE` are set only by their overlays, and `AUTH_DIR` isn't set, so its default applies:
+The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA`, `RAG_LAN_MODE` and the five `ANONYMOUS_QA_*` limits are set only by their overlays (`RAG_ANONYMOUS_QA` is also set `false` in the base file), and `AUTH_DIR` isn't set, so its default applies:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -1833,6 +1937,12 @@ The API's settings are environment variables. Most are set in the api service's 
 | `MAX_PACKAGE_MEMBERS` | `100000` | The most entries an imported package may hold, folders included. Over it the import fails with `PACKAGE_TOO_MANY_MEMBERS`. At least 1 |
 | `AUTH_COOKIE_SECURE` | `false` | Marks the session cookie `Secure`. Exactly `true` or `false`; anything else stops the API. Leave it `false` for the loopback HTTP profile, where a Secure cookie would never be sent back. `docker-compose.lan.yml` sets it `true` for LAN mode's TLS (#26) |
 | `RAG_QUERY_ONLY` | `false` | Query-only mode (#670), set `true` by `docker-compose.query-only.yml`. Exactly `true` or `false`; anything else stops the API. When `true` the API refuses every route that creates, changes or deletes a collection or its data with `403 QUERY_ONLY`. See [Query-only mode](#query-only-mode) |
+| `RAG_ANONYMOUS_QA` | `false` | Anonymous questions to one collection (#1109), set `true` by `docker-compose.anonymous-qa.yml`. Exactly `true` or `false`; anything else stops the API. When `true` an AI Engineer may open one collection to questions without an account. See [Anonymous questions (one collection)](#anonymous-questions-one-collection) |
+| `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` | `5` | Anonymous questions from one client address in any 60 seconds, 1 to 1000. Set by the overlay |
+| `ANONYMOUS_QA_PER_MINUTE` | `20` | Anonymous questions from all addresses in any 60 seconds, 1 to 10000. Set by the overlay |
+| `ANONYMOUS_QA_PER_DAY` | `500` | Anonymous questions per UTC day, 0 to 1000000; `0` is no daily cap, refused with `ANSWER_LLM_PROVIDER=anthropic`. Set by the overlay |
+| `ANONYMOUS_QA_MAX_RUNNING` | `2` | Anonymous questions answered at once, 1 to 32. Set by the overlay |
+| `ANONYMOUS_QA_MAX_QUESTION_CHARS` | `1000` | Characters in an anonymous question, 1 to 4000. Set by the overlay |
 | `RAG_LAN_MODE` | `false` | LAN mode (#26), set `true` only by `docker-compose.lan.yml`. Exactly `true` or `false`; anything else stops the API. When `true` the API refuses to start unless `AUTH_COOKIE_SECURE` is `true` and an enabled AI Engineer exists. See [Sharing with your office](#sharing-with-your-office) |
 | `AUTH_DIR` | `/app/auth_data` | Container path of the accounts store, the `auth_data` volume |
 | `EXPORT_RETENTION_HOURS` | `24` | How long a package this instance exported stays in `./exports/` when nobody downloads it, counted from the export's finish; whole hours, 1-720, anything else stops the API. A full download deletes it at once. Packages copied in to be imported are never expired. See [Downloading a package](#downloading-a-package-and-when-packages-are-deleted) |

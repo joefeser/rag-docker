@@ -231,11 +231,13 @@
     "17_auth": {
       "files": [
         "IMPLEMENTATION.md",
+        "scripts/tests/test_anonymous_qa.py",
         "scripts/tests/test_auth.py",
         "scripts/tests/test_auth_enforcement.py",
         "scripts/tests/test_collection_access.py",
         "scripts/tests/test_verify_auth.py",
         "ui/src/pages/AccountPage.tsx",
+        "ui/src/pages/AuditPage.tsx",
         "ui/src/pages/GroupsPage.tsx",
         "ui/src/pages/ServiceKeysPage.tsx",
         "ui/src/pages/UsersPage.tsx"
