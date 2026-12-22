@@ -994,6 +994,7 @@ unreadable member, is refused as a whole; nothing is repaired or recovered.
 | 400 | `NO_SUPPORTED_FILES` | nothing in the upload is a supported type; the message lists what was skipped |
 | 400 | `ARCHIVE_UNREADABLE` | the ZIP is damaged: it can't be opened (truncated, e.g. an incomplete download, or a bad central directory) or its directory can't be decoded (a member name flagged UTF-8 that isn't valid UTF-8, #657), or a member can't be read (wrong offset, bad local header, bad CRC, truncated data) |
 | 400 | `ARCHIVE_UNSUPPORTED` | no member is damaged, but one is password-protected or uses a compression method the server can't read (e.g. Deflate64) |
+| 400 | `METADATA_INVALID` | a `rag-metadata.json` in the upload is wrong, or two of them disagree (below, #1108); the message names the file, the entry and the reason |
 | 400 | `ARCHIVE_TOO_LARGE` | the upload's ZIPs expand to more than `max_zip_expanded_bytes` in all (2 GiB by default; below) |
 | 400 | `ARCHIVE_TOO_MANY_MEMBERS` | one ZIP holds more than `max_zip_members` entries (5,000 by default; below, #28) |
 | 400 | `ARCHIVE_RATIO_TOO_HIGH` | a ZIP member of 1 MiB or more expands to more than `max_zip_member_ratio` times its compressed size (200 by default; below, #28) |
@@ -1102,6 +1103,32 @@ uploaded directly or as ZIP members. A `.jsonl.gz` is decompressed while the job
 most 2 GiB decompressed, the same as the ZIP expansion cap, nothing decompressed written to
 disk; #312). Each line becomes one record as described in §5.1; chunks have `source_type`
 `jsonl`, and the retained original is the file as uploaded.
+
+**Web addresses and dates (#1108).** A file named `rag-metadata.json` (in any case), uploaded
+beside the documents or inside a ZIP, in any of its folders, is not a document. It gives other
+files of the upload their public URL and their own date, which citations show (§3.1.4):
+
+```json
+{
+  "talks/intro.srt": {"url": "https://example.com/v/1", "date": "2026-03-04"},
+  "report.pdf": {"url": "https://example.com/report.pdf"}
+}
+```
+
+- A name is a logical name (below) relative to the metadata file's own folder, matched exactly,
+  case included. An entry has `url`, `date` or both, and nothing else.
+- `url` is `http` or `https`, at most 2,048 characters, with no user name or password, space,
+  control character or backslash. `date` is a real `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+- A file over 5,000,000 bytes, not UTF-8 JSON, with a repeated or unknown key, a bad value or a
+  name outside its folder, two files that give one document different values, or an upload
+  whose metadata files are over 5,000,000 bytes together, refuse the upload with
+  `METADATA_INVALID`: no job starts and nothing is stored.
+- An entry that names no uploaded document is listed in the job's `skipped`: the first 10, then
+  how many more. An upload with nothing but metadata files is refused with `NO_SUPPORTED_FILES`.
+- The values are stored with the document's chunks and in the retained source index, so a
+  re-chunk keeps them. The latest upload of a name decides: one without an entry clears them.
+- Every upload also stores the date the document was added (§5.1.3). A metadata file can't give it.
+- `POST /prepare/upload` skips metadata files and subtitles, saying so in `skipped`.
 
 **macOS metadata in ZIPs (#378).** A ZIP made with the macOS Finder holds, beside each file, an
 AppleDouble file with its resource fork and extended attributes, `__MACOSX/<folder>/._<name>`,
@@ -1471,6 +1498,18 @@ When `include_citations` is `true`:
 }
 ```
 
+A citation also has these fields (#1108), each left out when it isn't known, so a collection
+without them answers as before:
+
+| Field | Value |
+|---|---|
+| `source_date` | The document's own date from its metadata file (§3.1.3): `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. Never the upload date |
+| `added_at` | When the document was last uploaded (§5.1.3), `YYYY-MM-DDTHH:MM:SSZ` in UTC. Only in a citation without a `source_date` |
+| `page` | The PDF page the passage starts on, from 1. A `.docx` has no page |
+| `start_seconds`, `end_seconds` | The times the passage covers in a `.srt` or `.vtt` file |
+| `link` | The document's URL, opened at the passage where the site allows it: `#page=N` for a page; for a time, `t=N` on YouTube (`start=N` on an `/embed/` URL) and `#t=N` on a direct audio or video file. Any other URL with a time, and any non-YouTube URL that already has a fragment, is given as it is |
+| `transcript` | `true` when the passage is from a subtitle file |
+
 A citation's `excerpt` is the first 200 characters of the chunk's text. `llm_latency_ms` times the synthesis call
 only; the reformulation call (step 1 below) is counted in neither latency.
 
@@ -1651,8 +1690,8 @@ collection only. Developer role and above. With nothing saved, every setting is 
 ```
 
 **Response 409** `ANSWER_SETTINGS_INVALID` when settings are saved but can't be used: a file
-that can't be read, isn't a regular file or JSON, breaks a rule below, or names another
-collection. Unlike the retrieval settings, they never fall back to the defaults: the
+that can't be looked up or read, isn't a regular file or JSON, breaks a rule below, or names
+another collection. Only a lookup that finds no such file means nothing is saved (#1158). Unlike the retrieval settings, they never fall back to the defaults: the
 collection would then answer without its rules. `POST /query` refuses the same way, an
 export and a rebuild fail, and saving the settings again repairs it.
 
@@ -1704,6 +1743,8 @@ They stay with their collection, and only with it:
   name by an earlier collection.
 - An export carries them as `answer_config.json`, and an import saves them for the
   collection it creates before that collection's first chunk
+  (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d). The completed job's `notes` say that
+  the package brought some, never their text (#1158).
   (`RAG_EXPORT_SPECIFICATIONS.md` §4 and §6.2, check 4d).
 - They carry a reference source's name, never its texts, and an import doesn't check that the
   source is there: until it is, `POST /query` refuses.
@@ -2682,6 +2723,7 @@ Standard error codes:
 | `NO_SUPPORTED_FILES` | 400 | Nothing in an upload (`POST /ingest/upload`, `POST /prepare/upload`) is a supported type (§3.1.3) |
 | `ARCHIVE_UNREADABLE` | 400 | An uploaded ZIP is damaged: it can't be opened or a member can't be read (§3.1.3) |
 | `ARCHIVE_UNSUPPORTED` | 400 | An uploaded ZIP has a password-protected member or one in a compression method the server can't read (§3.1.3) |
+| `METADATA_INVALID` | 400 | A `rag-metadata.json` in an upload is wrong, or two disagree (§3.1.3, #1108) |
 | `ARCHIVE_TOO_LARGE` | 400 | An upload's ZIPs expand to more than `max_zip_expanded_bytes` in all (§3.1.3) |
 | `ARCHIVE_TOO_MANY_MEMBERS` | 400 | An uploaded ZIP holds more than `max_zip_members` entries (§3.1.3) |
 | `ARCHIVE_RATIO_TOO_HIGH` | 400 | A member of 1 MiB or more in an uploaded ZIP expands to more than `max_zip_member_ratio` times its compressed size (§3.1.3) |
@@ -3004,7 +3046,9 @@ job record, logged, attached to telemetry or returned. The job reports
 
 **409 `IMPORT_IN_PROGRESS`** if the same package file is already being imported:
 the file's name in `./exports` is compared, so `x.tar.gz`, `./x.tar.gz` and
-`a/../x.tar.gz` are one file (#391).
+`a/../x.tar.gz` are one file (#391). The file is free again by the time its job
+reads `completed` or `failed`: the job reads `running` until its cleanup is done,
+so a client that sees it end can import the package again at once (#1161).
 
 Everything else — unreadable archive, a wrong passphrase or a damaged encrypted
 package (`DECRYPT_FAILED`, with `error_detail.reason` `key`, `passphrase`, `header`,
@@ -3016,7 +3060,8 @@ package. One import runs per target collection, whatever its `on_conflict`: a se
 import into a collection another import is building fails with `error_code`
 `IMPORT_IN_PROGRESS` and `error_detail` `{"collection": "<target>"}`, and changes
 nothing. A `rename` that moves to a new name competes for that name, not the
-original (#391).
+original (#391). The target too is free again by the time the job that held it
+reads `completed` or `failed` (#1161).
 
 A package's ingest settings (`ingest_config.json`, optional) are checked before the
 import changes anything, like its retrieval settings (#510). They must be a JSON
@@ -3035,7 +3080,9 @@ returns with `is_default: false`. Rules and order: `RAG_EXPORT_SPECIFICATIONS.md
 
 A package's answer settings (`answer_config.json`, optional) are checked at the same point:
 anything `POST /answer/config` would refuse fails the job `PACKAGE_CORRUPT`, `Invalid answer
-settings.`, with `error_detail` `{"file": "answer_config.json"}` (#1106, check 4d).
+settings.`, with `error_detail` `{"file": "answer_config.json"}` (#1106, check 4d). When a package
+brought valid ones, the completed job's `notes` say so and name the route that returns them,
+without their text (#1158).
 
 ---
 
@@ -3393,14 +3440,30 @@ Every collection created through this system uses this fixed property schema:
 |---|---|---|---|
 | `content` | `text` | BM25 + vector | Chunk text content |
 | `source_file` | `text` | filterable only (BM25 disabled) | Original filename |
-| `source_type` | `text` | filterable only (BM25 disabled) | `pdf`, `docx`, `txt`, `md`, `csv`, `json`, `jsonl` |
+| `source_type` | `text` | filterable only (BM25 disabled) | `pdf`, `docx`, `txt`, `md`, `csv`, `json`, `jsonl`, `srt`, `vtt` |
 | `chunk_index` | `int` | filterable | Zero-based position of chunk within source document |
 | `chunk_strategy` | `text` | filterable only (BM25 disabled) | `fixed`, `overlap`, `semantic`, `context_aware`, `language` |
 | `chunk_size` | `int` | filterable | Configured chunk size at ingest time |
 | `chunk_overlap` | `int` | filterable | Configured overlap at ingest time (0 if not applicable) |
 | `created_at` | `date` | filterable | ISO 8601 UTC timestamp |
+| `source_url` | `text` | none | The document's public URL (§3.1.3, #1108) |
+| `source_date` | `text` | none | The document's own date: `YYYY`, `YYYY-MM` or `YYYY-MM-DD` (#1108) |
+| `added_at` | `text` | none | The time of the document's latest upload, `YYYY-MM-DDTHH:MM:SSZ` in UTC (§5.1.3, #1108) |
+| `page` | `int` | none | The PDF page the chunk starts on (#1108) |
+| `start_seconds`, `end_seconds` | `number` | none | The times the chunk covers in a subtitle file (#1108) |
 
 BM25 indexing is disabled on all metadata properties (`source_file`, `source_type`, `chunk_strategy`) to prevent them from polluting hybrid search keyword results. Only `content` participates in BM25 and vector search.
+
+The last six are the citation properties (#1108). They are optional, stored only when known, and
+kept out of embeddings, keyword search and filters. A collection from an earlier release doesn't
+have them: at startup the API adds the missing ones to every collection that has the eight
+standard properties. Only the schema changes; no chunk is rewritten or embedded again. A
+collection that can't be changed is logged and the others go on; its missing properties are added
+when a chunk that needs them is stored. A reindex accepts a collection that lacks some of them,
+and the rebuilt one has them all. A release from before #1108 refuses to reindex a collection
+that has them, and for one with chunks stored since the upgrade (each has `added_at`) it can't
+re-embed from the stored text, or import a package it exported from it itself. All three leave
+existing collections as they were; a re-chunk works there, without these properties.
 
 ### 4.2 Vector Configuration
 
@@ -3434,6 +3497,7 @@ Flat (KNN) index has no tunable parameters.
 | CSV | `.csv` | Unstructured (`partition_csv`) | Each row treated as a text chunk candidate |
 | JSON | `.json` | Own converter; Unstructured (`partition_json`) for element files | Converted to readable `key: value` lines, keys in the file's order, non-ASCII text as is, strings unquoted, numbers as written, `true`/`false`/`null` as is. Nested keys are dotted paths (`meta.author: A`); an array of scalars is one line (`tags: a, b, c`); other arrays use indexed paths (`items[0].name: x`). A top-level array holding any object or array gives one element per item (scalar items included), separated by a blank line, so `language` and `context_aware` chunking split between records. Empty objects and arrays write nothing: `{}`, `[]` or an empty file completes with 0 chunks. Invalid JSON (including `NaN`/`Infinity` and non-UTF-8 text; a UTF-8 byte-order mark is accepted) fails that file with "is not valid JSON: <reason>". Because every line repeats its key path, each record's converted text is bounded: a record that would hold more than 10,000,000 characters (`MAX_TEXT_CHARACTERS`, the chunker's per-file limit for every strategy) fails the file with "record N converts to more than 10,000,000 characters of text …" before that text is built. A file whose records together hold more is split into parts (§5.1.1, #621). A file keeps at most 1,000,000 records (records with no text don't count); more fails with "has more than 1,000,000 records …", before any element is built (#300). An element file's items count the same way, every item included, and are counted before `partition_json` builds them (#321). A file is parsed whole, so a `.json` file over 30,000,000 bytes (`MAX_JSON_INPUT_BYTES`, an element file included) fails before it is read with "is larger than 30,000,000 bytes, the most one JSON file can hold; split the file or convert it to JSON Lines", and a `.json.gz` member stops decompressing there ("decompresses to more than 30,000,000 bytes …"); the rest of the job carries on (#300). A non-empty array of serialized Unstructured elements is rehydrated by `partition_json` (#295) |
 | JSON Lines | `.jsonl`, `.jsonl.gz` | Own reader and the JSON converter above (#291) | One file is one document. Read one line at a time (lines end at `\n` or `\r\n`, so CRLF and LF files read the same; the last line needs no newline); a `.jsonl.gz` is decompressed as it is read, at most 2 GiB (#312). Each non-blank line is one record: its JSON value (any value, not only an object) converted by the JSON rules above from the root, so an array line is one record with indexed paths (`[0].a: 1`). Records are separated by a blank line and each is one element, so `language` and `context_aware` chunking split between lines; lines are never treated as Unstructured element files. A line with no text (`{}`, `[]`, `""`) adds nothing; an empty or blank-only file completes with 0 chunks. A UTF-8 byte-order mark on line 1 is accepted. The file fails as a whole, with nothing stored, at its first bad line: a blank line followed by another record (`line N is blank`; blank lines after the last record are accepted), invalid JSON (`line N is not valid JSON: <reason> at column C`), non-UTF-8 text, or a line over 10,000,000 bytes, not counting its line ending or line 1's byte-order mark (`line N is longer than 10,000,000 bytes …`; at most that much of one line is read, so one record's parse stays bounded; #314). A file holds at most 10,000,000 lines, a cap of its own (#312; a `.json` file keeps the 1,000,000-record cap): every line counts, blank lines and lines with no text included, and reading stops at line 10,000,001, which fails the file (`has more than 10,000,000 records, the most one file can hold; split the file`; #314). Each record's text is bounded by the same 10,000,000 characters as JSON: reading stops at a line that passes it (`line N converts to more than 10,000,000 characters of text …`). A file whose records together hold more is read and stored part by part (§5.1.1, #621). `source_type` is `jsonl` |
+| Subtitles | `.srt`, `.vtt` | Own reader (#1108) | Each subtitle is one element that keeps its start and end time; markup, VTT comments, styles and regions are left out. At most 50,000,000 bytes; a larger file fails and isn't split. A `.vtt` must start with `WEBVTT`. A malformed time line, or a subtitle that ends before it starts, fails the file naming the line, and so does a file with no subtitle text |
 
 For ZIP uploads: extract to temp directory, process all files with supported extensions, skip unsupported files (logged as warnings) and macOS metadata (`__MACOSX/` members and `._*` AppleDouble files, listed in `skipped`, #378). `.json.gz` members are also extracted; each is decompressed (at most 30,000,000 bytes, #300) and parsed as JSON, with per-file errors for a corrupt gzip, an over-limit size or unparseable JSON. `.jsonl` and `.jsonl.gz` members are extracted and read as JSON Lines (#291), like direct uploads. Every member is validated first; a damaged or unreadable archive refuses the whole upload with a 400 (§3.1.3). An upload's ZIPs may expand to at most `max_zip_expanded_bytes` (2 GiB) in all, gzipped members' output included; over it, the upload is refused with `ARCHIVE_TOO_LARGE` (§3.1.3, #298). One ZIP may hold at most `max_zip_members` (5,000) entries, and a member of 1 MiB or more may expand to at most `max_zip_member_ratio` (200) times its compressed size, or the upload is refused with `ARCHIVE_TOO_MANY_MEMBERS` or `ARCHIVE_RATIO_TOO_HIGH`. Members whose path leaves the archive are validated and counted but never extracted, and are listed in `skipped` (§3.1.3, #28). This work runs in a worker thread, off the event loop.
 
@@ -3518,6 +3582,35 @@ as it is: the upload, ZIP, `.json` size, JSON Lines line and record count limits
   Re-embedding and re-indexing keep the stored parts.
 - Replacement covers the whole family (§3.1.3), the job lists each split file in `split`, and
   a failed part fails the file with nothing stored (§3.1.3).
+
+### 5.1.2 Pages and times of chunks (#1108)
+
+A chunk of a `.pdf` gets the page it starts on, and a chunk of a `.srt` or `.vtt` file the times it
+covers, with every strategy, in every part of a split file and on a re-chunk. Each chunk is looked
+up in the parsed file, in order, after chunking; its text doesn't change, and one that isn't found
+has no page or time. Chunks stored by an earlier release get theirs from a re-chunk; a document's
+URL, date and added date need a new upload.
+
+### 5.1.3 The date a document was added (#1108)
+
+The server's time when ingest processed the document's latest upload, in UTC and whole seconds:
+always `YYYY-MM-DDTHH:MM:SSZ`. It is the same instant as that upload's `created_at`, kept apart
+because a re-chunk gives its chunks a new `created_at`. It is stored on each chunk as `added_at`,
+and as `added` under the file's name in the retained source index's `origins`
+(`RAG_EXPORT_SPECIFICATIONS.md` §2.1).
+
+- All parts of a split file have the same one. The same content under two names has one for each.
+- A new upload of the name replaces it, also with unchanged content. An upload that fails leaves
+  the earlier version's.
+- A re-chunk, a re-embed, a reindex, and a backup and restore keep it. So does a package, with or
+  without the sources (`RAG_EXPORT_SPECIFICATIONS.md` §4.2): never the time of the import.
+- A document stored before this has none until it is uploaded again. A missing or malformed one is
+  left out, and nothing takes its place: not `created_at`, and not a time in the source index.
+- If an upload is stored but its earlier chunks can't all be removed (the job reports the file as
+  failed), each chunk keeps its own date until the document is uploaded again.
+- If the same content is uploaded again on a release from before #1108 and rag-docker is then
+  upgraded, the index still has the URL and dates of the upload before it, which a re-chunk puts on
+  the chunks. Another upload corrects them.
 
 ### 5.2 Chunking Strategy Specifications
 
@@ -3664,7 +3757,7 @@ Question: {original_question}
 
 **System:**
 ```
-You are a precise technical assistant. Answer the user's question using only the provided context. Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) based on how directly the context addresses the question. If the context is insufficient, state this explicitly.
+You are a precise technical assistant. Answer the user's question using only the provided context. Include relevant technical details. If the context is insufficient, state this explicitly.
 ```
 
 **User:**
@@ -3679,7 +3772,7 @@ Context:
 Question: {original_question}
 ```
 
-Each retrieved chunk is numbered sequentially. The engineer format includes source metadata per chunk to support confidence reasoning. Both formats pass the original (unrewritten) question to the synthesis step.
+Each retrieved chunk is numbered sequentially. The engineer format includes each chunk's source file and chunk index. Both formats pass the original (unrewritten) question to the synthesis step.
 
 #### 6.3.1 A collection's answer settings (#1106)
 
@@ -3716,6 +3809,9 @@ answer." instead. `temperature`, when set, is sent in the answer request's `opti
 request carries none. A hosted answer model (§2.8) gets the same system prompt, and never a temperature. The
 reformulation request (6.1) never changes. The model follows these instructions as it does
 any prompt: the API doesn't check the answer against them.
+
+With the local model, the system message, the passages and the question share `OLLAMA_NUM_CTX`. The API doesn't count their tokens: when they
+don't fit, the model server cuts the prompt without an error, and what it cuts can be these settings (#1158).
 
 The part on references is there only for a question whose references were all found in the collection's reference
 source (#1107). It names them as the source does and never holds their text.
@@ -3882,8 +3978,8 @@ Developer also Data and Tune, an Engineer also Admin.
 - Collection selector dropdown (populated from `GET /collections`). Defaults to first available collection. If the collection list can't be loaded, the page says so as an alert, "Could not load the collections:" followed by the reason, instead of showing an empty selector (#379). The alert has a **Retry** button that loads the list again; on success the message goes and the first collection is selected only if none is chosen yet, so a collection already chosen on the Retrieval page is kept (#575). When the list loads and is empty, because the account can use no collection, the page says "No collections yet: import documents, or ask an AI Engineer for access."; it says nothing of the kind while the list is loading or after it failed (#1128).
 - Question text input (multi-line, submit via "Ask" button or Ctrl+Enter; plain Enter inserts a newline).
 - Citations toggle (checkbox, off by default, labeled "Show source citations").
-- Answer display area (markdown-rendered).
-- Citation list (shown below answer when toggle is on): source file, chunk index, relevance score (higher is better, 3 decimals; `n/a` when the API returns `null`, #376), excerpt.
+- Answer display area (markdown-rendered). An image in the answer is not loaded, from this site or another: its description (alt text) is shown in its place (#1158).
+- Citation list (shown below answer when toggle is on): source file, chunk index, relevance score (higher is better, 3 decimals; `n/a` when the API returns `null`, #376), excerpt. When known (#1108): "transcript", the document's date (or, without one, "added on" and the day it was added, in the reader's time zone), and the page or the time; the file name links to the citation's `link`, in a new tab.
 - Latency display (small, below answer): `Retrieved in Xms · Generated in Xms`.
 - Retrieval mode selector — visible to Engineer and Developer roles only. Hidden for End User. Read-only: it displays the mode saved for the selected collection, which is changed on the Retrieval Config page. The settings are fetched from `GET /retrieval/config/{collection}` whenever the selected collection changes; if nothing is saved for that collection the API returns the defaults (`hnsw`, `top_k: 5`).
 
@@ -3924,7 +4020,7 @@ The question and the citations toggle are kept.
 
 **Elements:**
 
-- Drag-and-drop file upload zone. Accepts: `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, `.jsonl.gz`, `.zip`.
+- Drag-and-drop file upload zone. Accepts: `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.jsonl`, `.jsonl.gz`, `.srt`, `.vtt`, `.zip`.
 - Below the upload zone, a link "Download corpus preparation rules (.md)" (#615): `href`
   `/corpus-preparation-rules.md`, `download` `corpus-preparation-rules.md`. The file is
   `ui/public/corpus-preparation-rules.md`, a static file of the UI build served through the
@@ -4700,10 +4796,16 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_settings_persistence.py` controls worker contention and first-save directory creation with events, observes each publication and unique temporary path, and injects serialization, creation, partial-write, close and replacement failures for both services. Suite 07 registers these controlled tests (including failed import publication), host-side `ImplementationTests`, and 15 rounds of 12 concurrent live saves per ingest/retrieval route; each round checks that the persisted config is one complete acknowledged response. Full-stack verification is recorded separately.*
 - [x] A collection's answer settings (rules, scope, set replies, hand-off topics, temperature) reach the answer request of that collection only, also with questions asked at the same time; a collection with none gets the same prompts and request as before, in both formats (#1106).
       *Evidence: `scripts/tests/test_answer_config.py` (`PromptTests`, `IsolationTests`), on the host and registered in suite 07: it compares the request bodies sent to Ollama. With a hosted answer model: §10.13.*
+- [x] The engineer format asks the model for no confidence label, with or without a collection's answer settings; its other instructions are unchanged (#1132).
+      *Evidence: `test_answer_config.py` (`PromptTests`), on the request body sent to Ollama.*
 - [x] `GET /answer/config/{collection}` and `POST /answer/config` need the Developer role and access to the collection, a save is refused in query-only mode and audited without its text, invalid input is refused 422 without repeating it, and saved settings that can't be used answer `409 ANSWER_SETTINGS_INVALID` on them and on `POST /query`, with no model called, until they are saved again (#1106).
       *Evidence: `test_answer_config.py` (`ValidationTests`, `RouteTests`, `DamagedFileTests`), `test_collection_access.py`, `test_query_only.py` and `test_auth_enforcement.py`.*
+- [x] A failed lookup of the settings file (a permission or disk error) is not read as "nothing saved": reading them and `POST /query` answer `409 ANSWER_SETTINGS_INVALID` with no model called, a create of that name fails before anything is created, and a collection delete and the cleanup of a failed import still do the rest of their work (#1158).
+      *Evidence: `test_answer_config.py` (`StorageTests`, `DamagedFileTests`, `DeleteAndCreateTests`, `ImportTests`), with `os.lstat` made to raise `PermissionError`.*
 - [x] Delete, create, export, import in each conflict mode and rebuild keep answer settings with their own collection: an import's target has its package's settings, or none, before its first chunk; a bad `answer_config.json` fails `PACKAGE_CORRUPT` before any change; settings that can't be used stop an export and a rebuild with the collection unchanged (#1106).
       *Evidence: `test_answer_config.py` (`DeleteAndCreateTests`, `ExportTests`, `ImportTests`, `RebuildTests`) and `test_batch_recovery.py`.*
+- [x] A completed import whose package brought answer settings says so in its `notes`, with the final collection name and without their text; one that brought none has no such note (#1158).
+      *Evidence: `test_answer_config.py` (`ImportTests`), for a new, a renamed and a replaced target.*
 - [x] With a reference source, a question's references get their exact text from the source's file, labeled and put there by code: no model request holds it and no model reply changes `reference_text`. An unknown or ambiguous reference answers "not found" with no model or retrieval call. A source that can't be used refuses the save and the question with `409 REFERENCE_SOURCE_INVALID`. A collection without one sends the same requests and gets the same answers as before (#1107).
       *Evidence: `scripts/tests/test_reference_lookup.py`, on the host and registered in suite 07, with invented texts; `test_answer_config.py` (`ImportTests`).*
 - [ ] The Q&A page shows `reference_text` as written, never as Markdown or HTML, and no latency or sources for a reply no model wrote (#1107). Ticked once the tests reviewer's full run passes.
@@ -5065,6 +5167,12 @@ now lives once, in `api/services/ingest_config.py`.
       collection recreated with another metric is converted by the new one. Controlled tests
       cover a missing distance or hybrid score (`null`), an unknown metric, and a failed metric
       read answering 503; the Q&A page shows `n/a` for a `null` score.*
+- [ ] A citation gives its document's date (or else the date it was added), page or time, and a link to it, when known; without them the response is
+      what it was, and a collection from an earlier release gets the properties at startup with no chunk changed (#1108).
+      *`test_citation_metadata.py` (66 cases, suite 02) covers the metadata file and its refusals, subtitles, positions
+      on every strategy, links, the response, the added date through uploads, failures, re-chunks and packages,
+      package format and the upgrade, with Weaviate replaced by
+      fakes. `citation_fields.py` (suite 02) is the check on a real Weaviate; not run yet.*
 - [ ] `hnsw` and `flat` query vectors are the ones Weaviate makes (`/api/embed`, unit length, #936): a `dot` and an
       `l2-squared` collection each return their own fixture first, with the `semantic` mode's scores.
       *Evidence: `query_embedding.py` in suite 03, every run: Ollama's `/api/embeddings` and `/api/embed` norms for
@@ -5165,6 +5273,8 @@ now lives once, in `api/services/ingest_config.py`.
       *`test_batch_recovery.py`: `test_cancellation_before_cutover_fails_the_job_and_leaves_the_original`, `test_cancellation_after_cutover_reports_the_retained_copy`, `test_cancellation_after_reindex_cutover_marks_stale_and_reports_the_copy`, `test_cancellation_while_marking_stale_leaves_the_original_and_says_so`, `test_cancellation_at_the_cutover_record_leaves_the_original_and_says_so` and `test_cancellation_before_the_rebuild_fails_the_job`.*
 - [x] An import job whose run is cancelled ends `failed` `IMPORT_FAILED`, never `running`: a partial target is removed, or keeps its marker for the startup sweep when its removal fails, and one cancelled after a `replace` retained its copy reports `recovered_as` and `sidecar_snapshots` as a failure does; an import whose task is cancelled before its worker starts frees its package claim, then ends `failed` the same way, and a worker that starts late does nothing (#871); one whose task fails with an error before its worker starts frees its claim, then ends `failed` `IMPORT_FAILED` with that error's type and message (#932).
       *`test_batch_recovery.py`: `test_import_cancelled_before_the_target_claim_fails_and_claims_nothing`, `test_import_cancelled_while_building_a_new_target_removes_it`, `test_import_cancelled_with_a_failed_cleanup_keeps_the_marker_for_startup` and `test_import_cancelled_after_the_replace_reports_the_retained_copy`; `test_import_guard.py`: `test_an_import_cancelled_before_its_worker_runs_is_settled`, `test_an_import_whose_task_fails_before_its_worker_runs_is_settled` and `test_an_import_whose_worker_started_is_not_settled_by_its_task`.*
+- [x] An import job reads `running` until its cleanup is done and its package, its target and its registration are free, then gets its whole outcome in one write, whether it completed, was refused, failed or was cancelled: once `GET /import/job/{id}` reports a terminal status, that job can't refuse a new import of the same package or target, and its cleanup can't race one. A cleanup step that raises still frees the claims and ends the job (#1161).
+      *`test_import_guard.py`: `test_a_completed_import_ends_after_its_cleanup`, `test_a_completed_import_frees_its_claims_before_its_status`, the same two for a refused, a failed and a cancelled import, and `test_a_failing_cleanup_still_frees_the_claims_and_ends_the_job`.*
 - [x] A tuning rebuild's recovery copy keeps links inside the sources folder as links and never stores an outside file's bytes; a linked retained-sources folder, config or gold-standard session, dangling or not, is refused before cutover, naming its path relative to its volume, and the original is kept (#881, #886).
       *`test_batch_recovery.py`: `test_failed_cutover_copies_source_links_as_links_never_their_bytes`, `test_linked_sources_folder_is_refused_before_cutover`, `test_success_discards_copied_source_links_without_touching_targets`, `test_linked_config_sidecar_is_refused_before_cutover`, `test_dangling_source_link_is_copied_as_a_link` and `test_dangling_session_link_is_refused_naming_its_path`.*
 - [x] Export includes only approved/edited pairs; excluded count matches rejected + pending.
@@ -5225,6 +5335,10 @@ progress bar, always reaches the total), `pairs_completed` (pairs that exist) an
       the list with an empty one (the message shows, not as an alert or in the error colour),
       holds it and then releases two collections (no message before or after), and fails it
       until **Retry** loads an empty one (the alert alone, then the message alone).*
+- [x] The Q&A page loads no image from an answer and shows its description instead (#1158).
+      *Evidence: `scripts/verify/browser/qa_page.js` (suite 06, through `ui_criteria.js`) gives an
+      answer with two images at another site, one with the question in its address, and checks
+      every request the page makes. On the code before #1158 the browser asks that site for both.*
 - [x] Logging in through the login page opens `/qa` as the account's role; the session is an HttpOnly, `SameSite=Strict` cookie that page scripts can't read, nothing about the user is kept in browser storage, the session persists across navigation and reloads, and Log out ends it at the API and returns to the login page (#25).
       *Evidence: `scripts/verify/browser/ui_criteria.js` (suite 06) logs in with the harness's engineer through the form against the real API, and checks the cookie, storage, navigation and logout (chosen from the account menu).*
 - [x] Login page, setup-required page, forced and voluntary password change, the API's messages for a failed or throttled login, and the return to the login or password page on `401 AUTH_REQUIRED` or `403 PASSWORD_CHANGE_REQUIRED` (#25).
@@ -5775,7 +5889,7 @@ are ticked once the tests reviewer's full `stack.sh run` on the change passes.
       `test_a_host_model_name_reaches_the_check_unchanged`,
       `test_unreadable_model_settings_stop_before_anything_is_saved`), `test_ci_workflow.py` and
       `test_collector.py` (suites 01 and 05); the stack's own start-up waits on that healthcheck.*
-- [ ] Packages record `answer_llm` and `build_llm` and keep `llm` as the answer model, at `package_format` 1;
+- [ ] Packages record `answer_llm` and `build_llm` and keep `llm` as the answer model, at `package_format` 1 (2 with a `source_url`, `source_date`, `page`, `start_seconds` or `end_seconds`, #1108);
       `include_models` bundles the answer model, never the build model; import checks and installs only the
       answer model (`RAG_EXPORT_SPECIFICATIONS.md` E42, E43).
       *Evidence: `scripts/tests/test_retrieval_import.py` (suite 05) and `validate_package.py` on a real

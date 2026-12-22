@@ -41,7 +41,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -523,6 +523,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -533,7 +536,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -541,6 +544,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:

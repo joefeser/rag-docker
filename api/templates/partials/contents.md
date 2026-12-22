@@ -2,6 +2,7 @@
 manifest.json           what this package is; authoritative
 collection.json         schema, stored embedding_model, index type, distance metric, HNSW parameters
 chunks.jsonl            one JSON object per chunk, with its vector
+added_dates.json        when each document was uploaded, for the chunks that have it
 ingest_config.json      chunking settings, if the collection had any saved
 answer_config.json      rules for its answers, if the collection had any saved
 retrieval_config.json   the retrieval settings the collection was tuned with

@@ -1134,7 +1134,18 @@ A collection is a named vector index that holds chunks from one or more document
 
 ### 2. Ingest documents
 
-Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), subtitles (`.srt`, `.vtt`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+
+**Dates and links in citations.** To have answers link to the original documents, upload a file named `rag-metadata.json` beside them, or put it in the ZIP:
+
+```json
+{
+  "talks/intro.srt": {"url": "https://example.com/v/1", "date": "2026-03-04"},
+  "report.pdf": {"url": "https://example.com/report.pdf", "date": "2025"}
+}
+```
+
+Names are relative to the folder the file is in. A citation then shows the date and links to the document, at the PDF page or, on YouTube and direct audio or video files, at the second. If anything in the file is wrong the whole upload is refused (`METADATA_INVALID`) with the reason. Uploading a document again without its entry removes its link and date. A document with no date of its own shows "added on" and the day of its latest upload instead.
 
 You don't have to stay on the page while a job runs. The Import, Gold Standard and Transfer pages each show a **Running and recent jobs** list, read from the server whenever the page opens, so coming back to it (after visiting another page, reloading, in another tab or after logging in again) shows the running job's progress, or its result once it has finished. The newest job opens by itself; click another row to switch. The list holds your own jobs that are running or finished in the last 24 hours (at most 20 finished ones); an AI Engineer sees everyone's, with who started each.
 
@@ -1166,7 +1177,7 @@ The API accepts `hnsw` and `flat` as aliases for Vector; selecting either does n
 
 ### 4. Ask questions
 
-Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used.
+Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used, with each document's date, page or time and link when they are known.
 
 ### 5. Generate gold standard data
 
@@ -1207,10 +1218,11 @@ Every setting is optional. A save replaces the whole set, so send all the settin
 
 - **The model follows them, not the code** (`reference_source` apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
-- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)). It is the local model's setting: hosted Claude doesn't use it.
+- **Long text takes room from the passages, and can be cut.** The settings, the passages and the question share the local model's context, 2048 tokens by default. If they are longer than that together, the model server cuts the prompt without an error, and the part it cuts can be the rules: the answer then doesn't follow them. With long rules or a high Top K, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)) and ask some test questions. Checked with Ollama 0.40.18 and `llama3.1:8b`, which dropped the start of the prompt, where the rules are; other versions, the bundled one included, were not. It is the local model's setting: hosted Claude doesn't use it.
 - **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature and the `reference_source` are sent to Anthropic with each question the model answers.
+- **The Q&A page loads no image from an answer.** Rules, or a document, can make the model write one, and its address could carry the question to another site. The page shows the image's description instead. The API returns the answer as the model wrote it, so a client of yours that shows Markdown must leave images out itself.
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
-- **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
+- **Damaged settings stop the answers.** If the saved file can't be used, or the API can't tell whether there is one, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again. If that fails too, the API's log names the error, such as a permission on the `ingest_uploads` volume.
 
 ### Exact references
 
@@ -1846,6 +1858,32 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
   check out `v1.4.0` and rebuild as in [2. Rebuild and
   restart](#2-rebuild-and-restart).
 
+### Upgrading to 1.5.0: citation dates and links
+
+Update from 1.4.1 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). These are the notes for #1108:
+
+- **Existing collections get six new, empty properties.** The API adds them at
+  its first start. No chunk is rewritten or embedded again, and nothing is
+  needed from you. The API log names the collections it changed.
+- **Documents you already have.** Re-chunk a collection to give its PDF passages
+  their pages. To give a document its date and link, upload it again with a
+  `rag-metadata.json` ([2. Ingest documents](#2-ingest-documents)). The date it
+  was added needs only a new upload.
+- **Packages.** An export whose passages have a date of their own, a link, a
+  page or a time is `package_format` 2, which 1.4.1 and earlier refuse to
+  import. Other exports stay at 1, and this version imports both. The date a
+  document was added doesn't change the number: 1.4.1 imports such a package
+  without it.
+- **Going back to 1.4.1.** It can't reindex a collection that has the new
+  properties. For a collection with documents uploaded since the update, it also
+  can't re-embed from the stored text, or import a package it exported from it
+  itself; a re-chunk works, without the new properties. To be able to go back fully,
+  take a backup before updating.
+- **After going back and updating again.** A document you uploaded again
+  unchanged on 1.4.1 gets the link and dates of its earlier upload from a
+  re-chunk. Upload it again to correct them.
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
@@ -2347,6 +2385,10 @@ the collection answers there without its rules. A [reference source](#exact-refe
 the settings name isn't in the package and isn't checked: questions are refused until
 its file is on the target too. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
+
+Answer settings change every answer of the imported collection. When a package
+brings some, the finished import's notes say so, without their text; read them
+with `GET /api/answer/config/<collection>`, above all in a package from someone else.
 
 ### Carrying the models too
 
