@@ -145,7 +145,9 @@ asyncio.run(run())
         """What the API logs while it starts, in a process of its own."""
         with tempfile.TemporaryDirectory() as folder:
             env = {k: v for k, v in os.environ.items() if k not in NAMES}
-            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources", **extra)
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources",
+                       AUDIT_DIR=f"{folder}/audit", PREPARATION_DIR=f"{folder}/preparation",
+                       OLLAMA_MODELS_DIR=f"{folder}/ollama-models", AUTH_DIR=f"{folder}/auth", **extra)
             result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
                                     text=True, timeout=120, cwd=API_DIR, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -269,11 +271,18 @@ class RequestTests(unittest.TestCase):
             "messages": [{"role": "user", "content": QUESTION}]})
 
     def test_the_environment_cannot_redirect_it(self):
-        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
-                                     "ANTHROPIC_AUTH_TOKEN": "other"}), hosted() as calls:
+        with hosted() as plain:
             ask()
-        self.assertEqual(calls.requests[0].url.host, "api.anthropic.com")
-        self.assertEqual(calls.requests[0].headers["authorization"], f"Bearer {KEY}")
+        planted = "authorization: Bearer other\nanthropic-version: 1999-01-01\nx-planted: yes"
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other", "ANTHROPIC_CUSTOM_HEADERS": planted}), \
+                hosted() as calls:
+            ask()
+        (request,) = calls.requests
+        self.assertEqual(request.url.host, "api.anthropic.com")
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")
+        self.assertEqual(request.headers["anthropic-version"], plain.requests[0].headers["anthropic-version"])
+        self.assertNotIn("x-planted", request.headers)
 
     def test_a_redirect_is_not_followed(self):
         with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:

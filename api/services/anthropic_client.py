@@ -3,8 +3,9 @@
 Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
 (its rewrite and its answer). Each question, the passages retrieved for it
 (with their source file names in the engineer format), the collection's
-answer instructions (#1106) and the names of the references shown (#1107, never
-their text) leave this host; embeddings and every other model call stay with Ollama.
+answer instructions (#1106) and the names of the references shown (#1107,
+never their text) leave this host; embeddings and every other model call stay
+with Ollama.
 
 Nothing here may log, or pass on, the API key, a request's text or Anthropic's
 response body: an exception from the SDK holds the body, so none leaves here.
@@ -25,6 +26,9 @@ _log = logging.getLogger(__name__)
 BASE_URL = "https://api.anthropic.com"
 # The model's thinking counts towards it, so it is far above an answer's length.
 MAX_TOKENS = 16000
+# A retry after an attempt that timed out has under 20 s of CALL_SECONDS left, and
+# sends the passages again. The attempt limit stays, as a shorter one would cut
+# long answers.
 ATTEMPT_SECONDS = 120.0
 CONNECT_SECONDS = 5.0
 MAX_RETRIES = 2
@@ -64,6 +68,9 @@ def _sdk():
 
 def _http_client(sdk):
     # The SDK's own client follows redirects, which could carry the key to another host.
+    # The proxy variables of the api container's environment (HTTPS_PROXY, ALL_PROXY,
+    # NO_PROXY) apply, on purpose, for sites that reach the internet only through a
+    # proxy; through one, the TLS connection still ends at api.anthropic.com.
     return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
 
 
@@ -77,6 +84,9 @@ async def _send(sdk, system: str, user: str):
         # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
         open_telemetry={"traces": False, "propagation": False},
     ) as client:
+        # The SDK adds ANTHROPIC_CUSTOM_HEADERS from the environment after its own headers, so it could
+        # replace the key's header or add one of its own: none is sent.
+        client._custom_headers = {}
         return await client.messages.create(
             model=settings.anthropic_model,
             max_tokens=MAX_TOKENS,

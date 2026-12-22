@@ -944,12 +944,17 @@ answer questions through the Anthropic API instead (#1105). It is opt-in:
 without the overlay below, nothing changes and nothing is sent.
 
 > **Your questions and passages leave this machine.** With this option, each
-> question, the passages retrieved from your documents to answer it (with
-> their file names, in the `engineer` format), and the collection's
-> [answer instructions](#rules-for-a-collections-answers), if it has any, are
-> sent to Anthropic. So are the names of the [exact references](#exact-references)
-> shown above an answer ("Rivers 4:8"), never their text. Anthropic bills your account for each question. How long Anthropic keeps the data, and what
-> it may do with it, is set by its terms, not by this platform: read
+> question, the passages retrieved from your documents to answer it (with their
+> file names, in the `engineer` format), and the collection's [answer
+> instructions](#rules-for-a-collections-answers), if it has any, are sent to
+> Anthropic. So are the names of the [exact references](#exact-references) shown
+> above an answer ("Rivers 4:8"), never their text. Anthropic bills your account
+> for each question. Any signed-in user, an End User included, can ask
+> questions, and each question that reaches Claude makes two billed calls (its
+> rewrite and its answer). This platform limits neither their length nor their
+> number, so use a separate API key, in a workspace of its own with a spend
+> limit set in the Anthropic Console. How long Anthropic keeps the data, and
+> what it may do with it, is set by its terms, not by this platform: read
 > [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
 > and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
 > first, and tell the people who ask questions here.
@@ -1808,7 +1813,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `LLM_MODEL` | `llama3.1:8b` | Ollama model name for the LLM: the default for both `BUILD_LLM_MODEL` and `ANSWER_LLM_MODEL` |
 | `BUILD_LLM_MODEL` | empty | The LLM that prepares documents and writes gold standard pairs. Empty means `LLM_MODEL` |
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
-| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends questions and passages to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
+| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends each question, the passages retrieved for it (with their source file names, in the `engineer` format), the collection's answer instructions and the names of the exact references shown to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | The Claude model's ID. Used only with `anthropic` |
 | `ANTHROPIC_API_KEY_FILE` | empty | The file that holds the Anthropic API key. With `docker-compose.anthropic.yml`, its path on the host; in the api container, the mounted secret's. Used only with `anthropic`, which needs this or `ANTHROPIC_API_KEY`, not both |
 | `ANTHROPIC_API_KEY` | empty | The key itself, instead of a file. `docker inspect` shows it, so prefer the file |

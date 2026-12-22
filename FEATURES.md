@@ -67,9 +67,9 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   `docker-compose.external-ollama.yml`, `proxy/ollama-relay.conf.template`,
   `scripts/check-external-ollama.sh`, `api/ollama_check.py`.
 - **Hosted Claude as the answer model:** an overlay makes a Claude model answer questions through the
-  Anthropic API, with the key from a file. **Each question, the passages retrieved for it, the
-  collection's answer instructions and the names of the exact references shown leave the host.** The
-  references' text is never sent. A collection's saved temperature isn't sent: Claude
+  Anthropic API, with the key from a file. **Each question, the passages retrieved for it (with
+  their source file names, in the engineer format), the collection's answer instructions and the
+  names of the exact references shown leave the host.** The references' text is never sent. A collection's saved temperature isn't sent: Claude
   models refuse one. Embeddings, retrieval, preparation and gold standard pairs stay local. Not streamed, and
   Anthropic's Citations feature isn't used. It needs outbound HTTPS, so not on an air-gapped machine.
   Where: `docker-compose.anthropic.yml`, `api/services/anthropic_client.py`, `api/config.py`.
