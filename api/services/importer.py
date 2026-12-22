@@ -1011,7 +1011,7 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
                                {"collection": target, "cleanup_pending": True}) from original
         try:
             answer_config.delete(target)
-        except OSError:
+        except (OSError, answer_config.InvalidAnswerSettings):
             # The next create or import of the name clears them.
             _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
@@ -1123,7 +1123,7 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
-        _read_answer_config(pkg, original)                          # _build saves them
+        brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
         _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
@@ -1203,6 +1203,10 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if brought_answers:
+                # Their text is never in a note: it is the owner's (#1158).
+                notes.append("the package brought answer settings, which now apply to every answer "
+                             f"from '{target}'; check them with GET /api/answer/config/{target}")
             if added_note:
                 notes.append(added_note)
 

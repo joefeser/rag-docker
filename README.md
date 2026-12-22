@@ -1115,10 +1115,11 @@ Every setting is optional. A save replaces the whole set, so send all the settin
 
 - **The model follows them, not the code** (`reference_source` apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
-- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)). It is the local model's setting: hosted Claude doesn't use it.
+- **Long text takes room from the passages, and can be cut.** The settings, the passages and the question share the local model's context, 2048 tokens by default. If they are longer than that together, the model server cuts the prompt without an error, and the part it cuts can be the rules: the answer then doesn't follow them. With long rules or a high Top K, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)) and ask some test questions. Checked with Ollama 0.40.18 and `llama3.1:8b`, which dropped the start of the prompt, where the rules are; other versions, the bundled one included, were not. It is the local model's setting: hosted Claude doesn't use it.
 - **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature and the `reference_source` are sent to Anthropic with each question the model answers.
+- **The Q&A page loads no image from an answer.** Rules, or a document, can make the model write one, and its address could carry the question to another site. The page shows the image's description instead. The API returns the answer as the model wrote it, so a client of yours that shows Markdown must leave images out itself.
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
-- **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
+- **Damaged settings stop the answers.** If the saved file can't be used, or the API can't tell whether there is one, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again. If that fails too, the API's log names the error, such as a permission on the `ingest_uploads` volume.
 
 ### Exact references
 
@@ -2275,6 +2276,10 @@ the collection answers there without its rules. A [reference source](#exact-refe
 the settings name isn't in the package and isn't checked: questions are refused until
 its file is on the target too. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
+
+Answer settings change every answer of the imported collection. When a package
+brings some, the finished import's notes say so, without their text; read them
+with `GET /api/answer/config/<collection>`, above all in a package from someone else.
 
 ### Carrying the models too
 

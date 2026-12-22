@@ -30,8 +30,7 @@ SYNTHESIS_END_USER_SYSTEM = (
 
 SYNTHESIS_ENGINEER_SYSTEM = (
     "You are a precise technical assistant. Answer the user's question using only the provided context. "
-    "Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) "
-    "based on how directly the context addresses the question. "
+    "Include relevant technical details. "
     "If the context is insufficient, state this explicitly."
 )
 

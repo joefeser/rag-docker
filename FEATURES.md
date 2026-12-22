@@ -168,7 +168,7 @@ and technical evaluators. For setup and day-to-day use, see [README.md](README.m
   rewritten query (`hnsw` and `flat` run a vector search with an Ollama embedding, `hybrid` runs
   Weaviate's hybrid search, `semantic` runs `near_text`); the answer LLM then answers the original
   question from the numbered chunks only. The `engineer` format adds source file and chunk number
-  to the context and asks for a confidence level. Where: `api/services/rag_pipeline.py`.
+  to the context and asks for technical detail. Where: `api/services/rag_pipeline.py`.
 - **Citations:** source file, chunk index, a score (higher is better in every mode) and the first
   200 characters of the chunk. When known, also the document's date (or else the date it was
   added), the PDF page or the subtitle times, and a link that opens there. Where: `api/services/rag_pipeline.py`,
