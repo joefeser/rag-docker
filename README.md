@@ -1133,9 +1133,9 @@ Good to know:
   back.
 - **Client addresses** come from the proxy (`X-Real-IP`). Behind another proxy
   or a NAT, many people share one address and its limit. On Docker Desktop,
-  LAN mode included, nginx sees one address for every client (see [Things to
-  know](#things-to-know)), so the per-address limit is one limit shared by
-  everyone.
+  LAN mode included, nginx doesn't see clients' own addresses (see [Things to
+  know](#things-to-know)), so expect them to share one address, and the
+  per-address limit to be one limit they share.
 
 ## Workflow
 

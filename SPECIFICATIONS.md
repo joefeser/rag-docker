@@ -608,9 +608,11 @@ once until it changes. Deleting the collection (`weaviate_client._delete_collect
 into it removes it too, since the import deletes the collection before it builds the new one under that name; an
 Engineer opens it again. If removing it fails after a delete, the delete goes on and logs it: the setting still names
 the collection (`GET` shows it), questions answer the same 404 while no collection of that name exists or while it is
-restricted (a new collection starts restricted, §3.1.2), and a later collection of that name is open without a new
-`confirm_public` once every account may use it, until an Engineer closes it. Exports, imports, rebuilds and recovery
-never copy the folder.
+restricted (one made with `POST /collections` starts restricted, §3.1.2; an import gives its collection the state
+§3.1.8 says, and a `replace` keeps the target's, so if removing the setting fails during a replace of the open
+collection, the new contents are answered anonymously straight away), and a later collection of that name is open
+without a new `confirm_public` once every account may use it, until an Engineer closes it. Exports, imports, rebuilds
+and recovery never copy the folder.
 
 **The question.** `POST /anonymous-qa/query`, public, body `{"question": str}` only. In order: the feature off, nothing
 open or the setting unusable, 404 `NOT_FOUND`; a browser request from another site (an `Origin` not this host, or
@@ -2740,7 +2742,7 @@ Standard error codes:
 | `DUPLICATE_NAMES` | 409 | Document preparation (§3.1.11): two selected documents have parts with one name (import), or two inputs of one upload have one name (upload, #640) |
 | `IMPORT_TOO_LARGE` | 409 | A preparation import (§3.1.11) whose selected parts total more than 512 MB, one upload's limit; nothing is staged; import in smaller selections |
 | `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
-| `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable |
+| `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable; `POST /anonymous-qa/query` also when its usage file can't be used (§2.9) |
 | `ANSWER_MODEL_ERROR` | 502, 503 | The hosted answer model gave no usable answer; `detail.reason` says why (§2.8, `POST /query`) |
 | `NOT_FOUND` | 404 | No API route matches the path; `POST /anonymous-qa/query` when anonymous questions aren't available: the feature off, nothing open, the setting unusable, or the open collection restricted or missing, or its access or existence unreadable (§2.9, #1109) |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
