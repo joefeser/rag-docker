@@ -1524,6 +1524,52 @@ class CollectionNameLengthTests(AccessTestCase):
         self.assertTrue(all(n <= COLLECTION_NAME_MAX for n in lengths), lengths)
         self.assertLess(elapsed, 5.0)
 
+    def test_every_route_that_takes_a_collection_name_refuses_one_over_the_limit(self):
+        """Reviewer test (#1197): each other route whose collection name is a
+        CollectionName, in the path or the body, refuses a 256-character name with
+        422 INVALID_PARAMETER, without repeating it and before any access refusal."""
+        over, eng = self.OVER, self.as_("eng")
+        requests = {
+            "POST /collections": ("post", "/collections", {"name": over}),
+            "PUT /collections/{name}/access": ("put", f"/collections/{over}/access", {"restricted": False}),
+            "GET /ingest/config/{collection}": ("get", f"/ingest/config/{over}", None),
+            "GET /retrieval/config/{collection}": ("get", f"/retrieval/config/{over}", None),
+            "GET /answer/config/{collection}": ("get", f"/answer/config/{over}", None),
+            "GET /tune/{collection}": ("get", f"/tune/{over}", None),
+            "POST /retrieval/config": ("post", "/retrieval/config", {"collection": over, "top_k": 4}),
+            "POST /answer/config": ("post", "/answer/config", {"collection": over, "rules": "Be brief."}),
+            "POST /export": ("post", "/export", {"collection": over}),
+            "POST /goldstandard/generate": ("post", "/goldstandard/generate", {"collection": over}),
+            "POST /tune/reindex": ("post", "/tune/reindex", {"collection": over}),
+            "POST /prepare/import": ("post", "/prepare/import", {"collection": over, "all": True}),
+        }
+        for where, (method, url, body) in requests.items():
+            with self.subTest(where=where):
+                kwargs = {"headers": eng} if body is None else {"headers": eng, "json": body}
+                answer = getattr(self.client, method)(url, **kwargs)
+                self.invalid(answer)
+                self.assertNotIn(over, answer.text)
+        self.assertEqual(self.records("collection.access.refused"), [])
+
+    def test_the_upload_form_accepts_a_name_at_the_limit(self):
+        """Reviewer test (#1197): the form field's own max_length lets a
+        255-character name through to the handler, which applies the stored-name
+        rule; only a longer one is refused."""
+        started = []
+
+        async def start(collection, *args, **kwargs):
+            started.append(collection)
+            return "job-1197"
+
+        self.collections.add(self.AT_LIMIT)
+        lower = "a" + self.AT_LIMIT[1:]
+        with patch.object(ingest_pipeline, "start_ingest_job", start):
+            for name in (self.AT_LIMIT, lower):
+                answer = self.upload(name)
+                self.assertEqual(answer.status_code, 202, answer.text[:300])
+            self.invalid(self.upload(lower + "x"))
+        self.assertEqual(started, [self.AT_LIMIT, self.AT_LIMIT])
+
 
 if __name__ == "__main__":
     unittest.main()
