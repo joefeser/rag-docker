@@ -651,9 +651,7 @@ question, an answer or an address. The proxy's location (§2.2) has `access_log 
 **Collection names (#372).** Weaviate stores a collection under its name with the first
 character upper-cased and the rest unchanged (`myDocs` is stored as `MyDocs`). Every
 endpoint that takes a collection name from the caller, in the body, the path, the query
-string or a form field, replaces it with that stored name before using it. A name over 255
-characters, the longest Weaviate accepts for a collection, is refused with 422
-`INVALID_PARAMETER` before it is used (#1197). So whichever
+string or a form field, replaces it with that stored name before using it. So whichever
 spelling of the first character a request uses, the registry entry, retained originals,
 ingest, retrieval and answer settings, gold-standard sessions, query metrics and job guards are
 keyed by the stored name, and responses and messages that name the collection give it.
@@ -663,7 +661,9 @@ State written under a lowercase-first spelling before #372 (a registry entry, a 
 settings file, a session's `collection`, a metric record) is not migrated, and it isn't read under the
 stored name either: such a collection lists `created_at` as `null`, exports and tunes without those
 originals, settings and sessions, and its old metric records match only that old spelling. Recreating
-the state (re-ingesting, saving the settings again) puts it under the stored name.
+the state (re-ingesting, saving the settings again) puts it under the stored name. A name over 255
+characters, the longest Weaviate accepts for a collection, is refused with 422
+`INVALID_PARAMETER` before it is used (#1197).
 
 #### 3.1.1 Health
 
@@ -4810,6 +4810,8 @@ now lives once, in `api/services/ingest_config.py`.
 
 - [x] A collection created, ingested into, configured, queried, exported, tuned or used for gold-standard generation under a lowercase-first spelling keeps all its state under the stored name: the 201 answers `MyDocs` for `myDocs`, the list shows its `created_at`, its originals are retained under the stored name so export is with-sources and re-chunk finds them, one settings file serves both spellings, and the metrics filter and the one-export guard treat both spellings as one collection (#372).
       *`test_collection_spelling.py` (run by `02_ingest.sh`) drives each route through the app with a lowercase-first name and checks the name every worker, file and record receives; it fails on the code before #372. `05_transfer.sh`, on the verify stack, creates and ingests under a lowercase-first name, reads the tuning options and exports under the stored name (with-sources), re-chunks under the lowercase name and, with LLM work, checks a query's metrics under both spellings and generates a gold-standard session under the lowercase name, checking that the export of the stored name carries it under the stored name (#472); on the code before #372 the 201, `created_at`, upload answer, tuning-options, with-sources export and metrics checks fail. `ui_criteria.js` checks the Import page selects the created collection as stored.*
+- [x] A collection name a caller sends, in the body, the path, the query string or a form field, may be at most 255 characters: a name of 255 is accepted, and a longer one is refused with 422 `INVALID_PARAMETER` before it is used (#1197).
+      *`CollectionName` (`api/models/schemas.py`) and the `/ingest/upload` form field (`api/routers/ingest.py`) set the limit; `CollectionNameLengthTests` in `test_collection_access.py` (run by `17_auth.sh`) checks it.*
 - [x] Deleting a collection by either its canonical name or first-character alias removes both spellings' retained sources, configurations and registry entries, durably orphans both spellings' sessions, and preserves case-distinct neighbours and retained recovery copies. Import-replace notes count sessions under both spellings.
       *`test_collection_writes.py` covers both deletion spellings and a case-distinct neighbour; `reindex.py` runs both deletion paths through the HTTP handler against owned backend and sidecar fixtures, with `reindex_verifier_cases.py` checking registration. The live backend rejects case-only neighbouring collections; Linux-volume checks still verify case-distinct sidecar/session preservation, while controlled tests cover both backend collections.*
 - [x] Invalid ingest/saved settings are rejected before staging, jobs or configuration writes; valid defaults and fixed size/minimum preferences are retained.
