@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.4.1
+# Print the release you have, for example v1.5.0
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -1492,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options).
 
 ### 1. Get the new code
 
@@ -1513,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.4.1`, you have the latest release.
+When the last two print the same name, for example `v1.5.0`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1873,10 +1873,14 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
   check out `v1.4.0` and rebuild as in [2. Rebuild and
   restart](#2-rebuild-and-restart).
 
-### Upgrading to 1.5.0: citation dates and links
+### Upgrading to 1.5.0: citation dates and new options
 
 Update from 1.4.1 with the usual steps in [Updating to a newer
-version](#updating-to-a-newer-version). These are the notes for #1108:
+version](#updating-to-a-newer-version). Your data is kept. The rebuild
+(`--build`) installs the new Python packages and the API's longer keep-alive,
+with no step of its own (#1165, #1147).
+
+**Citation dates and links (#1108)**
 
 - **Existing collections get six new, empty properties.** The API adds them at
   its first start. No chunk is rewritten or embedded again, and nothing is
@@ -1898,6 +1902,37 @@ version](#updating-to-a-newer-version). These are the notes for #1108:
 - **After going back and updating again.** A document you uploaded again
   unchanged on 1.4.1 gets the link and dates of its earlier upload from a
   re-chunk. Upload it again to correct them.
+
+**Other changes**
+
+- **A `rag-metadata.json` is no longer indexed.** It is read as the dates and
+  links of the documents beside it ([2. Ingest documents](#2-ingest-documents)),
+  whatever the case of its name. A wrong one refuses the whole upload
+  (`METADATA_INVALID`), and an upload with nothing else is refused
+  (`NO_SUPPORTED_FILES`). 1.4.1 indexed such a file as a JSON document: rename
+  one you mean as a document (#1108).
+- **New options, all off until you turn them on:** [Hosted
+  Claude](#hosted-claude-anthropic-api) (`docker-compose.anthropic.yml`; with
+  it, questions and passages are sent to Anthropic; #1165, #1183), [exact
+  references](#exact-references) (`docker-compose.references.yml`,
+  `./references/`; #1168, #1186) and [anonymous questions to one
+  collection](#anonymous-questions-one-collection)
+  (`docker-compose.anonymous-qa.yml`; #1181). Without their overlays nothing
+  changes.
+- **Answer settings for each collection** ([Rules for a collection's
+  answers](#rules-for-a-collections-answers)): a collection without them
+  answers as before (#1156, #1177).
+- **One new line in `docker-compose.yml`,** `RAG_ANONYMOUS_QA: "false"`
+  (#1181). If you edited the file, move your changes to
+  [`docker-compose.override.yml`](#local-settings) before `git pull`, as the
+  note above says.
+- **Changes you may see, with no step:** engineer-format answers no longer end
+  with a confidence label (#1177). Backup and restore ask Docker Compose for the
+  project name, so a `name:` in a compose file is respected, and `backup.sh
+  --restart` starts the stack again afterwards (#1137).
+- **Going back to 1.4.1,** besides the citation notes above: it ignores a
+  collection's answer settings, also a package's `answer_config.json`, and has
+  none of the new overlays, so start it without their `-f` options.
 
 ## GPU acceleration (optional)
 
@@ -2838,7 +2873,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.4.1` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.0` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |
