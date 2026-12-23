@@ -26754,11 +26754,12 @@ or the original (`package_source`; services/importer.py, routers/transfer.py).
 from __future__ import annotations
 
 import asyncio
-import re
 
 from . import store
 
-_STAGING = re.compile(r"(.+)__(?:tuning|importing)_[0-9a-f]{32}")
+_MARKERS = ("__tuning_", "__importing_")       # collection_recovery.begin's markers
+_TOKEN = 32                                    # its token, uuid.uuid4().hex
+_HEX = frozenset("0123456789abcdef")
 
 
 def canonical(name: str) -> str:
@@ -26766,10 +26767,18 @@ def canonical(name: str) -> str:
 
 
 def target_of(name: str) -> str:
-    """The target of a staging or recovery copy's name; any other name, canonical."""
+    """The target of a staging or recovery copy's name; any other name, canonical.
+    A copy's name is its target (one character or more, no newline), a marker
+    and a 32-character lowercase hex token. Only the fixed-length end is
+    checked, with string operations, so the time is linear in the name's
+    length whatever the input (#1195)."""
     name = canonical(name)
-    found = _STAGING.fullmatch(name)
-    return found.group(1) if found else name
+    for marker in _MARKERS:
+        cut = len(name) - len(marker) - _TOKEN
+        if (cut > 0 and name.startswith(marker, cut) and _HEX.issuperset(name[-_TOKEN:])
+                and name.find("\n", 0, cut) == -1):
+            return name[:cut]
+    return name
 
 
 def chain(name: str) -> tuple[str, ...]:
@@ -51531,9 +51540,12 @@ fake set of collection names; nothing reaches a backend. On the code before
 import asyncio
 import json
 import os
+import random
+import re
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52882,6 +52894,77 @@ class GroupRecoveryTests(GroupTestCase):
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), record["staging"]))
         store.set_group_members("team", ["dev2"], [])               # svc2 leaves: the chain refuses its key
         self.assertFalse(access.allowed(store.authenticate_key(self.key2), record["staging"]))
+
+
+class StagingNameTests(unittest.TestCase):
+    """A staging or recovery copy's name is matched with string operations, in
+    time linear in the name's length, with the results the pattern before
+    #1195 gave (CodeQL py/polynomial-redos)."""
+
+    OLD = re.compile(r"(.+)__(?:tuning|importing)_[0-9a-f]{32}")      # the code before #1195
+
+    def old_target_of(self, name):
+        name = access.canonical(name)
+        found = self.OLD.fullmatch(name)
+        return found.group(1) if found else name
+
+    def old_chain(self, name):
+        names = [access.canonical(name)]
+        while (target := self.old_target_of(names[-1])) != names[-1]:
+            names.append(target)
+        return tuple(names)
+
+    def same_as_before(self, name):
+        self.assertEqual(access.target_of(name), self.old_target_of(name))
+        self.assertEqual(access.chain(name), self.old_chain(name))
+
+    def test_copy_names_and_their_chains(self):
+        imported = PRIVATE_COLLECTION + "__importing_" + "a" * 32
+        mixed = STAGING + "__importing_" + "0123456789abcdef" * 2
+        for name, expected in ((STAGING, (STAGING, PRIVATE_COLLECTION)),
+                               (NESTED, (NESTED, STAGING, PRIVATE_COLLECTION)),
+                               (NESTED.lower(), (NESTED, STAGING, PRIVATE_COLLECTION)),
+                               (imported, (imported, PRIVATE_COLLECTION)),
+                               (mixed, (mixed, STAGING, PRIVATE_COLLECTION)),
+                               (OPEN, (OPEN,))):
+            with self.subTest(name=name):
+                self.assertEqual(access.chain(name), expected)
+                self.assertEqual(access.target_of(name), expected[1] if len(expected) > 1 else expected[0])
+                self.same_as_before(name)
+
+    def test_edge_cases_match_the_old_pattern(self):
+        token = "0" * 32
+        cases = ["__tuning_" + token, "__importing_" + token,
+                 "Secret__tuning_" + "A" * 32, "Secret__tuning_" + "0" * 31 + "g",
+                 "Secret__tuning_" + "\u0660" * 32, "Secret__tuning_" + "0" * 31, "Secret__tuning_" + "0" * 33,
+                 "Sec\nret__tuning_" + token, "Secret__tuning_" + token + "\n", "___tuning_" + token,
+                 "", "secret__importing_" + token, "Secret_tuning_" + token, "Secret__tuning__" + token]
+        for name in cases:
+            with self.subTest(name=name):
+                self.same_as_before(name)
+        self.assertEqual(access.target_of("___tuning_" + token), "_")
+        self.assertEqual(access.target_of("__tuning_" + token), "__tuning_" + token)
+        self.assertEqual(access.target_of("secret__importing_" + token), "Secret")
+
+    def test_generated_names_match_the_old_pattern(self):
+        pieces = ["_", "__", "a", "A", "0", "f", "g", "\n", "__tuning_", "__importing_",
+                  "0" * 32, "f" * 31, "e" * 33]
+        rng = random.Random(1195)
+        for _ in range(3000):
+            name = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 8)))
+            with self.subTest(name=name):
+                self.same_as_before(name)
+
+    def test_long_adversarial_names_return_quickly(self):
+        for name in ("_" * 200_000, "a" * 200_000, ("__tuning_" + "0" * 31 + "g") * 5000,
+                     "A" + "__tuning_" * 20_000):
+            with self.subTest(name=name[:20], length=len(name)):
+                start = time.perf_counter()
+                target, names = access.target_of(name), access.chain(name)
+                elapsed = time.perf_counter() - start
+                self.assertEqual(target, access.canonical(name))
+                self.assertEqual(names, (access.canonical(name),))
+                self.assertLess(elapsed, 1.0)
 
 
 if __name__ == "__main__":
