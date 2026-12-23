@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -295,6 +296,74 @@ if args[:1]==['run']:
                 self.assertEqual(result.stdout.splitlines()[-1],'  bash install-offline.sh'+(' --telemetry' if telemetry else ''))
                 with tarfile.open(root/'bundle.tar') as tar:
                     self.assertEqual('rag-docker/offline/collector.tar' in tar.getnames(),telemetry)
+
+
+class PythonGate(unittest.TestCase):
+    # #517 item 5: --telemetry needs host Python 3.11+, checked with a clear
+    # message before Docker or the collector helper runs; the default path
+    # never checks Python; the Docker check comes before the collector block.
+    def bin(self, root, docker_info_ok):
+        (root/'bin').mkdir(exist_ok=True)
+        log = root/'calls'
+        old = root/'bin/python3'
+        old.write_text('#!/bin/bash\ncase "$*" in *version_info*) exit 1;; esac\nexec %s "$@"\n' % sys.executable)
+        old.chmod(0o755)
+        docker = root/'bin/docker'
+        docker.write_text('#!/bin/bash\necho "$*" >> %s\n[ "$1" = info ] && exit %d\nexit 0\n' % (log, 0 if docker_info_ok else 1))
+        docker.chmod(0o755)
+        return log
+
+    def installer(self, root):
+        for sub in ('scripts', 'offline'):
+            (root/sub).mkdir()
+        shutil.copy(ROOT/'install-offline.sh', root/'install-offline.sh')
+        (root/'scripts/collector_offline.py').write_text("import pathlib\npathlib.Path(__file__).with_name('helper-ran').touch()\n")
+        for name in ('images.tar.gz', 'ollama_models.tar.gz', 'collector.tar', 'collector.json'):
+            (root/'offline'/name).touch()
+
+    def run_script(self, root, *args, old_python=False):
+        if not old_python:
+            (root/'bin/python3').unlink(missing_ok=True)
+        path = str(root/'bin') + os.pathsep + os.environ['PATH']
+        return subprocess.run(['bash', *args], cwd=root, env={**os.environ, 'PATH': path}, text=True, capture_output=True)
+
+    def test_installer_refuses_old_python_only_for_telemetry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); self.installer(root); log = self.bin(root, docker_info_ok=False)
+            run = self.run_script(root, 'install-offline.sh', '--telemetry', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('--telemetry requires Python 3.11 or newer', run.stderr)
+            self.assertFalse(log.exists(), 'Docker ran before the Python check')
+            self.assertFalse((root/'scripts/helper-ran').exists())
+            # The default path doesn't need Python: it reaches the Docker check.
+            run = self.run_script(root, 'install-offline.sh', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertNotIn('Python', run.stderr)
+            self.assertIn('Docker is not running', run.stderr)
+
+    def test_installer_checks_docker_before_the_collector_block(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); self.installer(root); log = self.bin(root, docker_info_ok=False)
+            run = self.run_script(root, 'install-offline.sh', '--telemetry')
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('Docker is not running', run.stderr)
+            self.assertEqual(log.read_text().split(), ['info'])
+            self.assertFalse((root/'scripts/helper-ran').exists(), 'collector helper ran before the Docker check')
+            self.assertNotIn('Validating and loading', run.stdout)
+
+    def test_packager_refuses_old_python_for_telemetry_before_docker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); shutil.copy(ROOT/'package-offline.sh', root/'package-offline.sh')
+            git = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+                   '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
+            for args in (['init', '-q'], ['add', 'package-offline.sh'], ['commit', '-qm', 'fixture']):
+                subprocess.run(git + args, cwd=root, check=True, capture_output=True)
+            log = self.bin(root, docker_info_ok=True)
+            run = self.run_script(root, 'package-offline.sh', '--telemetry', 'bundle.tar', old_python=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn('--telemetry requires Python 3.11 or newer to prepare the bundled Collector', run.stderr)
+            self.assertFalse(log.exists(), 'Docker ran before the Python check')
+            self.assertFalse((root/'bundle.tar').exists())
 
 
 class Compose(unittest.TestCase):
