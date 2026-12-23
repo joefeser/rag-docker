@@ -604,8 +604,13 @@ not true (400 `CONFIRMATION_REQUIRED`), a staging or recovery copy (409 `COLLECT
 "show_sources", "state": "closed" | "open" | "unavailable", "limits", "today": {"day", "questions"}}`. The setting is
 `<upload_dir>/anonymous_qa/settings.json`, written atomically; a file that can't be used opens nothing and is logged
 once until it changes. Deleting the collection (`weaviate_client._delete_collection_sync`) or restricting it
-(`PUT /collections/{name}/access`, audited with `anonymous_qa_closed`) removes it. Exports, imports, rebuilds and
-recovery never copy the folder.
+(`PUT /collections/{name}/access`, audited with `anonymous_qa_closed`) removes it. An import with `on_conflict=replace`
+into it removes it too, since the import deletes the collection before it builds the new one under that name; an
+Engineer opens it again. If removing it fails after a delete, the delete goes on and logs it: the setting still names
+the collection (`GET` shows it), questions answer the same 404 while no collection of that name exists or while it is
+restricted (a new collection starts restricted, §3.1.2), and a later collection of that name is open without a new
+`confirm_public` once every account may use it, until an Engineer closes it. Exports, imports, rebuilds and recovery
+never copy the folder.
 
 **The question.** `POST /anonymous-qa/query`, public, body `{"question": str}` only. In order: the feature off, nothing
 open or the setting unusable, 404 `NOT_FOUND`; a browser request from another site (an `Origin` not this host, or
@@ -2737,7 +2742,7 @@ Standard error codes:
 | `JOB_NOT_FOUND` | 404 | No ingest, export, import, tune or document-preparation job has the ID (`GET /ingest/job/{job_id}`, `GET /export/job/{job_id}`, `GET /import/job/{job_id}`, `GET /tune/job/{job_id}`, `GET /prepare/job/{job_id}`, `POST /prepare/job/{job_id}/cancel`); on the ingest, export and import routes, also a job on a collection the caller may not use (§3.1.8, #606) |
 | `SERVICE_UNAVAILABLE` | 503 | Weaviate, Ollama or, with a hosted answer model (§2.8), the Anthropic API unreachable |
 | `ANSWER_MODEL_ERROR` | 502, 503 | The hosted answer model gave no usable answer; `detail.reason` says why (§2.8, `POST /query`) |
-| `NOT_FOUND` | 404 | No API route matches the path |
+| `NOT_FOUND` | 404 | No API route matches the path; `POST /anonymous-qa/query` when anonymous questions aren't available: the feature off, nothing open, the setting unusable, or the open collection restricted or missing, or its access or existence unreadable (§2.9, #1109) |
 | `METHOD_NOT_ALLOWED` | 405 | The route doesn't accept the request's method |
 | `INTERNAL_ERROR` | 500 | An unexpected error no route handles; the cause is logged, not returned |
 | `HELP_RENDER_FAILED` | 500 | `GET /help/transfer`: a help template is invalid or can't be read |
@@ -2749,7 +2754,7 @@ Standard error codes:
 | `PAIR_GENERATION_TIMEOUT` | 504 | Regeneration model deadline exceeded; existing pair unchanged |
 | `PAIR_GENERATION_FAILED` | 502 | Regeneration got no usable pair from the model; existing pair unchanged |
 | `SESSION_DURABILITY_UNCERTAIN` | 503 | Replacement published but directory durability uncertain; refresh before retry |
-| `CONFIRMATION_REQUIRED` | 400 | Destructive operation called without `?confirm=true` |
+| `CONFIRMATION_REQUIRED` | 400 | Destructive operation called without `?confirm=true`; `PUT /anonymous-qa/settings` opening a collection without `confirm_public: true` (§2.9, #1109) |
 | `INVALID_PATH` | 400 | Gold-standard export name breaks the name rule (1-128 ASCII letters, digits, `_`, `-`, `.` or spaces, ending in `.json`), or the name in the exports folder is not a regular file |
 | `FILE_NOT_FOUND` | 404 | Requested download file does not exist |
 | `PACKAGE_NOT_FOUND` | 404 | `GET /packages/{filename}`: no such package in `./exports`, a name outside the rule, or one the caller may not see (#677) |
@@ -2766,7 +2771,7 @@ Standard error codes:
 | `SETUP_REQUIRED` | 503 | No account exists yet; run `python -m auth bootstrap` (§3.1.8) |
 | `AUTH_REQUIRED` | 401 | No valid session: none, unknown, ended or of a disabled user |
 | `FORBIDDEN` | 403 | The user's role is too low (`detail.required_role`), or the route has no policy entry |
-| `CROSS_ORIGIN_REFUSED` | 403 | A cookie-authenticated change from another origin, or a download of a package (`GET /packages/{filename}`) whose `Sec-Fetch-Site` is present and neither `same-origin` nor `none` (#794) |
+| `CROSS_ORIGIN_REFUSED` | 403 | A cookie-authenticated change from another origin, or a download of a package (`GET /packages/{filename}`) whose `Sec-Fetch-Site` is present and neither `same-origin` nor `none` (#794); a browser request to `POST /anonymous-qa/query` from another site (§2.9, #1109) |
 | `PASSWORD_CHANGE_REQUIRED` | 403 | A generated password must be changed first; only `/auth/me`, `/auth/logout` and `/auth/password` answer |
 | `QUERY_ONLY` | 403 | Query-only mode (`RAG_QUERY_ONLY=true`, §2.6): the route creates, changes or deletes a collection or its data; collections are loaded with `python -m loader` |
 | `LOGIN_FAILED` | 401 | Login refused; the same answer for every cause |
@@ -2787,6 +2792,15 @@ Standard error codes:
 | `GROUP_EXISTS` | 409 | `POST /auth/groups` or `POST /auth/groups/{name}/rename`: a group already has the name |
 | `GROUP_NOT_FOUND` | 404 | No group has the name in the path |
 | `KEY_NOT_FOUND` | 404 | The principal has no key with the id in the path |
+| `ANONYMOUS_QA_OFF` | 409 | `PUT /anonymous-qa/settings`: opening a collection without `docker-compose.anonymous-qa.yml` (§2.9, #1109) |
+| `COLLECTION_NOT_OPENABLE` | 409 | `PUT /anonymous-qa/settings`: the collection is a staging or recovery copy (§2.9, #1109) |
+| `COLLECTION_RESTRICTED` | 409 | `PUT /anonymous-qa/settings`: only some accounts may use the collection (#606); open its access first (§2.9, #1109) |
+| `QUESTION_EMPTY` | 422 | `POST /anonymous-qa/query`: the trimmed question is empty (§2.9, #1109) |
+| `QUESTION_TOO_LONG` | 422 | `POST /anonymous-qa/query`: the trimmed question is longer than `ANONYMOUS_QA_MAX_QUESTION_CHARS` (`detail.max_chars`) (§2.9, #1109) |
+| `ADDRESS_RATE_LIMITED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` questions from this client address in the last 60 s; `Retry-After` (§2.9, #1109) |
+| `RATE_LIMITED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_MINUTE` questions from all addresses in the last 60 s; `Retry-After` (§2.9, #1109) |
+| `DAILY_LIMIT_REACHED` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_PER_DAY` questions today (UTC); `Retry-After` to the next midnight (§2.9, #1109) |
+| `TOO_MANY_RUNNING` | 429 | `POST /anonymous-qa/query`: `ANONYMOUS_QA_MAX_RUNNING` anonymous questions are being answered; `Retry-After: 5` (§2.9, #1109) |
 
 ---
 
@@ -5740,6 +5754,20 @@ Two-step verification (#607). These are ticked once the tests reviewer's full `s
   renamed group is, #854) (suite 17), which fail on the code before #784; `test_auth.py` and
   `test_query_only.py` for the routes' policy; `auth_stack.py collection-access` (its group case) and the matrix
   rows (suite 17); `scripts/verify/browser/ui_controls.js` Access (#784) and Groups page cases (suite 06).*
+- [x] Anonymous questions to one collection (#1109, §2.9): off unless `docker-compose.anonymous-qa.yml` is on and an
+  AI Engineer opens one collection, in a browser session, with `confirm_public: true`; opening refuses, in §2.9's
+  order, the feature off, no confirmation, a staging or recovery copy, a missing collection and a restricted one; the
+  question route answers without an account, only for the open collection, with its saved retrieval settings, the End
+  User format and sources only with `show_sources` (file, chunk, score and excerpt only); deleting or restricting the
+  collection closes it; a browser request from another site is refused; the per-address, all-address, daily and
+  running limits answer 429 with `Retry-After`; no question, answer or address is logged or stored.
+  *Evidence: `scripts/tests/test_anonymous_qa.py` in the API image (suite 17) and on the host: `SettingTests`,
+  `ComposeTests`, `ProxyTests`, `NotCarriedTests`, `PolicyTests`, `DefaultOffTests`, `AccessTests`, `OpeningTests`,
+  `ScopeTests`, `PipelineTests`, `LimitTests`, `CrossSiteTests` and `NoPersonalDataTests`; `auth_stack.py
+  anonymous-qa-off` on the stack as it starts by default (a question without a session answers 404, nginx's 64k body
+  limit, nothing opens) and the matrix rows for `/anonymous-qa/settings` (suite 17). No check starts the stack with
+  `docker-compose.anonymous-qa.yml`: the per-address limit keyed by nginx's `X-Real-IP` is proved by `ProxyTests`
+  reading `proxy/locations.conf` and by the route tests that send `X-Real-IP`, not on a running stack.*
 
 ### 10.7 Audit log (#29)
 

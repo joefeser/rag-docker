@@ -39,7 +39,7 @@ from models.schemas import SaveAnswerConfigBody
 from routers import collections as collections_router
 from services import answer_config, audit, batch_write, collection_recovery, collection_writes
 from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, reference_source
-from services import settings_store, tuning
+from services import anonymous_qa, settings_store, tuning
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
@@ -741,6 +741,12 @@ class ImportTests(AnswerCase):
                 self.assertEqual((answer_config.load("Corpus") or {}).get("rules"), rules)
                 left = [p.name for p in self.path("Corpus").parent.iterdir()]
                 self.assertEqual(left, ["Corpus.json"] if rules else [])
+
+    def test_replace_closes_anonymous_questions_to_the_target(self):
+        anonymous_qa.save_settings("Corpus", False)
+        job = self.run_import(self.package(), "replace")
+        self.assertEqual(job["status"], "completed", job.get("error"))
+        self.assertFalse(anonymous_qa.settings_path().exists())
 
     def test_a_failed_replace_keeps_the_packages_set_on_the_recovery_copy(self):
         self.put("Corpus", rules="own")

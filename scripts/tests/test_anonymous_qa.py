@@ -429,6 +429,23 @@ class ScopeTests(RouteTestCase):
         self.assertFalse(anonymous_qa.settings_path().exists())
         self.code(self.ask(), 404, "NOT_FOUND")
 
+    def test_a_setting_that_outlives_its_collection_reopens_the_name(self):
+        # SPECIFICATIONS.md §2.9: the delete goes on and logs it; the setting stays.
+        self.opened()
+        with patch.object(wc, "get_client", self.fake_client), \
+                patch.object(anonymous_qa, "forget", side_effect=OSError("disk full")), \
+                self.assertLogs(wc.log.name, "ERROR") as logged:
+            wc._delete_collection_sync(OPEN)
+        self.assertIn("Could not remove the anonymous Q&A setting of deleted collection", logged.output[-1])
+        self.assertNotIn(OPEN, self.collections)
+        self.assertEqual(self.get()["collection"], OPEN)
+        self.code(self.ask(), 404, "NOT_FOUND")
+        # A later collection of the name, open to every account, is answered without a new confirmation.
+        self.collections.add(OPEN)
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.close_().status_code, 200)
+        self.code(self.ask(), 404, "NOT_FOUND")
+
     def test_a_damaged_settings_file_opens_nothing_and_is_logged_once(self):
         path = anonymous_qa.settings_path()
         path.parent.mkdir(parents=True)

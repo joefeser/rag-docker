@@ -1070,8 +1070,14 @@ make it: only an Engineer's browser session.
 
 **Close it:** send `{"collection": null}` to the same route. That works with
 the overlay on or off. Deleting the open collection, or restricting its access
-to some accounts, closes it too. Without the overlay nothing is answered, even
-with a collection open.
+to some accounts, closes it too. So does importing a package into it with
+`replace` (`--on-conflict replace`), which replaces the collection: open it
+again afterwards. If the API can't remove the setting when the open collection
+is deleted, it logs `Could not remove the anonymous Q&A setting of deleted
+collection` and the setting stays: a collection created later with that name
+would be open to anonymous questions, without a new confirmation, once every
+account may use it. If you see that line, close it as above. Without the
+overlay nothing is answered, even with a collection open.
 
 **Ask a question.** No account or key:
 
@@ -1126,7 +1132,10 @@ Good to know:
   either file; a backup of the volumes does, so a restore brings the setting
   back.
 - **Client addresses** come from the proxy (`X-Real-IP`). Behind another proxy
-  or a NAT, many people share one address and its limit.
+  or a NAT, many people share one address and its limit. On Docker Desktop,
+  LAN mode included, nginx sees one address for every client (see [Things to
+  know](#things-to-know)), so the per-address limit is one limit shared by
+  everyone.
 
 ## Workflow
 
