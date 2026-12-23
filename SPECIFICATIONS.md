@@ -651,7 +651,9 @@ question, an answer or an address. The proxy's location (§2.2) has `access_log 
 **Collection names (#372).** Weaviate stores a collection under its name with the first
 character upper-cased and the rest unchanged (`myDocs` is stored as `MyDocs`). Every
 endpoint that takes a collection name from the caller, in the body, the path, the query
-string or a form field, replaces it with that stored name before using it. So whichever
+string or a form field, replaces it with that stored name before using it. A name over 255
+characters, the longest Weaviate accepts for a collection, is refused with 422
+`INVALID_PARAMETER` before it is used (#1197). So whichever
 spelling of the first character a request uses, the registry entry, retained originals,
 ingest, retrieval and answer settings, gold-standard sessions, query metrics and job guards are
 keyed by the stored name, and responses and messages that name the collection give it.
