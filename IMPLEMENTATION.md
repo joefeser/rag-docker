@@ -36160,7 +36160,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | `RAG_ALLOW_RESTART` | `0` | `1` allows suites to restart the stack (persistence checks, job status across a restart in `02_ingest.sh` and `05_transfer.sh`, the query metrics reload in `03_query.sh`, the batch recovery acceptance in `05_transfer.sh`, retrieval settings and metrics across a restart and the first start from empty volumes in `16_api_paths.sh`, a session and a login lockout across a restart in `17_auth.sh`, and audit records across a restart in `19_audit.sh`); never the `rag-docker` project |
 | `RAG_RESTART_LIMIT_S` | `240` | seconds `01_infrastructure.sh`'s restart check allows from `down` to a healthy `/health`: Weaviate's `start_period` plus 60. The result line reports the measured time on a pass and on a fail (#130) |
 | `RAG_GS_SAMPLE` | `3` | gold-standard pairs to generate |
-| `RAG_FORMAT_TRIALS` | `3` | paired trials for the answer-length comparison |
+| `RAG_FORMAT_TRIALS` | `9` | paired trials for the answer-length comparison |
 | `RAG_UI_BASE` | `http://localhost` | the address `06_ui.sh`'s browser opens. The browser runs in the proxy container's network namespace, so `localhost` is the proxy and the `Host` is one the proxy answers for (#664); `RAG_NETWORK` is no longer used |
 | `RAG_AUTH_DIR` | `${TMPDIR:-/tmp}/rag-verify-auth-<uid>` | the folder of the test accounts' credentials and cookie jars (#25) |
 
@@ -57920,7 +57920,8 @@ done
 # varies answer to answer, so a single pair is noise. Compare the median length
 # across trials: one long answer can swing a mean over a few trials. A pair with
 # a failed query is dropped, never counted as a short answer, and more than half
-# of the trials must answer (#567).
+# of the trials must answer (#567). The default is 9 pairs: with 3, the check
+# still flipped when the two medians were close (#1188).
 answer_length() {  # answer_length <curl exit> -> the last answer's length, or "error: <why>"
   python3 - "$1" <<'ENDPY'
 import json, sys
@@ -57945,7 +57946,7 @@ else:
     print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
-trials="${RAG_FORMAT_TRIALS:-3}"
+trials="${RAG_FORMAT_TRIALS:-9}"
 eu_lens=""; en_lens=""; eu_wins=0; answered=0; failures=""
 for trial in $(seq 1 "$trials"); do
   ask flat end_user false;  eu=$(answer_length $?)
