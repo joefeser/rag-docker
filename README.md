@@ -2,7 +2,7 @@
 
 [![Verify](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml/badge.svg?branch=develop)](https://github.com/mikesilvers/rag-docker/actions/workflows/verify.yml)
 
-A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required.
+A self-contained, Dockerized Retrieval-Augmented Generation (RAG) platform. Upload documents, ask questions, and generate evaluation datasets — all running locally with no external API keys required. (One option, off by default, [answers questions with a hosted Claude model](#hosted-claude-anthropic-api); it needs a key and sends data out.)
 
 For a technical list of the release's features and limitations, checked against the code, see [FEATURES.md](FEATURES.md).
 
@@ -28,7 +28,7 @@ For a plain-language overview for business readers, see [OVERVIEW.md](OVERVIEW.m
 
 Check the daemon version with `docker version --format '{{.Server.Version}}'`. Docker documents that engines older than 28.0.0 allow same-network hosts to reach localhost-published ports; upgrade the engine before using this local workbench. Nothing in the stack or in `install-offline.sh` checks the version for you (only the verify suite, `scripts/verify/01_infrastructure.sh`, does), so check it yourself. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports). This default assumes Docker's standard bridge/NAT configuration; custom direct-routing settings are outside this local profile.
 
-No API keys, no cloud accounts, no Python or Node installs required on your machine.
+No API keys, no cloud accounts, no Python or Node installs required on your machine. (Only the optional [Hosted Claude](#hosted-claude-anthropic-api) needs an Anthropic account and key.)
 
 ### Storage requirements
 
@@ -70,7 +70,7 @@ To free the space a rebuild leaves behind, see [Freeing space after an update](#
 # 1. Clone the latest release and enter the project
 git clone --branch main https://github.com/mikesilvers/rag-docker.git
 cd rag-docker
-# Print the release you have, for example v1.4.1
+# Print the release you have, for example v1.5.0
 git describe --tags
 
 # 2. Start the stack. The first time takes about 15-25 minutes, and the command
@@ -937,6 +937,206 @@ the overlay.
   `ollama_models` volume on its first start (about 5.2 GB). Your collections
   keep working: both modes reach Ollama as `http://ollama:11434`.
 
+## Hosted Claude (Anthropic API)
+
+By default the answer model runs on your machine. You can have a Claude model
+answer questions through the Anthropic API instead (#1105). It is opt-in:
+without the overlay below, nothing changes and nothing is sent.
+
+> **Your questions and passages leave this machine.** With this option, each
+> question, the passages retrieved from your documents to answer it (with their
+> file names, in the `engineer` format), and the collection's [answer
+> instructions](#rules-for-a-collections-answers), if it has any, are sent to
+> Anthropic. So are the names of the [exact references](#exact-references) shown
+> above an answer ("Rivers 4:8"), never their text. Anthropic bills your account
+> for each question. Any signed-in user, an End User included, can ask
+> questions, and each question that reaches Claude makes two billed calls (its
+> rewrite and its answer). This platform limits neither their length nor their
+> number, so use a separate API key, in a workspace of its own with a spend
+> limit set in the Anthropic Console. How long Anthropic keeps the data, and
+> what it may do with it, is set by its terms, not by this platform: read
+> [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)
+> and [how long data is stored](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data)
+> first, and tell the people who ask questions here.
+
+What stays here: your document files, embeddings, the vector store, retrieval,
+document preparation and gold standard pairs. So you still need Ollama, with the
+embedding model and the build model.
+
+**Turn it on.** You need an Anthropic API key, and the machine needs outbound
+HTTPS to `api.anthropic.com`.
+
+1. Put the key, and nothing else, in a file outside this folder that only you
+   can read. Typing it at the prompt keeps it out of your shell history:
+
+   ```bash
+   mkdir -p ~/.config/rag-docker
+   (umask 077; read -rs KEY && printf '%s\n' "$KEY" > ~/.config/rag-docker/anthropic_api_key)
+   ```
+
+2. Start the stack with the overlay. In `.env`, write the file's full path, not `~`:
+
+   ```bash
+   export ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key
+   docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+   ```
+
+   Use the same `-f` files, and the same variable, with every later
+   `docker compose` command. With LAN mode, query-only mode or an external
+   Ollama, add this overlay to their `-f` list.
+
+3. Check it: `docker compose ... logs api` has a line starting `Questions are
+   answered by the Anthropic API`, and the Health page shows the answer LLM as
+   hosted. Then ask a question: nothing else tests the key.
+
+`ANTHROPIC_MODEL` picks another Claude model, by its exact ID, such as
+`claude-sonnet-5-5`. The default is `claude-opus-5-5`.
+
+**Change the key:** write the new one to the file, then run the same `up -d`
+with `--force-recreate api`. The API reads the key only when it starts.
+
+**Turn it off:** run `docker compose up -d` without the overlay. Collections
+aren't affected, in either direction.
+
+Good to know:
+
+- **The key** is mounted in the api container as a Compose secret. The API keeps
+  it in memory and sends it only to Anthropic. It isn't in logs, the audit log,
+  telemetry, backups, packages or any API response. You can set
+  `ANTHROPIC_API_KEY` itself on the api service instead, with
+  `ANSWER_LLM_PROVIDER: anthropic`, in your own `docker-compose.override.yml`
+  and without the overlay, but then `docker inspect` and `docker compose config`
+  show the key.
+- **A missing or malformed key stops the API** with a `Settings refused:` line in
+  its log, which never shows the key.
+- **If Anthropic can't answer, the question fails** with a message that says why
+  (rate limit, refused key, billing, an unknown model, no connection). It never
+  falls back to the local model, so you always know which model answered. Each
+  call is tried at most three times, within 140 seconds.
+- **The health check never calls Anthropic,** since each call costs money. The
+  Health page shows the model as "Hosted (Anthropic API), not checked".
+- **Only the answer model is hosted.** It rewrites the question and writes the
+  answer. The local answer model isn't used, though the contained Ollama still
+  downloads it. Packages still name and bundle the local one.
+- **A collection's [answer settings](#rules-for-a-collections-answers) apply to
+  Claude too,** except `temperature`: current Claude models refuse one, so it
+  isn't sent. It stays saved, and applies again when the local model answers.
+- **An air-gapped machine can't use it:** the API starts, and each question
+  answers `503 SERVICE_UNAVAILABLE`. The offline bundle needs nothing extra.
+
+## Anonymous questions (one collection)
+
+You can let people on your office network ask questions of one collection
+without an account (#1109), for example a public handbook or a policy
+collection behind a help-desk page. It is off unless you turn it on, in two
+steps: the operator starts the stack with an overlay, then an AI Engineer opens
+one collection. Everything else still needs an account.
+
+> **Office network only.** Anyone who can reach the instance can ask questions
+> of the open collection, and get answers drawn from everything in it. Don't
+> expose an instance with this on to the internet: in v1.5.0 it is meant for an
+> office network only. A web page on another site can't use it (its browser
+> requests are refused), but any program on the network can.
+
+**1. Turn it on (the operator).** Add `docker-compose.anonymous-qa.yml` after
+the other files:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.anonymous-qa.yml up -d
+```
+
+With LAN mode, query-only mode or the hosted Claude model, keep their files and
+add this one last, for example
+`-f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.anonymous-qa.yml`.
+Use the same `-f` files with every later `docker compose` command.
+
+**2. Open one collection (an AI Engineer).** Signed in through a browser (the
+API's `/docs` page works), send `PUT /api/anonymous-qa/settings`:
+
+```json
+{"collection": "Handbook", "show_sources": false, "confirm_public": true}
+```
+
+`confirm_public` must be `true`: it says you know anyone on the network can
+ask. The collection must exist, must be one every account may use (its
+**Access** is open), and can't be a staging or recovery copy. Opening another
+collection replaces it: only one is open at a time. `show_sources: true` adds
+the sources (file name, chunk number, score, a short excerpt) to each answer,
+and nothing else about them: no date, page, time or link. By default there are
+none. `GET /api/anonymous-qa/settings` shows what is open,
+its state (`open`, `closed` or `unavailable`), the limits and today's count.
+Each change is in the audit log as `anonymous-qa.settings`. An API key can't
+make it: only an Engineer's browser session.
+
+**Close it:** send `{"collection": null}` to the same route. That works with
+the overlay on or off. Deleting the open collection, or restricting its access
+to some accounts, closes it too. So does importing a package into it with
+`replace` (`--on-conflict replace`), which replaces the collection: open it
+again afterwards. If the API can't remove the setting when the open collection
+is deleted, it logs `Could not remove the anonymous Q&A setting of deleted
+collection` and the setting stays: a collection created later with that name
+would be open to anonymous questions, without a new confirmation, once every
+account may use it. If you see that line, close it as above. Without the
+overlay nothing is answered, even with a collection open.
+
+**Ask a question.** No account or key:
+
+```bash
+curl -X POST https://<host>/api/anonymous-qa/query \
+  -H 'Content-Type: application/json' -d '{"question": "How many vacation days do I get?"}'
+```
+
+The answer is `{"answer": "...", "reference_text": null, "citations": null}`,
+in the End User format, with the collection's saved retrieval and answer
+settings. A caller can't pick the collection, the retrieval settings or the
+format. When nothing is open, the answer is `404 NOT_FOUND`; when a model or
+Weaviate can't answer, `503 SERVICE_UNAVAILABLE`. Neither names the collection
+or the cause, which the API's log has.
+
+**The limits.** Set them in `.env` or your shell before `up -d`; a value
+outside its range stops the API with a `Settings refused:` line:
+
+| Variable | Default | Allowed | What it limits |
+|---|---|---|---|
+| `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` | 5 | 1-1000 | questions from one client address in any 60 seconds |
+| `ANONYMOUS_QA_PER_MINUTE` | 20 | 1-10000 | questions from all addresses together in any 60 seconds |
+| `ANONYMOUS_QA_PER_DAY` | 500 | 0-1000000 | questions per UTC day; `0` means no daily cap |
+| `ANONYMOUS_QA_MAX_RUNNING` | 2 | 1-32 | anonymous questions being answered at once |
+| `ANONYMOUS_QA_MAX_QUESTION_CHARS` | 1000 | 1-4000 | characters in a question |
+
+A question over a limit gets `429` with a code naming it
+(`ADDRESS_RATE_LIMITED`, `RATE_LIMITED`, `DAILY_LIMIT_REACHED`,
+`TOO_MANY_RUNNING`) and a `Retry-After` header; a refused question counts
+toward nothing. The minute and running limits are kept in the API's memory, so
+a restart clears them. Today's count is on disk and survives a restart.
+
+Good to know:
+
+- **Cost.** Each question is up to two calls to the answer model. With the
+  [hosted Claude model](#hosted-claude-anthropic-api) each call is billed to
+  your Anthropic account, so the API refuses to start with anonymous questions
+  on and `ANONYMOUS_QA_PER_DAY=0`. With the local model the cost is its time,
+  shared with signed-in users: the running limit keeps anonymous questions from
+  taking all of it.
+- **Privacy.** Questions, answers and client addresses aren't stored or
+  logged: not in the audit log (even with `AUDIT_LOG_QUESTIONS=true`), not in
+  the proxy's access log (off for this route), not on disk. An address is held
+  in memory for the minute its limit needs. The proxy's error log may name an
+  address when the proxy itself fails. The metrics page counts anonymous
+  questions with the others, without their text.
+- **The daily count** is in `./uploads/anonymous_qa/usage.json`. If it is
+  damaged, every anonymous question answers `503` and the API logs the file's
+  path: remove the file to start today's count again. The setting is
+  `settings.json` beside it; a damaged one opens nothing until an Engineer
+  saves the setting again. Exports and imports of collections don't carry
+  either file; a backup of the volumes does, so a restore brings the setting
+  back.
+- **Client addresses** come from the proxy (`X-Real-IP`). Behind another proxy
+  or a NAT, many people share one address and its limit. On Docker Desktop,
+  LAN mode included, nginx doesn't see clients' own addresses (see [Things to
+  know](#things-to-know)), so expect them to share one address, and the
+  per-address limit to be one limit they share.
+
 ## Workflow
 
 ### 1. Create a collection
@@ -949,7 +1149,18 @@ A collection is a named vector index that holds chunks from one or more document
 
 ### 2. Ingest documents
 
-Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+Navigate to **Data → Import**, drop in your files (PDF, DOCX, TXT, MD, CSV, JSON, JSON Lines (`.jsonl`, `.jsonl.gz`), subtitles (`.srt`, `.vtt`), or ZIP), choose a collection, and click **Start Ingest**. A ZIP may also contain gzipped JSON (`.json.gz`) files. The page polls for progress automatically. While a job runs, its progress panel shows each file's chunk count once it is chunked, the embedding rate this machine has measured (in characters per second, from the parts it has stored; it is kept across restarts) and the time left for each file and the job. Until the first part has been stored on this instance it says "No estimate yet"; the job's time left counts only what is already chunked, so it reads "at least" while files or a split file's parts remain. Preparing a large corpus? The Import page's **Download corpus preparation rules (.md)** link gives the ingest limits (per upload, per ZIP, per file, per line and per chunk), how JSON and JSON Lines are measured, safe targets and a checklist, in one markdown file for whoever prepares the data, or for the tool they use.
+
+**Dates and links in citations.** To have answers link to the original documents, upload a file named `rag-metadata.json` beside them, or put it in the ZIP:
+
+```json
+{
+  "talks/intro.srt": {"url": "https://example.com/v/1", "date": "2026-03-04"},
+  "report.pdf": {"url": "https://example.com/report.pdf", "date": "2025"}
+}
+```
+
+Names are relative to the folder the file is in. A citation then shows the date and links to the document, at the PDF page or, on YouTube and direct audio or video files, at the second. If anything in the file is wrong the whole upload is refused (`METADATA_INVALID`) with the reason. Uploading a document again without its entry removes its link and date. A document with no date of its own shows "added on" and the day of its latest upload instead.
 
 You don't have to stay on the page while a job runs. The Import, Gold Standard and Transfer pages each show a **Running and recent jobs** list, read from the server whenever the page opens, so coming back to it (after visiting another page, reloading, in another tab or after logging in again) shows the running job's progress, or its result once it has finished. The newest job opens by itself; click another row to switch. The list holds your own jobs that are running or finished in the last 24 hours (at most 20 finished ones); an AI Engineer sees everyone's, with who started each.
 
@@ -981,7 +1192,7 @@ The API accepts `hnsw` and `flat` as aliases for Vector; selecting either does n
 
 ### 4. Ask questions
 
-Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used.
+Navigate to **Q&A**, select a collection, type your question, and press **Ask** (or Ctrl+Enter). Changing the collection clears the answer on screen, and an answer still on its way for the previous collection is not shown. Toggle **Show source citations** to see which chunks were used, with each document's date, page or time and link when they are known.
 
 ### 5. Generate gold standard data
 
@@ -1015,15 +1226,95 @@ curl -b ~/.rag-session http://localhost:8080/api/answer/config/Policies
 | `scope`, `out_of_scope_reply` | what may be answered, and the reply to anything else. The reply needs a scope | 500 characters each |
 | `no_answer_reply` | the reply when the documents don't hold the answer | 500 characters |
 | `handoff_topics`, `handoff_reply` | topics not to answer, and the reply to them. Each needs the other | 10 topics of 100 characters; 500 characters |
-| `temperature` | how much answers may vary; leave it out for the model's own | 0 to 0.2 |
+| `temperature` | how much answers may vary; leave it out for the model's own. Not sent to [hosted Claude](#hosted-claude-anthropic-api), which refuses one | 0 to 0.2 |
+| `reference_source` | the file that exact texts come from; see [Exact references](#exact-references) | a file name without `.json`, 64 characters |
 
 Every setting is optional. A save replaces the whole set, so send all the settings you want to keep; one you leave out is off.
 
-- **The model follows them, not the code.** They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
+- **The model follows them, not the code** (`reference_source` apart, which code does). They are instructions to the answer LLM, which can miss one or word a set reply differently, a small model more often. Ask some test questions after each change, and don't rely on them alone where a wrong answer does harm.
 - **No secrets in them.** An answer can repeat any of the text to whoever asks.
-- **Long text takes room from the passages.** Both share the model's context, 2048 tokens by default. With long rules, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)).
+- **Long text takes room from the passages, and can be cut.** The settings, the passages and the question share the local model's context, 2048 tokens by default. If they are longer than that together, the model server cuts the prompt without an error, and the part it cuts can be the rules: the answer then doesn't follow them. With long rules or a high Top K, raise `OLLAMA_NUM_CTX` ([Configuration](#configuration)) and ask some test questions. Checked with Ollama 0.40.18 and `llama3.1:8b`, which dropped the start of the prompt, where the rules are; other versions, the bundled one included, were not. It is the local model's setting: hosted Claude doesn't use it.
+- **Hosted Claude gets them.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, all but the temperature and the `reference_source` are sent to Anthropic with each question the model answers.
+- **The Q&A page loads no image from an answer.** Rules, or a document, can make the model write one, and its address could carry the question to another site. The page shows the image's description instead. The API returns the answer as the model wrote it, so a client of yours that shows Markdown must leave images out itself.
 - **Where they are kept.** In the `ingest_uploads` volume, so a [backup](#backing-up-and-restoring) has them. An export carries them, unencrypted in a package made without encryption; an import, a re-chunk, re-embed or re-index keeps them; deleting the collection deletes them.
-- **Damaged settings stop the answers.** If the saved file can't be used, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again.
+- **Damaged settings stop the answers.** If the saved file can't be used, or the API can't tell whether there is one, questions to that collection get `409 ANSWER_SETTINGS_INVALID` rather than an answer without its rules. Save the settings again. If that fails too, the API's log names the error, such as a permission on the `ingest_uploads` volume.
+
+### Exact references
+
+Some questions name a text by its standard reference: "What does Rivers 4:8 mean?", "Example Code § 12-301". A language model can misquote such a text, or make one up. With a **reference source**, code looks the reference up in a file you supply and puts its text, word for word and with the source's name, in front of the answer. No model writes or sees that text. It is off until you set it up, and no text comes with rag-docker.
+
+> **You are responsible for the right to use the text.** Many translations, codes and standards are copyrighted or licensed. Check that your license covers storing the text and showing it to the people who can ask. Everyone who may ask a collection can read its source's texts, one reference at a time, and any Developer can name any source in the folder for a collection they may use.
+
+1. **Write the file.** One JSON file per source, in `references/` next to `docker-compose.yml`, named with lower-case letters, digits, `_` and `-`, for example `references/rivers.json`:
+
+   ```json
+   {
+     "version": 1,
+     "label": "Example River Texts, 2026 edition",
+     "format": "chapter_verse",
+     "names": {"Rivers": ["Riv.", "Rv"], "1 Lakes": ["First Lakes"]},
+     "texts": {
+       "Rivers": {"4:8": "The water finds its own way down."},
+       "1 Lakes": {"1:1": "Still water keeps the sky."}
+     }
+   }
+   ```
+
+   | Field | What it holds |
+   |---|---|
+   | `version` | `1` |
+   | `label` | the source's name as replies show it; one line, at most 200 characters |
+   | `format` | `chapter_verse` (`4:8`) or `section` (`12-301`, `12-301(a)(1)`) |
+   | `names` | each full name with its other spellings (the list can be empty); at most 2000 names of 100 characters |
+   | `texts` | for each of those names, its numbers and their exact texts; a text has at most 20000 characters |
+
+   The file is at most 32 MiB of UTF-8, and a regular file, not a link. The API keeps the sources it used last in memory, up to 64 MiB of files; a source takes about 1.5 to 4 times its file's size there, the most for many short texts. An unknown field, or the same key twice, is refused. Leave out spellings that are everyday words ("Is", "Am"): they would match ordinary questions. Add the ones people do use, such as "42 E.C.".
+
+2. **Start with the overlay,** which mounts the folder into the API, read-only. Add the file to the ones you already use, every time you start the stack:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+   ```
+
+3. **Name the source in the collection's [answer settings](#rules-for-a-collections-answers):** `"reference_source": "rivers"`, the file's name without `.json`. A save replaces the whole set, so send the other settings too. A source that can't be used is refused with `409 REFERENCE_SOURCE_INVALID`, and the message says which field or entry is wrong.
+
+A changed file is used from the next question, without a restart. Replace it in one step (write a new file, then rename it), so that no question meets half a file.
+
+**What an answer looks like.** When every reference in the question is found:
+
+```
+Rivers 4:8 (source: Example River Texts, 2026 edition)
+The water finds its own way down.
+
+Answer from the documents:
+
+<the model's answer from the passages>
+```
+
+When one isn't found, or could mean more than one text, the reply says so and no model is asked. The texts that were found are still shown:
+
+```
+"Rivers 9:9" was not found in Example River Texts, 2026 edition.
+Please check the reference and ask again.
+```
+
+**What is recognized**, with any name or spelling in the file, in any case:
+
+| Format | Examples |
+|---|---|
+| `chapter_verse` | `Rivers 4:8`, `Riv. 4.8`, `Rivers 4 verse 8`, `chapter 4, verse 8 of Rivers`, ranges `4:8-10` and `4:8-5:2`, lists `4:8, 10 and 5:1` |
+| `section` | `Example Code 12-301`, `Example Code § 12-301(a)`, `section 12-301 of the Example Code`, ranges with `to` or `through`, lists |
+| both | `verse 4:8` or `§ 12-301` with no name, when the source has only one name |
+
+- **Only exact entries count.** `12-301(a)` isn't found when the file holds only `12-301`, and neither is a range with a verse missing inside it. A text missing at the end of a chapter, or a section missing inside a range of sections, can't be noticed: the file doesn't say it should be there.
+- **Another name is never taken for yours.** `2 Rivers 4:8` or `Upper Rivers 4:8` isn't `Rivers 4:8`. When in doubt the reply is "not found", so a question can be refused that a person would understand.
+- **Not looked up:** a whole chapter or book, a bare `4:8`, a time or score with no capitalized word right before it ("at 4:30", "won 3:1"), and "section 5 of our lease". The model answers those from the passages, as without a source. A time or ratio right after a capitalized word, as in "Room 4:30" or "Water 3:1", reads like a reference to a name the file doesn't have, and gets "not found".
+- **Limits.** One question can ask for 20 references, 50 texts and 20000 characters.
+- **The model's part is still the model's.** It is told which references are already shown and not to repeat them, but it can quote a text from the passages, and get it wrong. Only the part above "Answer from the documents:" is exact. API clients get that part alone in `reference_text`.
+- **Hosted Claude never gets the text.** With [hosted Claude](#hosted-claude-anthropic-api) turned on, a question whose references are all found is sent to Anthropic like any other, with the names of the references shown ("Rivers 4:8"), as your file spells them. The source's text and its `label` aren't sent. A reply that something wasn't found, or could mean more than one text, sends nothing.
+- **It comes before the collection's other rules.** Scope, set replies and hand-off topics are instructions to the model. A reference is looked up first, whatever they say.
+- **An unusable source stops the answers.** If the file is missing or damaged, every question to that collection gets `409 REFERENCE_SOURCE_INVALID`, never an answer without the lookup. The cause is in the API's log.
+- **Backups and packages.** `scripts/backup.sh` doesn't back up `references/`: keep your own copy. An export carries the source's name, never its text, so copy the file to the other machine and start it with the overlay there too. A version of rag-docker from before this feature ignores the setting.
 
 ## Health check
 
@@ -1190,7 +1481,7 @@ Run these commands in the `rag-docker` folder. Your collections, accounts and do
    git clone --branch main https://github.com/mikesilvers/rag-docker.git rag-docker
    ```
 
-4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/` and `exports/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
+4. Copy what you have of these from the old folder to the same place in the new one: `.env`, `docker-compose.override.yml`, and the files in `proxy/certs/`, `exports/` and `references/`. If you edited `docker-compose.yml`, don't copy it: put your changes in [`docker-compose.override.yml`](#local-settings).
 5. Continue at [step 2](#2-rebuild-and-restart), in the new folder.
 
 **Edited `docker-compose.yml` yourself?** Then `git switch` or `git pull` can stop with "Your local changes to the following files would be overwritten". See your changes with `git diff docker-compose.yml`, move them to [`docker-compose.override.yml`](#local-settings), then run `git restore docker-compose.yml`, which discards them from `docker-compose.yml`. Later updates then go through.
@@ -1201,7 +1492,7 @@ Coming from 1.1.0? Follow [Upgrading from 1.1.0 to 1.2.0](#upgrading-from-110-to
 
 Coming from 1.2.0? Read [Upgrading to 1.2.1](#upgrading-to-121-the-new-answering-model) first: the first start downloads a new answering model.
 
-Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks).
+Coming from 1.2.1 or later? Read the upgrade section of each release after yours first: [1.3.1](#upgrading-to-131-exports-are-encrypted-by-default), [1.4.0](#upgrading-to-140-new-settings-optional-native-ollama), [1.4.1](#upgrading-to-141-stricter-package-checks), [1.5.0](#upgrading-to-150-citation-dates-and-new-options).
 
 ### 1. Get the new code
 
@@ -1222,7 +1513,7 @@ git tag --sort=-v:refname | head -n 1
 git describe --tags
 ```
 
-When the last two print the same name, for example `v1.4.1`, you have the latest release.
+When the last two print the same name, for example `v1.5.0`, you have the latest release.
 
 **Testing new code (`develop`), for testing only**
 
@@ -1582,6 +1873,67 @@ The only change you may see is in reading packages (#1032, #1055, #1064):
   check out `v1.4.0` and rebuild as in [2. Rebuild and
   restart](#2-rebuild-and-restart).
 
+### Upgrading to 1.5.0: citation dates and new options
+
+Update from 1.4.1 with the usual steps in [Updating to a newer
+version](#updating-to-a-newer-version). Your data is kept. The rebuild
+(`--build`) installs the new Python packages and the API's longer keep-alive,
+with no step of its own (#1165, #1147).
+
+**Citation dates and links (#1108)**
+
+- **Existing collections get six new, empty properties.** The API adds them at
+  its first start. No chunk is rewritten or embedded again, and nothing is
+  needed from you. The API log names the collections it changed.
+- **Documents you already have.** Re-chunk a collection to give its PDF passages
+  their pages. To give a document its date and link, upload it again with a
+  `rag-metadata.json` ([2. Ingest documents](#2-ingest-documents)). The date it
+  was added needs only a new upload.
+- **Packages.** An export whose passages have a date of their own, a link, a
+  page or a time is `package_format` 2, which 1.4.1 and earlier refuse to
+  import. Other exports stay at 1, and this version imports both. The date a
+  document was added doesn't change the number: 1.4.1 imports such a package
+  without it.
+- **Going back to 1.4.1.** It can't reindex a collection that has the new
+  properties. For a collection with documents uploaded since the update, it also
+  can't re-embed from the stored text, or import a package it exported from it
+  itself; a re-chunk works, without the new properties. To be able to go back fully,
+  take a backup before updating.
+- **After going back and updating again.** A document you uploaded again
+  unchanged on 1.4.1 gets the link and dates of its earlier upload from a
+  re-chunk. Upload it again to correct them.
+
+**Other changes**
+
+- **A `rag-metadata.json` is no longer indexed.** It is read as the dates and
+  links of the documents beside it ([2. Ingest documents](#2-ingest-documents)),
+  whatever the case of its name. A wrong one refuses the whole upload
+  (`METADATA_INVALID`), and an upload with nothing else is refused
+  (`NO_SUPPORTED_FILES`). 1.4.1 indexed such a file as a JSON document: rename
+  one you mean as a document (#1108).
+- **New options, all off until you turn them on:** [Hosted
+  Claude](#hosted-claude-anthropic-api) (`docker-compose.anthropic.yml`; with
+  it, questions and passages are sent to Anthropic; #1165, #1183), [exact
+  references](#exact-references) (`docker-compose.references.yml`,
+  `./references/`; #1168, #1186) and [anonymous questions to one
+  collection](#anonymous-questions-one-collection)
+  (`docker-compose.anonymous-qa.yml`; #1181). Without their overlays nothing
+  changes.
+- **Answer settings for each collection** ([Rules for a collection's
+  answers](#rules-for-a-collections-answers)): a collection without them
+  answers as before (#1156, #1177).
+- **One new line in `docker-compose.yml`,** `RAG_ANONYMOUS_QA: "false"`
+  (#1181). If you edited the file, move your changes to
+  [`docker-compose.override.yml`](#local-settings) before `git pull`, as the
+  note above says.
+- **Changes you may see, with no step:** engineer-format answers no longer end
+  with a confidence label (#1177). Backup and restore ask Docker Compose for the
+  project name, so a `name:` in a compose file is respected, and `backup.sh
+  --restart` starts the stack again afterwards (#1137).
+- **Going back to 1.4.1,** besides the citation notes above: it ignores a
+  collection's answer settings, also a package's `answer_config.json`, and has
+  none of the new overlays, so start it without their `-f` options.
+
 ## GPU acceleration (optional)
 
 To use the GPU without containers, run Ollama natively: see
@@ -1602,13 +1954,17 @@ Requires the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud
 
 ## Configuration
 
-The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA` and `RAG_LAN_MODE` are set only by their overlays, and `AUTH_DIR` isn't set, so its default applies:
+The API's settings are environment variables. Most are set in the api service's `environment` in `docker-compose.yml`. The three LLM settings are set in the ollama service's `environment`, and the api reads them through the `llm-models` anchor (see below the table). `RAG_EXTERNAL_OLLAMA`, `RAG_LAN_MODE` and the five `ANONYMOUS_QA_*` limits are set only by their overlays (`RAG_ANONYMOUS_QA` is also set `false` in the base file), and `AUTH_DIR` isn't set, so its default applies:
 
 | Variable | Default | Description |
 |---|---|---|
 | `LLM_MODEL` | `llama3.1:8b` | Ollama model name for the LLM: the default for both `BUILD_LLM_MODEL` and `ANSWER_LLM_MODEL` |
 | `BUILD_LLM_MODEL` | empty | The LLM that prepares documents and writes gold standard pairs. Empty means `LLM_MODEL` |
 | `ANSWER_LLM_MODEL` | empty | The LLM that answers questions. Empty means `LLM_MODEL`. Export with `include_models` bundles this one, never the build model |
+| `ANSWER_LLM_PROVIDER` | `ollama` | Who answers questions: `ollama`, or `anthropic` for a hosted Claude model, which **sends each question, the passages retrieved for it (with their source file names, in the `engineer` format), the collection's answer instructions and the names of the exact references shown to Anthropic**. Anything else stops the API. See [Hosted Claude (Anthropic API)](#hosted-claude-anthropic-api) |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | The Claude model's ID. Used only with `anthropic` |
+| `ANTHROPIC_API_KEY_FILE` | empty | The file that holds the Anthropic API key. With `docker-compose.anthropic.yml`, its path on the host; in the api container, the mounted secret's. Used only with `anthropic`, which needs this or `ANTHROPIC_API_KEY`, not both |
+| `ANTHROPIC_API_KEY` | empty | The key itself, instead of a file. `docker inspect` shows it, so prefer the file |
 | `EMBED_MODEL` | `nomic-embed-text` | Ollama model name for embeddings |
 | `WEAVIATE_HOST` | `weaviate` | Weaviate hostname (internal) |
 | `WEAVIATE_PORT` | `8080` | Weaviate port (internal) |
@@ -1620,6 +1976,7 @@ The API's settings are environment variables. Most are set in the api service's 
 | `UPLOAD_DIR` | `/app/uploads` | Container path for uploads and session data |
 | `SOURCES_DIR` | `/app/sources` | Container path of the retained source documents, the `rag_sources` volume |
 | `EXPORTS_DIR` | `/app/exports` | Container path of export packages, the `./exports` bind mount |
+| `REFERENCES_DIR` | `/app/references` | Container path of the reference sources, the `./references` bind mount of `docker-compose.references.yml`. See [Exact references](#exact-references) |
 | `OLLAMA_MODELS_DIR` | `/ollama` | Container path of Ollama's model store, the `ollama_models` volume; used only when a package bundles models |
 | `RECOMMENDED_MEMORY_GB` | `12` | Memory recommendation reported by `/health/details`. Raise it if you allocate more to Docker; no rebuild needed |
 | `MAX_ZIP_EXPANDED_BYTES` | `2147483648` (2 GiB) | The most one upload's ZIPs may expand to in all, gzipped members' output included. Over it the upload is refused with `ARCHIVE_TOO_LARGE` |
@@ -1629,6 +1986,12 @@ The API's settings are environment variables. Most are set in the api service's 
 | `MAX_PACKAGE_MEMBERS` | `100000` | The most entries an imported package may hold, folders included. Over it the import fails with `PACKAGE_TOO_MANY_MEMBERS`. At least 1 |
 | `AUTH_COOKIE_SECURE` | `false` | Marks the session cookie `Secure`. Exactly `true` or `false`; anything else stops the API. Leave it `false` for the loopback HTTP profile, where a Secure cookie would never be sent back. `docker-compose.lan.yml` sets it `true` for LAN mode's TLS (#26) |
 | `RAG_QUERY_ONLY` | `false` | Query-only mode (#670), set `true` by `docker-compose.query-only.yml`. Exactly `true` or `false`; anything else stops the API. When `true` the API refuses every route that creates, changes or deletes a collection or its data with `403 QUERY_ONLY`. See [Query-only mode](#query-only-mode) |
+| `RAG_ANONYMOUS_QA` | `false` | Anonymous questions to one collection (#1109), set `true` by `docker-compose.anonymous-qa.yml`. Exactly `true` or `false`; anything else stops the API. When `true` an AI Engineer may open one collection to questions without an account. See [Anonymous questions (one collection)](#anonymous-questions-one-collection) |
+| `ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE` | `5` | Anonymous questions from one client address in any 60 seconds, 1 to 1000. Set by the overlay |
+| `ANONYMOUS_QA_PER_MINUTE` | `20` | Anonymous questions from all addresses in any 60 seconds, 1 to 10000. Set by the overlay |
+| `ANONYMOUS_QA_PER_DAY` | `500` | Anonymous questions per UTC day, 0 to 1000000; `0` is no daily cap, refused with `ANSWER_LLM_PROVIDER=anthropic`. Set by the overlay |
+| `ANONYMOUS_QA_MAX_RUNNING` | `2` | Anonymous questions answered at once, 1 to 32. Set by the overlay |
+| `ANONYMOUS_QA_MAX_QUESTION_CHARS` | `1000` | Characters in an anonymous question, 1 to 4000. Set by the overlay |
 | `RAG_LAN_MODE` | `false` | LAN mode (#26), set `true` only by `docker-compose.lan.yml`. Exactly `true` or `false`; anything else stops the API. When `true` the API refuses to start unless `AUTH_COOKIE_SECURE` is `true` and an enabled AI Engineer exists. See [Sharing with your office](#sharing-with-your-office) |
 | `AUTH_DIR` | `/app/auth_data` | Container path of the accounts store, the `auth_data` volume |
 | `EXPORT_RETENTION_HOURS` | `24` | How long a package this instance exported stays in `./exports/` when nobody downloads it, counted from the export's finish; whole hours, 1-720, anything else stops the API. A full download deletes it at once. Packages copied in to be imported are never expired. See [Downloading a package](#downloading-a-package-and-when-packages-are-deleted) |
@@ -1688,6 +2051,7 @@ To delete all volumes and start fresh, see [Deleting all data](#deleting-all-dat
 - Your own certificate and key in `proxy/certs/`, if you put them there.
 - Your edits to `docker-compose.yml`, or your `docker-compose.override.yml`.
 - `./exports/`, if you want to keep the export packages in it.
+- `./references/`, your [reference sources](#exact-references), if you use them.
 
 ### Making a backup
 
@@ -1817,10 +2181,13 @@ rag-docker/
 │   ├── ollama-relay.conf.template # External-Ollama mode's relay to the host's Ollama (#966)
 │   └── certs/            # Your own LAN mode certificate, if any (ignored by git)
 ├── exports/              # Export packages land here (bind mount)
+├── references/           # Your reference sources (bind mount with the references overlay)
 ├── docker-compose.yml
 ├── docker-compose.lan.yml # LAN mode, opt-in (#26)
 ├── docker-compose.query-only.yml # Query-only mode, opt-in (#670)
 ├── docker-compose.external-ollama.yml # External (native) Ollama, opt-in (#673)
+├── docker-compose.anthropic.yml # Hosted Claude as the answer model, opt-in (#1105)
+├── docker-compose.references.yml # Exact references, opt-in (#1107)
 └── docker-compose.telemetry.yml # Optional telemetry Collector, opt-in (#285)
 ```
 
@@ -2064,8 +2431,14 @@ The package's retrieval, chunking and answer settings are checked at the same po
 settings the API wouldn't save fail the import with `PACKAGE_CORRUPT`, naming
 `retrieval_config.json`, `ingest_config.json` or `answer_config.json`. A rag-docker
 version from before answer settings imports such a package and ignores them, so
-the collection answers there without its rules. Chunk sizes saved before the
+the collection answers there without its rules. A [reference source](#exact-references)
+the settings name isn't in the package and isn't checked: questions are refused until
+its file is on the target too. Chunk sizes saved before the
 current 50-6000 bounds are still imported as they are.
+
+Answer settings change every answer of the imported collection. When a package
+brings some, the finished import's notes say so, without their text; read them
+with `GET /api/answer/config/<collection>`, above all in a package from someone else.
 
 ### Carrying the models too
 
@@ -2246,7 +2619,7 @@ The zip holds exactly the files git tracks in the current commit (`HEAD`), built
 with `git archive`. Untracked and ignored files never go in (`.env` files,
 `node_modules/`, offline tars, previous archives, `dev-docs/`, the untracked
 parts of `.claude/` such as local settings and worktrees, the contents of
-`ingest-inbox/` and `exports/`), and neither do uncommitted changes, so commit
+`ingest-inbox/`, `exports/` and `references/`), and neither do uncommitted changes, so commit
 first. The project skills tracked under `.claude/skills/` do go in. Run it in a
 git checkout of the project, with `bash package.sh`, not `./package.sh`, so it
 does not depend on its own executable bit.
@@ -2500,7 +2873,7 @@ secret.
 | `RAG_OTEL_HEADERS_FILE` | Optional mounted UTF-8 JSON regular file containing `Authorization` and/or `X-Api-Key`; max 8 KiB, max 2 KiB per value |
 | `RAG_OTEL_CA_FILE` | Optional mounted PEM CA bundle (a regular file) for an HTTPS endpoint; max 1 MiB; replaces the bundled roots |
 | `RAG_OTEL_SERVICE_NAME` | `rag-api` |
-| `RAG_OTEL_SERVICE_VERSION` | `1.4.1` |
+| `RAG_OTEL_SERVICE_VERSION` | `1.5.0` |
 | `RAG_OTEL_ENVIRONMENT` | `development` |
 | `RAG_OTEL_TRACES`, `RAG_OTEL_LOGS`, `RAG_OTEL_METRICS` | Each `true`; exact booleans |
 | `RAG_OTEL_SAMPLE_RATIO` | `1.0`; finite 0–1, root-independent ratio sampling |

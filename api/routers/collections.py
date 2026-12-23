@@ -20,7 +20,7 @@ from models.schemas import (
     CollectionsResponse,
     CreateCollectionRequest,
 )
-from services import answer_config, audit, collection_writes
+from services import anonymous_qa, answer_config, audit, collection_writes
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
 from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
@@ -349,6 +349,17 @@ async def set_collection_access(name: CollectionName, body: CollectionAccessRequ
     audit.note(restricted_before=before.restricted, restricted_after=after.restricted,
                added={"users": added_users, "service_principals": added_svc, "groups": added_groups},
                removed={"users": removed_users, "service_principals": removed_svc, "groups": removed_groups})
+    if after.restricted:
+        # Only some accounts may use it now: it is no longer open to anonymous
+        # questions (#1109). A failure here still leaves it closed, since
+        # every anonymous question checks the access again.
+        try:
+            closed = await asyncio.to_thread(anonymous_qa.forget, name)
+        except OSError:
+            _log.exception("Could not close anonymous questions on restricted collection %r", name)
+            closed = False
+        if closed:
+            audit.note(anonymous_qa_closed=True)
     actor = getattr(access.principal_of(request), "username", "?")
     _log.warning("Admin %r set the access of collection %r: %s, %d people, %d service principals and %d groups "
                  "granted", actor, name, "restricted" if after.restricted else "open", len(after.users),

@@ -5,12 +5,14 @@ One file per collection, beside ingest_configs and retrieval_configs. Unlike
 theirs, a saved file that can't be used is never read as "nothing saved": the
 collection would then answer without the rules its owner gave it. load() raises
 InvalidAnswerSettings, and the callers refuse the question, the export or the
-re-index until the settings are saved again.
+re-index until the settings are saved again. A file that can't even be looked up
+is treated the same way: only "no such file" means nothing is saved (#1158).
 
 The settings are text their owner wrote, so no log line and no error repeats it.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -35,13 +37,15 @@ DEFAULTS = {
     "handoff_topics": [],
     "handoff_reply": None,
     "temperature": None,
+    "reference_source": None,
 }
 
 _FOLDER = "answer_configs"
 
 
 class InvalidAnswerSettings(Exception):
-    """A collection's saved answer settings exist but can't be used.
+    """A collection's saved answer settings exist but can't be used, or can't be
+    looked up.
 
     `problems` names the fields at fault, never their text.
     """
@@ -109,14 +113,14 @@ def _read(path: Path, collection: str) -> dict:
 def load(collection: str) -> dict | None:
     """The saved settings, or None when the collection has none.
 
-    Raises InvalidAnswerSettings when a file is there but can't be used.
+    Raises InvalidAnswerSettings when a file is there but can't be used, or when
+    it can't be told whether one is there.
     """
     collection = canonical(collection)
-    path = _path(collection)
-    if not os.path.lexists(path):
+    if not exists(collection):
         return None
     try:
-        return _read(path, collection)
+        return _read(_path(collection), collection)
     except ValueError as exc:
         problems = problems_of(exc)
     log.warning("Invalid answer settings for %r: %s", collection, problems)
@@ -138,10 +142,11 @@ def save(config: dict) -> None:
 
 
 def delete(collection: str) -> None:
-    """Remove the collection's settings, if any. An error removing them is raised."""
-    path = _path(collection)
-    if not os.path.lexists(path):
+    """Remove the collection's settings, if any. An error removing them is raised,
+    and InvalidAnswerSettings when it can't be told whether there are any."""
+    if not exists(collection):
         return
+    path = _path(collection)
     path.unlink(missing_ok=True)
     try:
         _sync_folder(path.parent)
@@ -150,5 +155,20 @@ def delete(collection: str) -> None:
 
 
 def exists(collection: str) -> bool:
-    """Whether a settings file is there, usable or not."""
-    return os.path.lexists(_path(collection))
+    """Whether a settings file is there, usable or not.
+
+    Raises InvalidAnswerSettings when the lookup fails: os.path.lexists would
+    call that "not there", and the collection would answer without its rules (#1158).
+    """
+    collection = canonical(collection)
+    try:
+        os.lstat(_path(collection))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return False    # no file of this name can exist, so none was saved
+        problems = f"the settings file can't be looked up ({type(exc).__name__})"
+        log.warning("Invalid answer settings for %r: %s", collection, problems)
+        raise InvalidAnswerSettings(collection, problems) from exc
+    return True

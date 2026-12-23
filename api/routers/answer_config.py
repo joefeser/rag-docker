@@ -10,8 +10,8 @@ import asyncio
 from fastapi import APIRouter, Request
 
 from models.schemas import AnswerConfigResponse, CollectionName, SaveAnswerConfigBody
-from services import answer_config, audit
-from utils import answer_settings_invalid, usable_collection
+from services import answer_config, audit, reference_source
+from utils import answer_settings_invalid, reference_source_invalid, usable_collection
 
 router = APIRouter(prefix="/answer")
 
@@ -35,6 +35,12 @@ async def save_answer_config(body: SaveAnswerConfigBody, request: Request = None
     refusal = await usable_collection(request, body.collection, "No settings were saved")
     if refusal is not None:
         return refusal
+    if body.reference_source:
+        # Checked now, so a mistake shows here and not at the next question (#1107).
+        try:
+            await asyncio.to_thread(reference_source.load, body.reference_source)
+        except reference_source.InvalidReferenceSource as exc:
+            return reference_source_invalid(body.collection, f"{exc} No settings were saved.")
     cfg = body.model_dump()
     await asyncio.to_thread(answer_config.save, cfg)
     return AnswerConfigResponse(is_default=False, **cfg)

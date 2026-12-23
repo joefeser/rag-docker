@@ -20,7 +20,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -38,7 +38,8 @@ from main import app
 from models.schemas import SaveAnswerConfigBody
 from routers import collections as collections_router
 from services import answer_config, audit, batch_write, collection_recovery, collection_writes
-from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, settings_store, tuning
+from services import exporter, importer, metrics, ollama_client, packager, rag_pipeline, reference_source
+from services import anonymous_qa, settings_store, tuning
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
@@ -51,9 +52,10 @@ FULL = {
     "handoff_topics": ["billing", "complaints"],
     "handoff_reply": "Please write to the office.",
     "temperature": 0.1,
+    "reference_source": "notes",
 }
 EMPTY = {"rules": None, "scope": None, "out_of_scope_reply": None, "no_answer_reply": None,
-         "handoff_topics": [], "handoff_reply": None, "temperature": None}
+         "handoff_topics": [], "handoff_reply": None, "temperature": None, "reference_source": None}
 QUESTION = "When are you open?"
 BASES = {"end_user": rag_pipeline.SYNTHESIS_END_USER_SYSTEM,
          "engineer": rag_pipeline.SYNTHESIS_ENGINEER_SYSTEM}
@@ -92,6 +94,12 @@ class AnswerCase(unittest.TestCase):
             folder = self.root / key
             folder.mkdir()
             self.mock(settings, key, str(folder))
+        # FULL's reference source (#1107): a save checks it, and QUESTION names no reference in it.
+        self.mock(settings, "references_dir", str(self.root / "references"))
+        (self.root / "references").mkdir()
+        (self.root / "references" / "notes.json").write_text(json.dumps({
+            "version": 1, "label": "Notes", "format": "section", "names": {"Notes": []},
+            "texts": {"Notes": {"1": "n"}}}))
         self.cols = fakes.Collections()
         for name in ("Corpus", "Other"):
             self.cols.create(name)
@@ -127,6 +135,18 @@ class AnswerCase(unittest.TestCase):
 
     def path(self, name):
         return Path(settings.upload_dir) / "answer_configs" / f"{name}.json"
+
+    @contextmanager
+    def failed_lookup(self, name):
+        """The settings file of `name` can't be looked up, as on a disk or permission error."""
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if os.fspath(path) == str(self.path(name)):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        with patch.object(os, "lstat", lstat):
+            yield
 
     def ask(self, collection="Corpus", response_format="end_user"):
         """The (reformulation, answer) request bodies of one question."""
@@ -183,6 +203,31 @@ class StorageTests(AnswerCase):
         answer_config.remove_interrupted_saves()
         self.ask()
         self.assertFalse(self.path("Corpus").parent.exists())
+
+    def test_a_failed_lookup_is_never_nothing_saved(self):
+        saved, told = self.put("Corpus", rules=MARK), []
+        for function in (answer_config.load, answer_config.resolve, answer_config.exists, answer_config.delete):
+            with self.subTest(function=function.__name__), self.failed_lookup("Corpus"), \
+                    self.assertLogs("services.answer_config", "WARNING") as logs, \
+                    self.assertRaises(answer_config.InvalidAnswerSettings) as error:
+                function("corpus")
+            told.append((error, logs))
+        for error, logs in told:
+            self.assertEqual(error.exception.collection, "Corpus")
+            for text in (str(error.exception), "".join(logs.output)):
+                self.assertIn("PermissionError", text)
+                self.assertNotIn("Zebra", text)
+                self.assertNotIn(str(self.root), text)
+        self.assertEqual(answer_config.load("Corpus"), saved)
+
+    def test_a_name_too_long_for_a_file_has_nothing_saved(self):
+        # 251 characters and ".json" pass the 255 a file name may have, so nothing
+        # can be saved for it, and its questions must still be answered.
+        name = "L" * 251
+        self.put("Other", rules="other")
+        self.assertIsNone(answer_config.load(name))
+        self.assertFalse(answer_config.exists(name))
+        answer_config.delete(name)
 
 
 class ValidationTests(unittest.TestCase):
@@ -285,6 +330,19 @@ class PromptTests(AnswerCase):
         self.put("Corpus", scope="S1")
         self.assertIn("Say that the question is outside what you can answer.",
                       self.ask()[1]["messages"][0]["content"])
+
+    def test_the_engineer_prompt_asks_for_no_confidence_label(self):
+        # #1132: the model made the label up from nothing but the prompt.
+        for fields in ({}, FULL):
+            with self.subTest(fields=fields):
+                self.put("Corpus", **fields)
+                system = self.ask(response_format="engineer")[1]["messages"][0]["content"]
+                self.assertNotIn("confidence", system.lower())
+                self.assertNotIn("high/medium/low", system)
+                self.assertTrue(system.startswith(
+                    "You are a precise technical assistant. Answer the user's question using only the provided "
+                    "context. Include relevant technical details. If the context is insufficient, state this "
+                    "explicitly."), system)
 
     def test_the_query_span_is_still_run_querys(self):
         # _answer_system sits beside run_query: the trace must stay on the query.
@@ -472,6 +530,22 @@ class DamagedFileTests(RouteCase):
         self.assertIn("PermissionError", "".join(logs.output))
         self.assertEqual(self.question().status_code, 200)
 
+    def test_a_file_that_cant_be_looked_up_is_not_nothing_saved(self):
+        self.put("Corpus", rules=MARK)
+        Ollama.bodies = []
+        with self.failed_lookup("Corpus"):
+            with self.assertLogs("services.answer_config", "WARNING") as logs:
+                asked, read = self.question(), self.call("GET", "/answer/config/Corpus")
+            for answer in (asked, read):
+                self.code(answer, 409, "ANSWER_SETTINGS_INVALID")
+                self.assertNotIn("Zebra", answer.text)
+            self.assertEqual(Ollama.bodies, [])
+            self.assertEqual(self.question(collection="Other").status_code, 200)
+        self.assertIn("PermissionError", "".join(logs.output))
+        self.assertNotIn("Zebra", "".join(logs.output))
+        self.assertEqual(self.question().status_code, 200)
+        self.assertIn(MARK, Ollama.bodies[-1]["messages"][0]["content"])
+
     def test_a_link_or_folder_is_refused_not_followed(self):
         self.path("Corpus").parent.mkdir()
         outside = self.root / "outside.json"
@@ -510,6 +584,28 @@ class DeleteAndCreateTests(RouteCase):
         self.put("Fresh", rules="old")
         with patch.object(answer_config, "delete", side_effect=OSError("read-only")), \
                 patch.object(collections_router, "_log"):
+            self.code(self.call("POST", "/collections", json={"name": "Fresh"}), 500, "CREATE_FAILED")
+        self.assertFalse(self.cols.exists("Fresh"))
+        self.assertFalse(store.collection_access("Fresh").restricted)
+
+    def test_a_failed_lookup_doesnt_stop_a_delete_half_way(self):
+        self.put("Corpus", rules="old")
+        source = Path(settings.sources_dir) / "Corpus" / "doc.txt"
+        source.parent.mkdir()
+        source.write_text("kept original")
+        retrieval = Path(settings.upload_dir) / "retrieval_configs" / "Corpus.json"
+        retrieval.parent.mkdir(exist_ok=True)
+        retrieval.write_text("{}")
+        with self.failed_lookup("Corpus"), patch.object(wc, "log") as log:
+            self.assertEqual(self.call("DELETE", "/collections/Corpus?confirm=true", "eng").status_code, 200)
+        log.exception.assert_called_once()
+        self.assertFalse(self.cols.exists("Corpus"))
+        self.assertFalse(source.exists())
+        self.assertFalse(retrieval.exists())
+
+    def test_a_leftover_that_cant_be_looked_up_stops_the_create(self):
+        self.put("Fresh", rules="old")
+        with self.failed_lookup("Fresh"), patch.object(collections_router, "_log"):
             self.code(self.call("POST", "/collections", json={"name": "Fresh"}), 500, "CREATE_FAILED")
         self.assertFalse(self.cols.exists("Fresh"))
         self.assertFalse(store.collection_access("Fresh").restricted)
@@ -598,6 +694,16 @@ class ImportTests(AnswerCase):
         self.assertEqual(seen, {"Fresh": FULL["rules"]})
         self.assertEqual(answer_config.load("Fresh"), {"collection": "Fresh", **FULL})
 
+    def test_a_reference_source_is_taken_over_without_a_check(self):
+        # Its file is the other host's. Until it is here too, a question is refused (#1107).
+        self.assertEqual(self.run_import(self.package({"reference_source": "elsewhere"}, "Fresh"))["status"],
+                         "completed")
+        self.assertEqual(answer_config.load("Fresh")["reference_source"], "elsewhere")
+        Ollama.bodies = []
+        with self.assertRaisesRegex(reference_source.InvalidReferenceSource, "there is no elsewhere.json"):
+            asyncio.run(self.query("Fresh"))
+        self.assertEqual(Ollama.bodies, [])
+
     def test_a_leftover_set_is_gone_before_the_first_chunk(self):
         self.put("Fresh", rules="old")
         seen = self.at_first_chunk()
@@ -636,6 +742,12 @@ class ImportTests(AnswerCase):
                 left = [p.name for p in self.path("Corpus").parent.iterdir()]
                 self.assertEqual(left, ["Corpus.json"] if rules else [])
 
+    def test_replace_closes_anonymous_questions_to_the_target(self):
+        anonymous_qa.save_settings("Corpus", False)
+        job = self.run_import(self.package(), "replace")
+        self.assertEqual(job["status"], "completed", job.get("error"))
+        self.assertFalse(anonymous_qa.settings_path().exists())
+
     def test_a_failed_replace_keeps_the_packages_set_on_the_recovery_copy(self):
         self.put("Corpus", rules="own")
         self.cols.create_failure = True
@@ -661,6 +773,28 @@ class ImportTests(AnswerCase):
             self.assertEqual(self.run_import(self.package({"rules": "package"}, "Fresh"))["status"], "failed")
         self.assertFalse(self.cols.exists("Fresh"))
         self.assertFalse(answer_config.exists("Fresh"))
+
+    def test_a_failed_cleanup_lookup_keeps_the_builds_own_error(self):
+        with patch.object(importer, "_insert_chunks", side_effect=RuntimeError("weaviate is gone")), \
+                self.failed_lookup("Fresh"):
+            job = self.run_import(self.package({"rules": "package"}, "Fresh"))
+        self.assertEqual((job["status"], job["error"]), ("failed", "RuntimeError: weaviate is gone"))
+        self.assertFalse(self.cols.exists("Fresh"))
+
+    def test_the_job_says_that_the_package_brought_settings_without_their_text(self):
+        marked = {"rules": MARK, "scope": MARK, "no_answer_reply": MARK}
+        for name, conflict in (("Fresh", "abort"), ("Corpus", "rename"), ("Corpus", "replace")):
+            with self.subTest(conflict=conflict):
+                job = self.run_import(self.package(marked, name), conflict)
+                self.assertEqual(job["status"], "completed", job.get("error"))
+                told = [note for note in job["notes"] if "answer settings" in note]
+                self.assertEqual(len(told), 1, job["notes"])
+                self.assertIn(f"'{job['collection']}'", told[0])
+                self.assertIn(f"/api/answer/config/{job['collection']}", told[0])
+                self.assertNotIn("Zebra", json.dumps(job))
+        job = self.run_import(self.package(), "replace")
+        self.assertEqual(job["status"], "completed", job.get("error"))
+        self.assertFalse([note for note in job["notes"] if "answer settings" in note])
 
     def test_a_set_that_cant_be_saved_fails_the_build_before_any_chunk(self):
         seen = self.at_first_chunk()
@@ -727,6 +861,23 @@ class RebuildTests(AnswerCase):
         collection_recovery.discard(record, self.weaviate)
         self.assertFalse(answer_config.exists(copy))
         self.assertEqual(answer_config.load("Corpus")["rules"], "second")
+
+    def test_a_copy_whose_settings_cant_be_looked_up_is_kept_for_the_next_sweep(self):
+        # #1158: delete() raises on a failed lookup, so a cleanup stops before its
+        # ownership record goes, and a later sweep finishes it.
+        self.put("Corpus", rules="own")
+        record = collection_recovery.begin("Corpus", "tune", self.weaviate)
+        copy = record["staging"]
+        self.cols.create(copy)
+        with self.failed_lookup(copy), self.assertLogs("services.answer_config", "WARNING"):
+            with self.assertRaises(answer_config.InvalidAnswerSettings):
+                collection_recovery.discard(record, self.weaviate)
+        self.assertTrue(answer_config.exists(copy))
+        self.assertEqual(len(list(collection_recovery._root().glob("*.json"))), 1)
+        self.assertEqual(collection_recovery.sweep(self.weaviate), [copy])
+        self.assertFalse(answer_config.exists(copy))
+        self.assertFalse(list(collection_recovery._root().glob("*.json")))
+        self.assertEqual(answer_config.load("Corpus")["rules"], "own")
 
     def test_a_failed_rebuild_keeps_the_set_on_both(self):
         saved = self.put("Corpus", rules="own")

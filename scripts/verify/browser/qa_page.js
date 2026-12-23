@@ -2,7 +2,7 @@
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
 // after a newer query. The page also says when the account can use no collection
-// (#1128). Non-ASCII UI text is written as \u escapes.
+// (#1128), and loads no image from an answer (#1158). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -216,6 +216,29 @@ function qaCases() {
     const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
     assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
   });
+  // T12: the exact text for references is never read as Markdown or HTML, the model's part is (#1107).
+  add('The exact text for references is shown as written, and the latency only when a model answered', async (s, held) => {
+    const exact = 'Rivers 4:8 (Invented edition):\n# The *first* line\n  <b>and</b> the [second](http://x.invalid) _line_';
+    const exactShown = () => s.page.evaluate(() => {
+      const block = document.querySelector('[data-testid=reference-text]');
+      return block && { text: block.innerText, elements: block.children.length };
+    });
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'What does Rivers 4:8 say?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply(exact + '\n\nAnswer from the documents:\n\nIt is *about* water.', { reference_text: exact })), 'What does Rivers 4:8 say?');
+    assert.deepEqual(await exactShown(), { text: exact, elements: 0 }, 'the exact text was changed');
+    let got = await shown(s.page);
+    assert.deepEqual([got.answer.replace(/\s+/g, ' '), got.latency, got.sources], ['Answer from the documents: It is about water.', true, true]);
+    const missing = '"Rivers 9:9" was not found in Invented edition.';
+    await ask(s.page, 'What does Rivers 9:9 say?');
+    await untilQueries(s, 2);
+    await release(s, held[1], json(200, reply(missing, { reference_text: missing, citations: [], retrieval_latency_ms: 0, llm_latency_ms: 0, chunks_retrieved: 0 })), 'What does Rivers 9:9 say?');
+    assert.deepEqual(await exactShown(), { text: missing, elements: 0 });
+    got = await shown(s.page);
+    assert.deepEqual([got.answer, got.latency, got.sources], [null, false, false], 'a reply no model wrote shows a latency, Sources or Markdown part');
+  });
   return cases;
 }
 
@@ -258,10 +281,38 @@ function noCollectionsCases() {
   return cases;
 }
 
+// An answer loads no image: the address of one could carry the question to
+// another site (#1158).
+function imageCases() {
+  const held = [];
+  const question = 'What is the secret plan?';
+  return [{
+    name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
+    open: qaOpen(held),
+    run: async s => {
+      const asked = [];
+      s.page.on('request', r => asked.push(r.url()));
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const image = `![the plan](https://images.invalid/p.png?q=${encodeURIComponent(question)})`;
+      await release(s, held[0], json(200, reply(`Text **before**.\n\n${image}\n\n![](https://images.invalid/none.png)\n\nText after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        images: document.querySelectorAll('.prose img').length,
+        bold: document.querySelector('.prose strong')?.textContent,
+        text: document.querySelector('.prose').innerText.split(/\n+/).map(t => t.trim()).filter(Boolean),
+      }));
+      assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
+      assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
+    },
+  }];
+}
+
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
 }
 
 module.exports = { runQaPageTests };

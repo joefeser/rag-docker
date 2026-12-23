@@ -57,6 +57,11 @@ async def lifespan(app: FastAPI):
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted answer settings writes failed")
         try:
+            from services import anonymous_qa
+            await asyncio.to_thread(anonymous_qa.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted anonymous Q&A settings writes failed")
+        try:
             from services import sources
             await asyncio.to_thread(sources.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
@@ -126,6 +131,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention
@@ -142,6 +156,13 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        if settings.hosted_answers:
+            # A warning, so the default log level shows it (#1105).
+            log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
+                        "retrieved for it (with their source file names, in the engineer format), the "
+                        "collection's answer instructions and the names of the exact references shown "
+                        "leave this host.",
+                        settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
         from services import ollama_startup
@@ -227,6 +248,7 @@ app.add_middleware(AuditMiddleware)
 app.add_middleware(RequestTracing)
 
 from routers import answer_config as answer_config_router
+from routers import anonymous_qa as anonymous_qa_router
 from routers import audit as audit_router
 from routers import auth as auth_router, help as help_router, health, collections, ingest, prepare, query, goldstandard, metrics, retrieval_config, transfer, tuning
 
@@ -241,6 +263,7 @@ app.include_router(goldstandard.router)
 app.include_router(metrics.router)
 app.include_router(retrieval_config.router)
 app.include_router(answer_config_router.router)
+app.include_router(anonymous_qa_router.router)
 app.include_router(transfer.router)
 app.include_router(tuning.router)
 app.include_router(audit_router.router)

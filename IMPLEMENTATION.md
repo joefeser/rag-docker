@@ -211,6 +211,9 @@ services:
       # loaded with `python -m loader` and can't change them. Exactly true or
       # false; the overlay docker-compose.query-only.yml sets it true.
       RAG_QUERY_ONLY: "false"
+      # Anonymous questions to one collection (#1109). Exactly true or false;
+      # the overlay docker-compose.anonymous-qa.yml sets it true, with its limits.
+      RAG_ANONYMOUS_QA: "false"
       # The audit log (#29), in the ingest_uploads volume under audit/ and read
       # on the AI Engineer's Audit page. Whether a query's question text is
       # recorded: exactly true or false, off by default. audit.jsonl is rotated
@@ -423,6 +426,53 @@ services:
       RAG_QUERY_ONLY: "true"
 ```
 
+### docker-compose.anonymous-qa.yml
+
+```yaml
+# Anonymous questions to one collection (#1109): people on the office network
+# ask questions of one collection without signing in. Opt-in, and only together
+# with the base file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.anonymous-qa.yml up -d
+#
+# and with any other overlay (LAN mode's docker-compose.lan.yml, query-only
+# mode's docker-compose.query-only.yml) before it:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.anonymous-qa.yml up -d
+#
+# OFFICE NETWORK ONLY: don't expose this instance to the internet. Anyone who
+# can reach it can ask about everything in the open collection.
+#
+# This file only allows it. Nothing is open until an AI Engineer, signed in
+# with a browser (for example through /docs), opens one collection that every
+# account may use:
+#
+#   PUT /api/anonymous-qa/settings  {"collection": "<name>", "confirm_public": true}
+#
+# and {"collection": null} closes it again. Questions then go to
+# POST /api/anonymous-qa/query  {"question": "..."}.
+#
+# The limits, each adjustable from the environment or .env:
+#   ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE  questions from one client address in any 60 seconds (1-1000)
+#   ANONYMOUS_QA_PER_MINUTE              questions from all addresses in any 60 seconds (1-10000)
+#   ANONYMOUS_QA_PER_DAY                 questions per UTC day; 0 means no daily cap (0-1000000)
+#   ANONYMOUS_QA_MAX_RUNNING             anonymous questions answered at once (1-32)
+#   ANONYMOUS_QA_MAX_QUESTION_CHARS      characters in a question (1-4000)
+#
+# Cost: with ANSWER_LLM_PROVIDER=anthropic every question is billed to the
+# instance's Anthropic account, so the API refuses to start with
+# ANONYMOUS_QA_PER_DAY=0. See README "Anonymous questions (one collection)".
+services:
+  api:
+    environment:
+      RAG_ANONYMOUS_QA: "true"
+      ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE: "${ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE:-5}"
+      ANONYMOUS_QA_PER_MINUTE: "${ANONYMOUS_QA_PER_MINUTE:-20}"
+      ANONYMOUS_QA_PER_DAY: "${ANONYMOUS_QA_PER_DAY:-500}"
+      ANONYMOUS_QA_MAX_RUNNING: "${ANONYMOUS_QA_MAX_RUNNING:-2}"
+      ANONYMOUS_QA_MAX_QUESTION_CHARS: "${ANONYMOUS_QA_MAX_QUESTION_CHARS:-1000}"
+```
+
 ### docker-compose.external-ollama.yml
 
 ```yaml
@@ -495,6 +545,71 @@ services:
       - rag_sources:/app/sources
       - rag_preparation:/app/preparation
       - ./exports:/app/exports
+```
+
+### docker-compose.anthropic.yml
+
+```yaml
+# Hosted answer model (#1105): questions are answered by Claude through the
+# Anthropic API instead of the local answer model. Opt-in, and only together
+# with the base file:
+#
+#   ANTHROPIC_API_KEY_FILE=~/.config/rag-docker/anthropic_api_key \
+#     docker compose -f docker-compose.yml -f docker-compose.anthropic.yml up -d
+#
+# and after any of the other mode files, when you use one of them too.
+#
+# DATA LEAVES THIS HOST: each question, the passages retrieved for it (with their
+# file names, in the engineer format), the collection's answer instructions (its
+# saved rules, scope, set replies and hand-off topics) and the names of the exact
+# references shown above the answer ("Rivers 4:8") are sent to Anthropic, and
+# Anthropic bills your account for them. A saved temperature and the references'
+# text aren't sent.
+# Embeddings, retrieval, document preparation and gold standard pairs stay on
+# this host.
+#
+# What this changes: only the api service. It gets the provider, the model and
+# the key file, mounted as a Compose secret at /run/secrets/anthropic_api_key.
+# On the host, in the shell or in .env:
+# - ANTHROPIC_API_KEY_FILE: the path of a file that holds only the key. Keep it
+#   outside this folder, readable only by you (chmod 600);
+# - ANTHROPIC_MODEL: a Claude model ID. Default: claude-opus-5-5.
+# The key is read when the API starts: after changing it, add --force-recreate api.
+#
+# See README "Hosted Claude (Anthropic API)".
+services:
+  api:
+    environment:
+      ANSWER_LLM_PROVIDER: anthropic
+      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+    secrets:
+      - anthropic_api_key
+secrets:
+  anthropic_api_key:
+    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"
+```
+
+### docker-compose.references.yml
+
+```yaml
+# Reference sources (#1107): the folder of text files from which the API shows a
+# text asked for by its reference ("Rivers 4:8", "Example Code § 12-301"), word
+# for word. Opt-in, and only together with the base file (and any other overlay
+# you use, in the same command):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.references.yml up -d
+#
+# What this changes: ./references is mounted into the API, read-only. Nothing is
+# looked up until a collection names a source in its answer settings. No text
+# comes with rag-docker: you supply the files, and you are responsible for the
+# right to use and show them.
+#
+# See README "Exact references".
+services:
+  api:
+    volumes:
+      - ./references:/app/references:ro
 ```
 
 ### docker-compose.lan.verify.yml
@@ -850,6 +965,23 @@ location @login_rate_limited {
     return 429 '{"error":{"code":"LOGIN_RATE_LIMITED","message":"Too many login attempts. Wait a minute and try again.","detail":null}}';
 }
 
+# Anonymous questions to one collection (#1109): a public route, answered only
+# when docker-compose.anonymous-qa.yml is on and an Engineer opened a
+# collection. No access log, so client addresses aren't written for it; the
+# API counts its limits by X-Real-IP. A 64k body holds a question of the
+# largest allowed length (4000 characters) even as JSON \u escapes. The same
+# headers and timeouts as the login.
+location = /api/anonymous-qa/query {
+    access_log off;
+    client_max_body_size 64k;
+    proxy_pass http://api/anonymous-qa/query;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 300s;
+    proxy_connect_timeout 10s;
+}
+
 location /api/ {
     # nginx's default request-body limit is 1 MB, which rejected most
     # real PDFs with a 413 before the API saw them (issue #21). 512 MB
@@ -1126,6 +1258,7 @@ accelerate==1.15.0
 aiofiles==25.1.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
+anthropic==2.22.0
 anyio==4.15.1
 beautifulsoup4==4.15.0
 blis==1.3.3
@@ -1142,6 +1275,7 @@ cryptography==50.0.1
 cycler==0.12.1
 cymem==2.0.13
 distro==1.9.0
+docstring_parser==0.18.0
 emoji==2.15.0
 fastapi==0.141.1
 filelock==3.32.3
@@ -1166,6 +1300,7 @@ httpx==0.28.1
 huggingface_hub==1.31.0
 idna==3.19
 installer==0.7.0
+jiter==0.19.0
 joblib==1.6.0
 joserfc==1.7.6
 jsonpatch==1.33
@@ -1347,6 +1482,11 @@ opentelemetry-exporter-otlp-proto-http==1.45.2
 # the lock as a transitive dependency; listed here because the API now imports
 # it directly. Pinned at the locked version, so the lock does not move.
 cryptography==50.0.1
+
+# The official client for the optional hosted answer model (#1105), imported only
+# with ANSWER_LLM_PROVIDER=anthropic. Pinned, because the lock adds it and two
+# packages of its own: docstring_parser and jiter.
+anthropic==2.22.0
 ```
 
 ### api/utils.py
@@ -1392,6 +1532,11 @@ def answer_settings_invalid(name: str, outcome: str) -> JSONResponse:
                      detail={"collection": name})
 
 
+def reference_source_invalid(name: str, message: str) -> JSONResponse:
+    """The reference source a collection names, or is to name, can't be used (#1107)."""
+    return api_error(409, "REFERENCE_SOURCE_INVALID", message, detail={"collection": name})
+
+
 async def usable_collection(request, name: str, outcome: str) -> JSONResponse | None:
     """For the settings routes (#606): None when the caller may use the
     collection and it exists; otherwise the answer to send, the same 404 for a
@@ -1416,11 +1561,21 @@ async def usable_collection(request, name: str, outcome: str) -> JSONResponse | 
 import re
 import sys
 
-from pydantic import ValidationError, field_validator
+from pydantic import SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # The LLM when LLM_MODEL isn't set (#647).
 DEFAULT_LLM_MODEL = "llama3.1:8b"
+# The Claude model when ANTHROPIC_MODEL isn't set (#1105).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+# Each anonymous Q&A limit's allowed range (#1109).
+_ANONYMOUS_LIMITS = {
+    "anonymous_qa_per_address_per_minute": (1, 1000),
+    "anonymous_qa_per_minute": (1, 10000),
+    "anonymous_qa_per_day": (0, 1000000),
+    "anonymous_qa_max_running": (1, 32),
+    "anonymous_qa_max_question_chars": (1, 4000),
+}
 
 
 class Settings(BaseSettings):
@@ -1448,6 +1603,18 @@ class Settings(BaseSettings):
     llm_model: str = DEFAULT_LLM_MODEL
     build_llm_model: str = ""
     answer_llm_model: str = ""
+    # Who answers questions (#1105): `ollama`, the local answer model above, or
+    # `anthropic`, a hosted Claude model. With `anthropic`, each question, the
+    # passages retrieved for it (with their source file names in the engineer
+    # format), the collection's answer instructions and the names of the
+    # references shown (#1107) leave this host. The three settings below are
+    # used, and checked, only then. The key comes from exactly one of the last
+    # two and is read once, at start; code reads `hosted_answers` below, never
+    # the provider.
+    answer_llm_provider: str = "ollama"
+    anthropic_model: str = DEFAULT_ANTHROPIC_MODEL
+    anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_api_key_file: str = ""
     embed_model: str = "nomic-embed-text"
     upload_dir: str = "/app/uploads"
     # Retained original documents, content-addressed per collection. Kept in
@@ -1457,6 +1624,9 @@ class Settings(BaseSettings):
     # Written export packages. A host bind mount, not a named volume: the
     # whole point is that the user can pick the file up and carry it away.
     exports_dir: str = "/app/exports"
+    # Text sources of exact references (#1107), one JSON file each, mounted
+    # read-only by docker-compose.references.yml. The folder is absent without it.
+    references_dir: str = "/app/references"
     # How long a package this instance exported stays in exports_dir when nobody
     # downloads it (#677), in whole hours, 1 to 720. Counted from the export's
     # finish; the sweep (services/package_retention.py) deletes it after that.
@@ -1499,6 +1669,20 @@ class Settings(BaseSettings):
     # collection or its data (auth/policy.py QUERY_ONLY_REFUSED) with
     # 403 QUERY_ONLY; collections are loaded on the host with `python -m loader`.
     rag_query_only: bool = False
+    # Anonymous questions to one collection (#1109), set to true only by
+    # docker-compose.anonymous-qa.yml. Then an Engineer opens one collection
+    # with PUT /anonymous-qa/settings, and POST /anonymous-qa/query answers
+    # questions on it without an account (routers/anonymous_qa.py).
+    rag_anonymous_qa: bool = False
+    # Its limits (#1109), also set by the overlay: questions admitted from one
+    # client address and from all addresses in any 60 seconds, per UTC day
+    # (0 = no daily cap, refused with the hosted model), answered at once, and
+    # the characters in a question.
+    anonymous_qa_per_address_per_minute: int = 5
+    anonymous_qa_per_minute: int = 20
+    anonymous_qa_per_day: int = 500
+    anonymous_qa_max_running: int = 2
+    anonymous_qa_max_question_chars: int = 1000
     # The audit log (#29): append-only JSON Lines in the ingest_uploads volume,
     # rotated by size (services/audit.py). The folder is its own setting so
     # tests that point upload_dir elsewhere don't find an audit/ folder there.
@@ -1520,7 +1704,7 @@ class Settings(BaseSettings):
     max_preparation_bytes: int = 20 * 1024 * 1024 * 1024
 
     @field_validator("auth_cookie_secure", "rag_lan_mode", "rag_query_only", "rag_external_ollama",
-                     "audit_log_questions", mode="before")
+                     "audit_log_questions", "rag_anonymous_qa", mode="before")
     @classmethod
     def _exact_boolean(cls, value, info):
         # pydantic would read "1", "yes" or "on" as true. A typo in a security
@@ -1587,6 +1771,66 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_LOG_KEEP must be 1 to 1000")
         return value
 
+    @field_validator("anonymous_qa_per_address_per_minute", "anonymous_qa_per_minute", "anonymous_qa_per_day",
+                     "anonymous_qa_max_running", "anonymous_qa_max_question_chars")
+    @classmethod
+    def _anonymous_limits(cls, value, info):
+        low, high = _ANONYMOUS_LIMITS[info.field_name]
+        if not low <= value <= high:
+            raise ValueError(f"{info.field_name.upper()} must be {low} to {high}")
+        return value
+
+    @field_validator("answer_llm_provider", mode="before")
+    @classmethod
+    def _provider(cls, value):
+        # A typo must not quietly choose where questions are sent (#1105).
+        if value in ("", "ollama", "anthropic"):
+            return value or "ollama"
+        raise ValueError("ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    @model_validator(mode="after")
+    def _hosted_model(self):
+        # No message here may hold the key or the file's content (#1105).
+        if not self.hosted_answers:
+            return self
+        self.anthropic_model = self.anthropic_model or DEFAULT_ANTHROPIC_MODEL
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", self.anthropic_model):
+            raise ValueError("ANTHROPIC_MODEL must be a Claude model ID: 1 to 100 letters, digits "
+                             "and . _ : -")
+        given, path = self.anthropic_api_key.get_secret_value(), self.anthropic_api_key_file
+        if bool(given) == bool(path):
+            raise ValueError("ANSWER_LLM_PROVIDER=anthropic needs exactly one of ANTHROPIC_API_KEY_FILE "
+                             f"and ANTHROPIC_API_KEY; {'both are' if given else 'neither is'} set")
+        source, key = "ANTHROPIC_API_KEY", given.encode("utf-8", "replace")
+        if path:
+            source = "ANTHROPIC_API_KEY_FILE"
+            try:
+                with open(path, "rb") as file:
+                    key = file.read(4096)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"{source} can't be read ({type(error).__name__})") from None
+        key = key.strip()
+        if not key:
+            raise ValueError(f"{source} holds no key: it is empty")
+        if not re.fullmatch(rb"[\x21-\x7e]{1,1000}", key):
+            raise ValueError(f"{source} doesn't hold a key: it must be one line of at most 1000 "
+                             "printable ASCII characters, without spaces")
+        self.anthropic_api_key = SecretStr(key.decode("ascii"))
+        return self
+
+    @model_validator(mode="after")
+    def _anonymous_cap(self):
+        # Each anonymous question may be billed with the hosted model (#1109).
+        if self.rag_anonymous_qa and self.hosted_answers and self.anonymous_qa_per_day == 0:
+            raise ValueError("RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
+                             "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions")
+        return self
+
+    @property
+    def hosted_answers(self) -> bool:
+        """Whether the Anthropic API answers questions, not the local answer model (#1105)."""
+        return self.answer_llm_provider == "anthropic"
+
     @property
     def build_model(self) -> str:
         """The LLM for preparation and gold standard generation (#671)."""
@@ -1599,6 +1843,9 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        # A ValidationError's text would otherwise show the values given, the
+        # Anthropic key included (#1105).
+        hide_input_in_errors = True
 
 
 def refusal_lines(error: ValidationError) -> list[str]:
@@ -2416,8 +2663,13 @@ SearchEf = Annotated[int, BeforeValidator(_numeric), Field(ge=SEARCH_EF_MIN, le=
 OVERLAP_RULE = "chunk_overlap must be smaller than chunk_size for overlap/language"
 # A collection name as a caller sends it, replaced by the name Weaviate stores
 # (first character upper-cased), so every file, registry entry, session, metric
-# and guard is keyed by one spelling (#372).
-CollectionName = Annotated[str, AfterValidator(canonical)]
+# and guard is keyed by one spelling (#372). At most COLLECTION_NAME_MAX
+# characters, checked before that: Weaviate's longest class name
+# (ClassNameMaxLength in its entities/schema/validation.go), so a longer one
+# can't be a collection and is refused, 422 INVALID_PARAMETER, before it reaches
+# access.chain, whose work grows with the name's length (#1197).
+COLLECTION_NAME_MAX = 255
+CollectionName = Annotated[str, Field(max_length=COLLECTION_NAME_MAX), AfterValidator(canonical)]
 
 
 # ── Collections ──────────────────────────────────────────────────────────────
@@ -2647,12 +2899,16 @@ def _answer_topic(value):
 AnswerRules = Annotated[Optional[Annotated[str, Field(max_length=2000)]], BeforeValidator(_optional_answer_text)]
 AnswerText = Annotated[Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_optional_answer_text)]
 AnswerTopic = Annotated[str, BeforeValidator(_answer_topic), Field(min_length=1, max_length=ANSWER_TOPIC_MAX)]
+# The file <name>.json in the references folder (#1107). Whether it is there and
+# usable is checked when it is saved and used, not here: a package can name one.
+ReferenceSourceName = Annotated[
+    Optional[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]], BeforeValidator(_optional_answer_text)]
 AnswerTemperature = Annotated[float, BeforeValidator(_numeric), Field(ge=0, le=0.2, allow_inf_nan=False)]
 
 
 class SaveAnswerConfigBody(BaseModel):
-    """How one collection's questions are answered. Every setting is optional,
-    and one left out changes nothing."""
+    """How one collection's questions are answered. Every setting is optional;
+    a save replaces the whole set, so one left out is off."""
     # An error about these settings never repeats their text.
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -2664,6 +2920,7 @@ class SaveAnswerConfigBody(BaseModel):
     handoff_topics: Annotated[list[AnswerTopic], Field(max_length=ANSWER_TOPICS_MAX)] = []
     handoff_reply: AnswerText = None
     temperature: Optional[AnswerTemperature] = None
+    reference_source: ReferenceSourceName = None
 
     @model_validator(mode="after")
     def _settings_that_work_together(self):
@@ -2973,6 +3230,14 @@ class Citation(BaseModel):
     chunk_index: int
     score: Optional[float]  # higher is better in every mode; null when missing (#376)
     excerpt: str
+    # Where the passage comes from (#1108); each is left out when it isn't known.
+    source_date: Optional[str] = None  # YYYY, YYYY-MM or YYYY-MM-DD
+    added_at: Optional[str] = None  # the document's latest upload, UTC; only without a source_date
+    page: Optional[int] = None  # a PDF's, from 1
+    start_seconds: Optional[float] = None  # a subtitle file's times
+    end_seconds: Optional[float] = None
+    link: Optional[str] = None  # the document's URL, at the page or time where the site allows it
+    transcript: Optional[bool] = None  # true when the passage is from a subtitle file
 
 
 class QueryResponse(BaseModel):
@@ -2981,6 +3246,51 @@ class QueryResponse(BaseModel):
     retrieval_latency_ms: int
     llm_latency_ms: int
     chunks_retrieved: int
+    # The start of `answer` that code wrote from the collection's reference
+    # source (#1107), to show as it is. None when no reference was asked for.
+    reference_text: Optional[str] = None
+
+
+# ── Anonymous questions (#1109) ───────────────────────────────────────────────
+
+class AnonymousQaSettingsRequest(BaseModel):
+    """The one collection open to anonymous questions; null closes it."""
+    model_config = ConfigDict(extra="forbid")
+    collection: Optional[CollectionName] = None
+    show_sources: bool = False
+    confirm_public: bool = False
+
+
+class AnonymousQaSettingsResponse(BaseModel):
+    enabled: bool
+    collection: Optional[str]
+    show_sources: bool
+    state: Literal["closed", "open", "unavailable"]
+    limits: dict[str, int]
+    today: dict[str, Any]
+
+
+class AnonymousQuestion(BaseModel):
+    """A question without an account: no collection, mode or format to choose."""
+    model_config = ConfigDict(extra="forbid")
+    question: str
+
+
+class AnonymousCitation(BaseModel):
+    """A source shown to a visitor without an account: its file, place and
+    excerpt only. Where it comes from (#1108: dates, page, times, link,
+    transcript) stays out (maintainer decision, 2026-12-22)."""
+    model_config = ConfigDict(extra="ignore")
+    source_file: str
+    chunk_index: int
+    score: Optional[float]
+    excerpt: str
+
+
+class AnonymousAnswer(BaseModel):
+    answer: str
+    reference_text: Optional[str] = None
+    citations: Optional[list[AnonymousCitation]] = None
 
 
 # ── Gold Standard ─────────────────────────────────────────────────────────────
@@ -3631,13 +3941,31 @@ def _drop_blobs(collection: str, digests: list[str]) -> None:
                       digest[:12], collection, exc)
 
 
+def _set_origin(entry: dict, filename: str, origin: dict[str, str] | None) -> bool:
+    """Set or remove the URL, date and added date of one of a digest's names
+    (#1108), in the optional `origins`. Returns whether the entry changed."""
+    origins = entry.get("origins")
+    origins = dict(origins) if isinstance(origins, dict) else {}
+    before = origins.pop(filename, None)
+    if origin:
+        origins[filename] = dict(origin)
+    if origins:
+        entry["origins"] = origins
+    else:
+        entry.pop("origins", None)
+    return before != (origin or None)
+
+
 def _release(index: dict, filename: str, keep: str | None = None) -> tuple[bool, list[str]]:
     """Remove filename from every digest but keep, and drop each digest left
-    with no names from the index. Returns whether the index changed and the
-    dropped digests, whose blobs are deleted only after the index is saved."""
+    with no names from the index. Its URL and dates go too, keep's included: they
+    are those of its latest upload (#1108). Returns whether the index changed and
+    the dropped digests, whose blobs are deleted only after the index is saved."""
     changed = False
     orphans: list[str] = []
     for other, entry in list(index["documents"].items()):
+        if _set_origin(entry, filename, None):
+            changed = True
         if other != keep and filename in entry["filenames"]:
             changed = True
             entry["filenames"] = [n for n in entry["filenames"] if n != filename]
@@ -3715,7 +4043,8 @@ def _publish_file(path: Path, source: Path, digest: str) -> None:
 
 @telemetry.traced("rag.retain")
 def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
-          media_type: str | None = None, *, replace: bool = False) -> str:
+          media_type: str | None = None, *, replace: bool = False,
+          origin: dict[str, str] | None = None) -> str:
     """Retain one accepted upload. Returns its sha256.
 
     `data` is the file's bytes, or its path as an os.PathLike (a Path): a path
@@ -3729,6 +4058,10 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
     failed final save still leaves the name released: it never keeps claiming
     the version it replaced, which a rechunk would otherwise rebuild. When the
     release itself can't be saved, that is logged and the error raised.
+
+    `origin` is the file's {url, date} from the upload's metadata file and its
+    added date (#1108), kept in the index under this filename for a re-chunk.
+    When the digest already has the name, the release is saved with it.
 
     The whole cycle holds the collection's lock (#52), and the index is loaded
     before anything is written: an unreadable or invalid index raises
@@ -3765,6 +4098,9 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
         index = load_index(collection)
         if replace:
             changed, orphans = _release(index, filename, keep=digest)
+            kept = index["documents"].get(digest)
+            if kept and filename in kept["filenames"] and _set_origin(kept, filename, origin):
+                changed = True
             if changed:
                 _save_release(collection, index, filename)
                 _drop_blobs(collection, orphans)
@@ -3792,6 +4128,8 @@ def store(collection: str, filename: str, data: Union[bytes, os.PathLike],
             if filename not in entry["filenames"]:
                 entry["filenames"].append(filename)
             entry["last_seen"] = now
+        if origin:
+            _set_origin(index["documents"][digest], filename, origin)
         _save_index(collection, index)
     return digest
 
@@ -3863,6 +4201,218 @@ def remove_interrupted_saves() -> None:
                     leftover.unlink()
                 except OSError:
                     log.exception("Could not remove interrupted source write %s", leftover)
+```
+
+### api/services/origins.py
+
+```python
+"""Where a document came from: its public URL, its own date and the date it was
+added (#1108).
+
+The first two arrive in a `rag-metadata.json` uploaded beside the documents or
+inside a ZIP, a JSON object of file name to {"url": ..., "date": ...}. Ingest sets
+the added date, the time of the document's latest upload. They are stored with the
+document's chunks and in the retained source index, and shown with a citation,
+where the URL becomes a link to the exact page or second.
+"""
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from datetime import date, datetime, timezone
+from pathlib import PurePosixPath
+from typing import Any, Iterable
+from urllib.parse import SplitResult, urlsplit, urlunsplit
+
+FILE_NAME = "rag-metadata.json"
+MAX_METADATA_BYTES = 5_000_000
+MAX_URL_CHARACTERS = 2048
+_MAX_NAMED = 10
+
+_DATE = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
+_ADDED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ADDED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_YOUTUBE = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_MEDIA = {".mp4", ".m4v", ".mov", ".webm", ".ogv", ".mp3", ".m4a", ".aac", ".ogg", ".oga",
+          ".opus", ".wav", ".flac"}
+
+
+def is_metadata_file(name: str) -> bool:
+    return PurePosixPath(name).name.lower() == FILE_NAME
+
+
+def check_url(value: Any) -> str:
+    """The URL, when it is one a citation may link to; ValueError with the reason."""
+    if not isinstance(value, str):
+        raise ValueError("the url is not text")
+    if len(value) > MAX_URL_CHARACTERS:
+        raise ValueError(f"the url is over {MAX_URL_CHARACTERS:,} characters")
+    # isprintable() is false for control characters, lone surrogates and every
+    # separator but the plain space.
+    if not value.isprintable() or " " in value or "\\" in value:
+        raise ValueError("the url has a space, a control character or a backslash")
+    try:
+        parts = urlsplit(value)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("the url is not valid") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("the url must start with http:// or https:// and name a host")
+    if "@" in parts.netloc:
+        raise ValueError("the url has a user name or password")
+    return value
+
+
+def check_date(value: Any) -> str:
+    """The date, when it is a real YYYY, YYYY-MM or YYYY-MM-DD; ValueError otherwise."""
+    match = _DATE.fullmatch(value) if isinstance(value, str) else None
+    try:
+        if match is None:
+            raise ValueError
+        date(int(match[1]), int(match[2] or 1), int(match[3] or 1))
+    except ValueError:
+        raise ValueError("the date is not a real date written YYYY, YYYY-MM or YYYY-MM-DD") from None
+    return value
+
+
+def added(moment: datetime) -> str:
+    """An upload's time as it is stored: UTC, in whole seconds."""
+    return moment.astimezone(timezone.utc).strftime(_ADDED_FORMAT)
+
+
+def check_added(value: Any) -> str:
+    """The added date, when it is a real time just as `added` writes it; ValueError otherwise."""
+    if not isinstance(value, str) or not _ADDED.fullmatch(value):
+        raise ValueError("the added date is not written YYYY-MM-DDTHH:MM:SSZ")
+    datetime.strptime(value, _ADDED_FORMAT)
+    return value
+
+
+# What a metadata file may give, then everything that is stored.
+_CHECKS = {"url": check_url, "date": check_date}
+_STORED = {**_CHECKS, "added": check_added}
+_PROPERTIES = {"url": "source_url", "date": "source_date", "added": "added_at"}
+
+
+def clean(value: Any) -> dict[str, str]:
+    """The valid parts of a stored {url, date, added}. The source index can come from
+    an imported package, so a value that fails is dropped instead of trusted."""
+    kept = {}
+    for key, check in _STORED.items():
+        try:
+            kept[key] = check(value.get(key) if isinstance(value, dict) else None)
+        except ValueError:
+            pass
+    return kept
+
+
+def properties(origin: dict[str, str] | None) -> dict[str, str]:
+    """An origin as the chunk properties that hold it."""
+    return {_PROPERTIES[key]: value for key, value in (origin or {}).items()}
+
+
+def _quoted(name: str) -> str:
+    # repr: a name can hold a newline, or a character that can't be encoded.
+    return repr(name if len(name) <= 200 else name[:200] + "...")
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise ValueError(f"{_quoted(key)} is in it twice")
+        found[key] = value
+    return found
+
+
+def parse(data: bytes, folder: str = "") -> dict[str, dict[str, str]]:
+    """A metadata file's entries, by the logical name of the file each is for.
+    Names are relative to `folder`, the one the metadata file is in. ValueError
+    names the entry that is wrong."""
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError(f"it is over {MAX_METADATA_BYTES // 1_000_000} MB")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("it is not UTF-8 text") from None
+    try:
+        content = json.loads(text, object_pairs_hook=_no_repeats)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"it is not valid JSON ({exc.msg}, line {exc.lineno})") from None
+    except RecursionError:
+        raise ValueError("it is not valid JSON (nested too deeply)") from None
+    if not isinstance(content, dict):
+        raise ValueError("it must be a JSON object of file names")
+
+    found: dict[str, dict[str, str]] = {}
+    for name, value in content.items():
+        path = posixpath.normpath(name) if name else "."
+        if path in (".", "..") or path.startswith(("/", "../")):
+            raise ValueError(f"{_quoted(name)} doesn't name a file in its folder")
+        logical = posixpath.join(folder, path)
+        if logical in found:
+            raise ValueError(f"{_quoted(name)} is in it twice")
+        if not isinstance(value, dict) or not value or not set(value) <= set(_CHECKS):
+            raise ValueError(f'{_quoted(name)} must have "url", "date" or both, and nothing else')
+        try:
+            found[logical] = {key: _CHECKS[key](value[key]) for key in value}
+        except ValueError as exc:
+            raise ValueError(f"{_quoted(name)}: {exc}") from None
+    return found
+
+
+class Collector:
+    """The metadata files of one upload."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, str]] = {}
+        self.size = 0                       # bytes of every metadata file added
+
+    def add(self, data: bytes, folder: str = "") -> None:
+        # One limit for the whole upload, so the entries kept stay bounded however
+        # many folders hold a file. One file over it keeps parse's own reason.
+        self.size += len(data)
+        if len(data) <= MAX_METADATA_BYTES < self.size:
+            raise ValueError(f"this upload's {FILE_NAME} files are over "
+                             f"{MAX_METADATA_BYTES // 1_000_000} MB together")
+        for name, value in parse(data, folder).items():
+            if self.entries.setdefault(name, value) != value:
+                raise ValueError(f"{_quoted(name)} has different values in another {FILE_NAME}")
+
+    def unmatched(self, names: Iterable[str]) -> list[str]:
+        """Lines for the job's `skipped`: entries that name no uploaded document."""
+        missing = sorted(set(self.entries) - set(names))
+        lines = [f"{_quoted(name)} (named in {FILE_NAME}, but not among the uploaded documents)"
+                 for name in missing[:_MAX_NAMED]]
+        if len(missing) > _MAX_NAMED:
+            lines.append(f"{len(missing) - _MAX_NAMED:,} more names in {FILE_NAME} "
+                         "(not among the uploaded documents)")
+        return lines
+
+
+def link(url: Any, page: int | None = None, start: float | None = None) -> str | None:
+    """The stored URL, opened at the page or second where the site supports it."""
+    try:
+        parts = urlsplit(check_url(url))
+    except ValueError:
+        return None
+    if start is not None:
+        host = parts.hostname or ""
+        if any(host == site or host.endswith("." + site) for site in _YOUTUBE):
+            return _youtube(parts, int(start))
+        if PurePosixPath(parts.path).suffix.lower() in _MEDIA and not parts.fragment:
+            return urlunsplit(parts._replace(fragment=f"t={int(start)}"))
+    elif page is not None and not parts.fragment:
+        return urlunsplit(parts._replace(fragment=f"page={page}"))
+    return url
+
+
+def _youtube(parts: SplitResult, seconds: int) -> str:
+    # The other parameters stay exactly as they were written.
+    query = [p for p in parts.query.split("&") if p and p.split("=")[0] not in ("t", "start")]
+    query.append(f"{'start' if parts.path.startswith('/embed/') else 't'}={seconds}")
+    return urlunsplit(parts._replace(query="&".join(query)))
 ```
 
 ### api/services/ingest_config.py
@@ -4153,12 +4703,14 @@ One file per collection, beside ingest_configs and retrieval_configs. Unlike
 theirs, a saved file that can't be used is never read as "nothing saved": the
 collection would then answer without the rules its owner gave it. load() raises
 InvalidAnswerSettings, and the callers refuse the question, the export or the
-re-index until the settings are saved again.
+re-index until the settings are saved again. A file that can't even be looked up
+is treated the same way: only "no such file" means nothing is saved (#1158).
 
 The settings are text their owner wrote, so no log line and no error repeats it.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -4183,13 +4735,15 @@ DEFAULTS = {
     "handoff_topics": [],
     "handoff_reply": None,
     "temperature": None,
+    "reference_source": None,
 }
 
 _FOLDER = "answer_configs"
 
 
 class InvalidAnswerSettings(Exception):
-    """A collection's saved answer settings exist but can't be used.
+    """A collection's saved answer settings exist but can't be used, or can't be
+    looked up.
 
     `problems` names the fields at fault, never their text.
     """
@@ -4257,14 +4811,14 @@ def _read(path: Path, collection: str) -> dict:
 def load(collection: str) -> dict | None:
     """The saved settings, or None when the collection has none.
 
-    Raises InvalidAnswerSettings when a file is there but can't be used.
+    Raises InvalidAnswerSettings when a file is there but can't be used, or when
+    it can't be told whether one is there.
     """
     collection = canonical(collection)
-    path = _path(collection)
-    if not os.path.lexists(path):
+    if not exists(collection):
         return None
     try:
-        return _read(path, collection)
+        return _read(_path(collection), collection)
     except ValueError as exc:
         problems = problems_of(exc)
     log.warning("Invalid answer settings for %r: %s", collection, problems)
@@ -4286,10 +4840,11 @@ def save(config: dict) -> None:
 
 
 def delete(collection: str) -> None:
-    """Remove the collection's settings, if any. An error removing them is raised."""
-    path = _path(collection)
-    if not os.path.lexists(path):
+    """Remove the collection's settings, if any. An error removing them is raised,
+    and InvalidAnswerSettings when it can't be told whether there are any."""
+    if not exists(collection):
         return
+    path = _path(collection)
     path.unlink(missing_ok=True)
     try:
         _sync_folder(path.parent)
@@ -4298,8 +4853,1216 @@ def delete(collection: str) -> None:
 
 
 def exists(collection: str) -> bool:
-    """Whether a settings file is there, usable or not."""
-    return os.path.lexists(_path(collection))
+    """Whether a settings file is there, usable or not.
+
+    Raises InvalidAnswerSettings when the lookup fails: os.path.lexists would
+    call that "not there", and the collection would answer without its rules (#1158).
+    """
+    collection = canonical(collection)
+    try:
+        os.lstat(_path(collection))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            return False    # no file of this name can exist, so none was saved
+        problems = f"the settings file can't be looked up ({type(exc).__name__})"
+        log.warning("Invalid answer settings for %r: %s", collection, problems)
+        raise InvalidAnswerSettings(collection, problems) from exc
+    return True
+```
+
+### api/services/anonymous_qa.py
+
+```python
+"""Anonymous questions to one collection (#1109): the saved setting, the daily
+count and the limits.
+
+The setting is one file, `<upload_dir>/anonymous_qa/settings.json`, naming the
+one collection that may be asked without signing in and whether its sources are
+shown. An AI Engineer writes it (routers/anonymous_qa.py); deleting or
+restricting the collection removes it (`forget`). A file that can't be used
+means nothing is open. No export, import, rebuild or recovery copies the folder.
+
+The limits: questions admitted from one client address and from all addresses
+in any 60 seconds, and anonymous questions being answered at once, are held in
+this process's memory (the API runs one uvicorn process). The questions
+admitted per UTC day are counted on disk, in `usage.json`, before any model is
+asked, so a restart doesn't reset them; a usage file that can't be used refuses
+every anonymous question until an operator removes it.
+
+Nothing here takes or records a question, an answer or a client address: an
+address is held only in memory, with the times of its questions in the last 60
+seconds, and dropped once it has none.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from config import settings
+from services import settings_store
+from services.collection_writes import canonical
+from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
+
+log = logging.getLogger(__name__)
+
+_FOLDER = "anonymous_qa"
+WINDOW = 60.0                      # seconds, for the per-address and per-minute limits
+RUNNING_RETRY = 5                  # Retry-After when too many are being answered
+
+# The (modification time, size) of the last unusable settings file logged, so
+# a damaged file is logged once until it changes, not at every request.
+_logged_damage: tuple | None = None
+
+
+class Unusable(Exception):
+    """The settings or usage file can't be read or doesn't hold what it should."""
+
+
+def _dir() -> Path:
+    return Path(settings.upload_dir) / _FOLDER
+
+
+def settings_path() -> Path:
+    return _dir() / "settings.json"
+
+
+def usage_path() -> Path:
+    return _dir() / "usage.json"
+
+
+def _now() -> float:
+    """The one clock: the limits' windows and the UTC day (the tests patch it)."""
+    return time.time()
+
+
+def _today(now: float) -> str:
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+
+
+def _seconds_to_midnight(now: float) -> int:
+    moment = datetime.fromtimestamp(now, timezone.utc)
+    midnight = (moment + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, math.ceil((midnight - moment).total_seconds()))
+
+
+# ── The setting ──────────────────────────────────────────────────────────────
+
+def _damaged(path: Path) -> Unusable:
+    global _logged_damage
+    try:
+        stat = path.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is None or key != _logged_damage:
+        _logged_damage = key
+        log.warning("anonymous Q&A settings can't be used; nothing is open (%s)", path)
+    return Unusable(str(path))
+
+
+def load_settings() -> dict | None:
+    """The saved setting, `{"collection", "show_sources"}`; None when there is none.
+    Raises Unusable for a file that can't be read or isn't exactly that."""
+    path = settings_path()
+    if not os.path.lexists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as file:
+            saved = json.load(file)
+    except (OSError, ValueError):
+        raise _damaged(path) from None
+    if (not isinstance(saved, dict) or set(saved) != {"collection", "show_sources"}
+            or not isinstance(saved["collection"], str) or not saved["collection"]
+            or not isinstance(saved["show_sources"], bool)):
+        raise _damaged(path)
+    return saved
+
+
+def save_settings(collection: str, show_sources: bool) -> None:
+    _dir().mkdir(parents=True, exist_ok=True)
+    settings_store.publish(settings_path(), {"collection": collection, "show_sources": show_sources})
+
+
+def _remove() -> None:
+    path = settings_path()
+    path.unlink(missing_ok=True)
+    try:
+        _sync_folder(path.parent)
+    except OSError:
+        log.warning("Could not flush the removal of the anonymous Q&A settings", exc_info=True)
+
+
+def close() -> str | None:
+    """Remove the setting, usable or not. Returns the collection it named, if it
+    could be read. An error removing it is raised."""
+    try:
+        saved = load_settings()
+    except Unusable:
+        saved = None
+    if os.path.lexists(settings_path()):
+        _remove()
+    return saved["collection"] if saved else None
+
+
+def forget(collection: str) -> bool:
+    """Remove the setting when it names `collection` (deleted or restricted).
+    True when it did. An error removing it is raised; the callers log it."""
+    try:
+        saved = load_settings()
+    except Unusable:
+        return False
+    if saved is None or saved["collection"] != canonical(collection):
+        return False
+    _remove()
+    return True
+
+
+def remove_interrupted_saves() -> None:
+    settings_store.remove_interrupted_saves(_dir())
+
+
+# ── The daily count ──────────────────────────────────────────────────────────
+
+def read_usage(today: str) -> int:
+    """Questions admitted today (UTC): 0 with no file or one from an earlier day.
+    Raises Unusable for a file that can't be read or isn't {"day", "questions"}."""
+    path = usage_path()
+    if not os.path.lexists(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as file:
+            usage = json.load(file)
+    except (OSError, ValueError):
+        raise Unusable(str(path)) from None
+    if (not isinstance(usage, dict) or set(usage) != {"day", "questions"} or not isinstance(usage["day"], str)
+            or type(usage["questions"]) is not int or usage["questions"] < 0):
+        raise Unusable(str(path))
+    return usage["questions"] if usage["day"] == today else 0
+
+
+def usage_today() -> tuple[str, int]:
+    """Today's (UTC) day and count, for the settings route. Raises Unusable."""
+    today = _today(_now())
+    return today, read_usage(today)
+
+
+def _write_usage(today: str, questions: int) -> None:
+    try:
+        _dir().mkdir(parents=True, exist_ok=True)
+        settings_store.publish(usage_path(), {"day": today, "questions": questions})
+    except OSError:
+        raise Unusable(str(usage_path())) from None
+
+
+# ── The limits ───────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Refusal:
+    code: str
+    message: str
+    retry_after: int
+
+
+def _retry(oldest: float, now: float) -> int:
+    return max(1, math.ceil(oldest + WINDOW - now))
+
+
+class Limiter:
+    """The in-memory limits and the daily count, decided under one lock so two
+    questions can't both take the last place."""
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self.per_address: dict[str, deque] = {}
+        self.window: deque = deque()
+        self.running = 0
+
+    def _prune(self, now: float) -> None:
+        since = now - WINDOW
+        while self.window and self.window[0] <= since:
+            self.window.popleft()
+        for address in list(self.per_address):
+            times = self.per_address[address]
+            while times and times[0] <= since:
+                times.popleft()
+            if not times:
+                del self.per_address[address]
+
+    async def admit(self, address: str) -> Refusal | None:
+        """None when the question is admitted: it is counted, today's count is
+        on disk and a running place is taken (give it back with `release`).
+        Otherwise the refusal, and nothing is counted. Raises Unusable when the
+        usage file can't be read or written."""
+        async with self._lock:
+            now = _now()
+            today = _today(now)
+            self._prune(now)
+            mine = self.per_address.get(address, ())
+            if len(mine) >= settings.anonymous_qa_per_address_per_minute:
+                return Refusal("ADDRESS_RATE_LIMITED", "Too many questions from your address. "
+                               "Wait a minute and try again.", _retry(mine[0], now))
+            if len(self.window) >= settings.anonymous_qa_per_minute:
+                return Refusal("RATE_LIMITED", "Too many questions are being asked right now. "
+                               "Wait a minute and try again.", _retry(self.window[0], now))
+            count = await asyncio.to_thread(read_usage, today)
+            if settings.anonymous_qa_per_day and count >= settings.anonymous_qa_per_day:
+                return Refusal("DAILY_LIMIT_REACHED", "Today's limit of anonymous questions has been reached. "
+                               "Try again tomorrow.", _seconds_to_midnight(now))
+            if self.running >= settings.anonymous_qa_max_running:
+                return Refusal("TOO_MANY_RUNNING", "Too many questions are being answered right now. "
+                               "Try again in a few seconds.", RUNNING_RETRY)
+            await asyncio.to_thread(_write_usage, today, count + 1)
+            self.per_address.setdefault(address, deque()).append(now)
+            self.window.append(now)
+            self.running += 1
+            return None
+
+    async def release(self) -> None:
+        async with self._lock:
+            self.running = max(0, self.running - 1)
+
+
+limiter = Limiter()
+```
+
+### api/services/reference_source.py
+
+```python
+"""The text sources of exact references (#1107): one JSON file per source in the
+operator's read-only references folder.
+
+A collection names its source in its answer settings (`reference_source`). The
+text a reply shows for a reference comes only from that file, so a file that
+can't be used is refused, never read as "nothing there".
+
+The texts can be somebody's licensed property: no error and no log line repeats one.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import stat
+import threading
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import settings
+
+log = logging.getLogger(__name__)
+
+MAX_BYTES = 32 * 1024 * 1024
+MAX_NAMES = 2000
+MAX_NAME = 100
+MAX_LABEL = 200
+MAX_TEXT = 20000
+MAX_NUMBER = 64
+_MAX_PROBLEMS = 5
+_MAX_CACHED = 4
+_MAX_CACHED_BYTES = 64 * 1024 * 1024   # the files' total size; each parsed source takes more
+_FIELDS = ("version", "label", "format", "names", "texts")
+
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# What the parser can read in a question, so an entry it could never find is refused.
+NUMBERS = {
+    "chapter_verse": re.compile(r"[1-9][0-9]{0,2}:[1-9][0-9]{0,2}"),
+    "section": re.compile(r"[0-9][0-9A-Za-z]*(?:[.\-:/][0-9A-Za-z]+)*(?:\([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*\))*"),
+}
+# Control characters except a line break and a tab, and lone surrogates.
+_UNUSABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+_TOKEN = re.compile(r"""[,;:!?()\[\]{}]|[^\s,;:!?()\[\]{}"“”„«»]+""")
+_DASHES = "-‐‑‒–—−"
+_DASH = re.compile(f"[{_DASHES}]")
+_EDGES = ".*_'`’‘"
+
+
+class InvalidReferenceSource(Exception):
+    """A reference source can't be used. `problems` says why, by field and entry,
+    never with a text from the file."""
+
+    def __init__(self, name: str, problems: str):
+        super().__init__(f"The reference source '{name}' can't be used: {problems}.")
+        self.name = name
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class Source:
+    """One checked source. Shared between questions, so never changed."""
+    label: str
+    format: str
+    texts: dict[str, dict[str, str]]                  # full name -> number -> text, in the file's order
+    spellings: dict[tuple[str, ...], tuple[str, ...]]  # words() of a spelling -> the names that have it
+    longest: int                                      # words in the longest spelling
+    last_verse: dict[str, dict[int, int]]             # chapter_verse: name -> chapter -> last verse
+
+
+def word_key(word: str) -> str:
+    """A word as it is compared: without case, kind of dash or apostrophe, and
+    without a dot, quote or Markdown mark at its edge."""
+    word = _DASH.sub("-", unicodedata.normalize("NFC", word)).replace("’", "'")
+    return unicodedata.normalize("NFC", word.strip(_EDGES).casefold())
+
+
+def tokens(text: str) -> list[tuple[str, int, int]]:
+    """(key, start, end) of each word and punctuation mark of `text`. A dash at a
+    word's end is a mark of its own ("Rivers-4:8")."""
+    found = []
+    for match in _TOKEN.finditer(text):
+        raw, start, end = match.group(), match.start(), match.end()
+        body = raw.rstrip(_DASHES)
+        if body and body != raw:
+            found.append((word_key(body), start, start + len(body)))
+            found.append(("-", start + len(body), end))
+        else:
+            found.append((word_key(raw) if body else "-", start, end))
+    return [token for token in found if token[0]]
+
+
+def words(text: str) -> tuple[str, ...]:
+    """The comparable words of a name. Commas don't count."""
+    return tuple(key for key, _, _ in tokens(text) if key != ",")
+
+
+def _one_line(text, limit: int) -> bool:
+    return (isinstance(text, str) and 1 <= len(text) <= limit and bool(text.strip())
+            and not any(unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") for char in text))
+
+
+def _is_name(text) -> bool:
+    return _one_line(text, MAX_NAME) and any(char.isalpha() for char in text)
+
+
+def _no_repeats(pairs: list) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise _Refused("the same key appears twice in one JSON object")
+    return found
+
+
+class _Refused(Exception):
+    """What is wrong with a file, as text for InvalidReferenceSource."""
+
+
+def _parse(data: bytes) -> Source:
+    try:
+        saved = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeats)
+    except UnicodeDecodeError:
+        raise _Refused("the file is not UTF-8 text") from None
+    except (ValueError, RecursionError):
+        raise _Refused("the file is not valid JSON") from None
+    if not isinstance(saved, dict):
+        raise _Refused("the file is not a JSON object")
+    problems = [f"{field}: missing" for field in _FIELDS if field not in saved]
+    if set(saved) - set(_FIELDS):
+        problems.append(f"there is a field that isn't one of {', '.join(_FIELDS)}")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    if type(saved["version"]) is not int or saved["version"] != 1:
+        problems.append("version: must be 1")
+    if not _one_line(saved["label"], MAX_LABEL):
+        problems.append(f"label: must be one line of 1 to {MAX_LABEL} characters")
+    number = NUMBERS.get(saved["format"]) if isinstance(saved["format"], str) else None
+    if number is None:
+        problems.append("format: must be chapter_verse or section")
+    names, texts = saved["names"], saved["texts"]
+    if not isinstance(names, dict) or not 1 <= len(names) <= MAX_NAMES:
+        problems.append(f"names: must be an object with 1 to {MAX_NAMES} names")
+    if not isinstance(texts, dict):
+        problems.append("texts: must be an object")
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    for place, (name, others) in enumerate(names.items(), 1):
+        if not _is_name(name) or not isinstance(others, list) or not all(map(_is_name, others)):
+            problems.append(f"names, entry {place}: must be a name and a list of its other spellings, each one line "
+                            f"of 1 to {MAX_NAME} characters with a letter")
+        elif name not in texts:
+            problems.append(f"names, entry {place}: has no texts")
+        if len(problems) >= _MAX_PROBLEMS:
+            raise _Refused("; ".join(problems))
+    for place, (name, entries) in enumerate(texts.items(), 1):
+        if name not in names:
+            problems.append(f"texts, entry {place}: its name isn't in names")
+        elif not isinstance(entries, dict) or not entries:
+            problems.append(f"texts, entry {place}: must be an object with at least one number and its text")
+        else:
+            for row, (key, text) in enumerate(entries.items(), 1):
+                if len(key) > MAX_NUMBER or not number.fullmatch(key):
+                    problems.append(f"texts, entry {place}, number {row}: isn't a number of the format "
+                                    f"{saved['format']}")
+                elif not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT or not text.strip():
+                    problems.append(f"texts, entry {place}, number {row}: the text must be 1 to {MAX_TEXT} "
+                                    "characters and not blank")
+                elif _UNUSABLE.search(text):
+                    problems.append(f"texts, entry {place}, number {row}: the text must not hold control characters "
+                                    "(a line break is \\n alone) or lone surrogates")
+                if len(problems) >= _MAX_PROBLEMS:
+                    break
+        if len(problems) >= _MAX_PROBLEMS:
+            break
+    if problems:
+        raise _Refused("; ".join(problems))
+
+    spellings: dict[tuple[str, ...], list[str]] = {}
+    last_verse: dict[str, dict[int, int]] = {}
+    for name, others in names.items():
+        for spelling in (name, *others):
+            having = spellings.setdefault(words(spelling), [])
+            if name not in having:
+                having.append(name)
+        if saved["format"] == "chapter_verse":
+            last = last_verse.setdefault(name, {})
+            for key in texts[name]:
+                chapter, verse = map(int, key.split(":"))
+                last[chapter] = max(verse, last.get(chapter, 0))
+    return Source(label=saved["label"].strip(), format=saved["format"], texts=texts,
+                  spellings={key: tuple(having) for key, having in spellings.items()},
+                  longest=max(map(len, spellings)), last_verse=last_verse)
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _path(name: str) -> Path:
+    if not NAME.fullmatch(name):
+        raise _Refused("its name is not valid")
+    return Path(settings.references_dir) / f"{name}.json"
+
+
+# The last sources used, by path: what the file was, and the Source or what is
+# wrong with it. The lock is held while a file is read, so questions that arrive
+# together read it once. Its total file size is bounded too.
+_cache: dict[str, tuple[tuple, Source | str]] = {}
+_lock = threading.Lock()
+
+
+def _load(name: str) -> Source:
+    path = _path(name)
+    try:
+        # A link is refused, not followed, and a pipe can't hold the request.
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise _Refused(f"there is no {name}.json in the references folder") from None
+    except OSError as exc:
+        if path.is_symlink():
+            raise _Refused("the file is not a regular file") from None
+        raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+    info = os.fstat(handle)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(handle)                   # before fdopen, which fails on a folder
+        raise _Refused("the file is not a regular file")
+    with os.fdopen(handle, "rb") as file:
+        known = _cache.get(str(path))
+        if known is None or known[0] != _identity(info):
+            if info.st_size > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                data = file.read(MAX_BYTES + 1)
+            except OSError as exc:
+                raise _Refused(f"the file can't be read ({type(exc).__name__})") from None
+            if len(data) > MAX_BYTES:
+                raise _Refused(f"the file is larger than {MAX_BYTES // 1024 // 1024} MiB")
+            try:
+                result: Source | str = _parse(data)
+            except _Refused as exc:
+                result = str(exc)
+            known = (_identity(info), result)
+            _cache.pop(str(path), None)
+            if _identity(os.fstat(file.fileno())) == known[0] and len(data) == info.st_size:
+                while _cache and (len(_cache) >= _MAX_CACHED or sum(entry[0][2] for entry in _cache.values())
+                                  + len(data) > _MAX_CACHED_BYTES):
+                    del _cache[next(iter(_cache))]
+                _cache[str(path)] = known
+    if isinstance(known[1], str):
+        raise _Refused(known[1])
+    return known[1]
+
+
+def load(name: str) -> Source:
+    """The source `name`, read again only when its file changed.
+
+    Raises InvalidReferenceSource. Blocking: call it in a worker thread.
+    """
+    try:
+        with _lock:
+            return _load(name)
+    except _Refused as exc:
+        problems = str(exc)
+    log.warning("The reference source %r can't be used: %s", name, problems)
+    raise InvalidReferenceSource(name, problems)
+```
+
+### api/services/reference_lookup.py
+
+```python
+"""Exact references in a question, and their text (#1107): "Rivers 4:8" or
+"Example Code § 12-301", found by fixed rules in a collection's reference source.
+
+Code writes the text, from the source and character for character; no model sees
+or repeats it. What can't be matched for certain is refused, never guessed: a
+spelling that could be two names, a number that isn't there, a name that only
+looks like one of the source's.
+
+Nothing here logs: a question and a source's text belong in no log line.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from services.reference_source import Source, tokens
+
+MAX_REFERENCES = 20
+MAX_ENTRIES = 50
+MAX_CHARACTERS = 20000
+_MAX_STARTS = 1000        # numbers looked at in one question
+_MAX_CANDIDATES = 5       # names offered for an ambiguous reference
+_MAX_ECHO = 80            # characters of the question repeated in a reply
+_REACH = 200              # characters looked at on either side of a number
+
+ANSWER_LINE = "Answer from the documents:"
+_TOO_LONG = "This question asks for more text than can be shown at once. Please ask for fewer references."
+_ASK_AGAIN = "Please check the reference and ask again."
+
+# ── Words ─────────────────────────────────────────────────────────────────────
+#
+# English only. Words that are not part of a name when they stand next to one or
+# in front of a number. One that is missing here costs a refusal ("Paraphrase
+# Rivers 4:8" is read as an unknown name), never a wrong text; a word that could
+# begin or be a name must not be added.
+_COMMON = frozenset("""
+a about above according across after again against all almost along also although always am among an and another any
+anyone anything apply applies are around as ask at away based be because become been before begin begins being below
+beneath beside besides between beyond both bring but by call called can cannot can't check cite cited clarify
+compare compared complete concerning consider contain contains could define describe did didn't difference discuss
+display do does doesn't doing don't done down due during each either else equal even ever every exact exactly example
+examine except explain explains extract few fetch find finally first-class follow following follows for found from full
+fully further get get's give given gives go going good got had has have having he hello help her here hers hey hi him
+his how however i i'd i'll i'm i've if in including indeed instead interpret into is isn't it its it's just keep kindly
+know last let let's like list locate look lookup made make makes many may maybe me mean meaning means mention mentions
+might more most much must my near need needs neither never next no nor not note nothing now of off often ok okay on once
+one only onto open or other our out over paraphrase per perhaps please point print provide provides put question quick
+quickly quotation quote quoted quotes read reading reads recite refer reference references regarding related repeat
+reply require requires response retrieve right said same say saying says search see seen send shall share she should
+show showing shows similar simply since so some something start state stated states still study such sum summarise
+summarize summary sure take tell text than thank thanks that that's the their them then there there's therefore these
+they thing things think this those though through thus till to together too toward towards translate translation try
+turn two type under understand unless until up upon us use used uses using verify versus very via view vs want wants
+was we well were what what's whatever when where where's whereas whether which while who who's whole whom whose why will
+with within without wonder word wording words would write wrong yes yet you you're your yours answer answers
+monday tuesday wednesday thursday friday saturday sunday january february march april june july august september
+october november december today tomorrow yesterday tonight morning afternoon evening noon midnight night day days week
+weeks weekly weekday weekdays weekend month months year years daily time times hour hours minute minutes second-hand
+opens opened opening closes closed closing close starts started starting ends ended ending end arrive arrives arrived
+leave leaves left depart departs meeting meet meets appointment schedule scheduled o'clock approximately approx roughly
+nearly exceed least
+ratio ratios odds score scores scored proportion mix mixed split scale dilution dilute aspect won win wins lost lose
+beat tied tie
+english spanish french german italian portuguese latin greek hebrew
+""".split())
+# Words for a kind of text, not for one text: "the Code" is not a name.
+_GENERIC = frozenset("law laws code codes statute statutes act acts book books document documents source rule rules "
+                     "regulation regulations".split())
+_OWNED = frozenset("our my your their his her its this that these those each any a an".split())
+_ORDINALS = frozenset("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth one two three "
+                      "four five six seven eight nine ten".split())
+_ORDINAL = re.compile(r"[0-9]+(?:st|nd|rd|th)")
+_ROMAN = re.compile(r"(?=[ivxlc])(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})")
+_VERSE_WORDS = frozenset("verse verses v vv chapter chapters ch chap chs".split())
+_LIST_WORDS = frozenset("and or & also then".split())
+
+# ── Numbers ───────────────────────────────────────────────────────────────────
+
+_D = r"[0-9]{1,12}"
+_DASH = r"[-‐‑‒–—−]"
+_HYPHEN = r"[-‐‑‒–−]"                     # a section number has no em dash: "§ 5—what is it?"
+_VERSE = r"(?:verses?|vv?)(?![^\W\d_])\.?"
+_CHAPTER = r"(?:chapters?|chaps?|chs?)(?![^\W\d_])\.?"
+_WITH_VERSE = (rf"(?:(?<![^\W_]){_CHAPTER}\s{{0,3}})?(?P<c3>{_D})\s{{0,3}}[,:]?\s{{0,3}}"
+               rf"(?P<word>{_VERSE})\s{{0,3}}(?P<v3>{_D})")
+_CV_START = re.compile(
+    rf"(?<![0-9])(?P<junk>(?:{_D}(?:[./]|{_DASH})){{1,4}}){_D}:{_D}"      # 4-5:8, 10.0.0.1:80: no reference in it
+    rf"|{_WITH_VERSE}"
+    rf"|(?<![0-9])(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})"
+    rf"|(?<![0-9])(?<![0-9][.:/])(?P<c2>{_D})\.(?P<v2>{_D})", re.IGNORECASE)
+_CV_NEXT = re.compile(
+    rf"(?P<mark>(?:(?:{_VERSE}|{_CHAPTER})\s{{0,3}}){{0,2}})"
+    rf"(?:{_WITH_VERSE}|(?P<c1>{_D})\s{{0,3}}:\s{{0,3}}(?P<v1>{_D})|(?P<c2>{_D})\.(?P<v2>{_D})|(?P<v>{_D}))",
+    re.IGNORECASE)
+# What makes a number another one than it seems: 4:8a, 4:8:2, 4:8ff.
+_CV_BAD_END = re.compile(r"(?:[^\W\d]|[.:/][0-9]|\s?ff?\b)[\w:./]{0,40}", re.IGNORECASE)
+
+_GROUP = r"\([0-9A-Za-z]{1,10}(?:[.\-][0-9A-Za-z]{1,10}){0,3}\)"
+_LATER_GROUP = r"\s\((?:[A-Za-z]|[0-9]{1,3}|[ivxlc]{1,6}|[IVXLC]{1,6})\)"
+_SECTION_NUMBER = (rf"[0-9][0-9A-Za-z]{{0,30}}(?:(?:[.:/]|{_HYPHEN})[0-9A-Za-z]{{1,30}}){{0,10}}"
+                   rf"(?:{_GROUP}){{0,10}}(?:{_LATER_GROUP}){{0,10}}")
+_MARK = r"(?:§§?|(?<![^\W_])(?:sections?|secs?)\b\.?)"
+_SECTION_START = re.compile(
+    rf"(?P<mark>{_MARK})\s{{0,3}}(?P<marked>{_SECTION_NUMBER})"
+    rf"|(?<![0-9])(?<![0-9][.:/\-])(?P<plain>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_NEXT = re.compile(rf"(?P<mark>(?:{_MARK}\s{{0,3}})?)(?P<number>{_SECTION_NUMBER})", re.IGNORECASE)
+_SECTION_BAD_END = re.compile(
+    rf"(?:\w|[.:/(][0-9A-Za-z]|{_HYPHEN}[0-9A-Za-z]|—[0-9])[\w.:/()\-]{{0,40}}"
+    rf"|\s{{0,2}},?\s{{0,2}}et\.?\s{{0,2}}seq\b\.?"
+    rf"|\s{{1,3}}{_DASH}\s{{1,3}}(?:{_MARK}\s{{0,3}})?{_SECTION_NUMBER}", re.IGNORECASE)
+# "12-301(a) and (b)": a part of a section that is named without its number.
+_SECTION_PART = re.compile(rf"(?:{_GROUP}){{1,5}}")
+
+_RANGE = re.compile(rf"\s{{0,3}}(?:{_DASH}|\b(?:to|through|thru)\b)\s{{0,3}}", re.IGNORECASE)
+_RANGE_WORD = re.compile(r"\s{0,3}\b(?:to|through|thru)\b\s{0,3}", re.IGNORECASE)
+_MORE = re.compile(r"\s{0,3}(?:[,;]\s{0,3}(?:(?:and|or)\b|&)?|(?:and|or)\b|&)\s{0,3}", re.IGNORECASE)
+# A number with no mark of its own belongs to the list only when no word follows it.
+_LIST_GOES_ON = re.compile(rf"\s*(?:$|[.,;:?!)\]}}\"'”’*_]|(?:and|or|to|through|thru)\b|&|{_DASH})", re.IGNORECASE)
+
+_CLOCK = re.compile(r"\s{0,2}(?:[ap]\.?\s?m\b|o['’]?clock\b)", re.IGNORECASE)
+_AMOUNT = re.compile(r"\s{0,2}(?:%|percent\b|(?:hundred|thousand|million|billion|trillion)\b)", re.IGNORECASE)
+_MEASURE = re.compile(
+    r"\s{0,2}(?:%|h(?:ou)?rs?\b|h\b|min(?:ute)?s?\b|sec(?:ond)?s\b|noon\b|[ecmp][sd]?t\b|utc\b|gmt\b"
+    r"|ratio\b|odds\b|split\b|mix\b|scale\b|score\b|win\b|lead\b|victory\b|majority\b|proportions?\b|dilution\b)",
+    re.IGNORECASE)
+_AFTER = re.compile(r"\s{0,3}(?P<comma>[,(]?)\s{0,3}(?:(?P<link>of|in|from|under)\b\s{0,3})?", re.IGNORECASE)
+
+
+# ── What was found ────────────────────────────────────────────────────────────
+
+@dataclass
+class _Entry:
+    """One number or range of a reference, as the question has it."""
+    start: int
+    end: int
+    first: str | None                  # None: can't be a number of the source
+    last: str | None = None            # the end of a range
+    bad: bool = False
+
+
+@dataclass
+class _Reference:
+    names: tuple[str, ...]             # the names it could mean; none: one the source doesn't have
+    entry: _Entry
+    echo: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """`text` is written by code: the found texts, or with `complete` False the
+    whole reply. `shown` names what it shows, for the model's instructions."""
+    text: str
+    complete: bool
+    shown: tuple[str, ...] = field(default=())
+
+
+class _TooMany(Exception):
+    """Over a limit: more references, entries or characters than one reply shows."""
+
+
+# ── Names ─────────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class _Word:
+    key: str
+    raw: str
+    start: int
+    end: int
+
+    @property
+    def mark(self) -> bool:
+        """Punctuation, or a word without a letter or digit."""
+        return not any(char.isalnum() for char in self.key)
+
+    @property
+    def capital(self) -> bool:
+        return next((char.isupper() for char in self.raw if char.isalpha()), False)
+
+    @property
+    def common(self) -> bool:
+        return self.key.removesuffix("'s") in _COMMON or (self.key == "may" and not self.capital)
+
+    @property
+    def number(self) -> bool:
+        """A number or ordinal, as in "2 Rivers" and "Second Rivers"."""
+        if self.key == "i":
+            return False
+        roman = _ROMAN.fullmatch(self.key) and (len(self.key) > 1 or self.capital)
+        return bool(self.key.isdigit() or self.key in _ORDINALS or _ORDINAL.fullmatch(self.key) or roman)
+
+    @property
+    def year(self) -> bool:
+        """Four digits, as in "In 2024"."""
+        return self.key.isdigit() and len(self.key) == 4
+
+    @property
+    def ends_sentence(self) -> bool:
+        """A dot after a longer word ends a sentence; after a short one it may be an abbreviation."""
+        return self.raw.endswith(".") and len(self.key) > 4
+
+    @property
+    def distinctive(self) -> bool:
+        """Next to a known name it makes another one of it."""
+        return not self.mark and (self.number or (self.capital and not self.common))
+
+
+def _words(text: str, start: int, end: int) -> list[_Word]:
+    return [_Word(key, text[start + a:start + b], start + a, start + b) for key, a, b in tokens(text[start:end])]
+
+
+def _words_before(text: str, floor: int, end: int) -> list[_Word]:
+    start = max(floor, end - _REACH)
+    found = _words(text, start, end)
+    # The first word may be the end of a longer one, which was cut off.
+    return found[1:] if start > floor else found
+
+
+def _words_after(text: str, start: int) -> list[_Word]:
+    end = min(len(text), start + _REACH)
+    found = _words(text, start, end)
+    return found[:-1] if end < len(text) else found
+
+
+def _known_before(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that ends `found`: its names, and the place of its first word."""
+    best, key = None, ()
+    for place in range(len(found) - 1, -1, -1):
+        if found[place].key == ",":
+            if place == len(found) - 1:
+                return None
+            continue
+        key = (found[place].key, *key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place
+    return best
+
+
+def _known_after(source: Source, found: list[_Word]) -> tuple[tuple[str, ...], int] | None:
+    """The longest spelling that begins `found`: its names, and the place after its last word."""
+    best, key = None, ()
+    for place, word in enumerate(found):
+        if word.key == ",":
+            if place == 0:
+                return None
+            continue
+        key = (*key, word.key)
+        if len(key) > source.longest:
+            break
+        if key in source.spellings:
+            best = source.spellings[key], place + 1
+    return best
+
+
+# What the words around a number say about its name.
+_NAMELESS = "nameless"
+_NO_REFERENCE = "no reference"
+
+
+@dataclass(frozen=True)
+class _Name:
+    names: tuple[str, ...]
+    start: int
+    end: int
+    near: bool = False                      # a known name, made another one by the word in front of it
+
+
+def _unknown_start(found: list[_Word], place: int) -> int:
+    """Where an unknown name that ends at `place` starts, for the reply: the
+    capitalized words and numbers in front belong to it."""
+    while place > 0 and found[place - 1].distinctive and not found[place - 1].ends_sentence:
+        place -= 1
+    return found[place].start
+
+
+def _name_before(source: Source, found: list[_Word], marked: bool) -> _Name | str:
+    """The name in front of a number, from the words in front of it. `marked`: the
+    number has a word or sign of its own (verse, section, §)."""
+    verses = source.format == "chapter_verse"
+    end = found[-1].end if found else 0
+    gap = False                             # punctuation between the name and the number
+    while found:
+        known = _known_before(source, found)
+        if known:
+            names, place = known
+            before = found[place - 1] if place else None
+            if before and before.distinctive and not before.ends_sentence and not before.year:
+                return _Name((), _unknown_start(found, place - 1), end, near=True)
+            return _Name(names, found[place].start, end)
+        last = found[-1]
+        if verses and last.key in _VERSE_WORDS:
+            marked = True
+        elif last.mark and last.key in (",", ":", "(", "-") and not gap:
+            gap = True
+        else:
+            break
+        found = found[:-1]
+    if not found or (gap and not marked):
+        return _NAMELESS
+    last = found[-1]
+    if last.mark or (last.ends_sentence and not verses):
+        return _NAMELESS
+    place = len(found) - 1
+    if last.key in _GENERIC:
+        # "the Code § 5" names nothing; "Water Code § 5" names another one.
+        before = found[place - 1] if place else None
+        if before and before.distinctive:
+            return _Name((), _unknown_start(found, place - 1), end)
+        return _NAMELESS
+    if last.common:
+        return _NAMELESS
+    if not any(char.isalpha() for char in last.key):
+        return _Name((), _unknown_start(found, place), end) if marked and not last.year else _NAMELESS
+    if verses or last.capital or last.number:
+        return _Name((), _unknown_start(found, place), end)
+    return _NO_REFERENCE                    # "our lease, section 5"
+
+
+def _name_after(source: Source, text: str, position: int, only_linked: bool = False) -> _Name | str:
+    """The name behind a number: "section 12-301 of the Example Code"."""
+    match = _AFTER.match(text, position)
+    link = (match["link"] or "").lower()
+    if only_linked and not link:
+        return _NAMELESS
+    found = _words_after(text, match.end())
+    owned = the = False
+    while found and found[0].key in _OWNED | {"the"} and not _known_after(source, found):
+        owned, the = owned or found[0].key in _OWNED, the or found[0].key == "the"
+        found = found[1:]
+    if not found or found[0].mark:
+        return _NAMELESS
+
+    def unknown(place: int) -> _Name:
+        while place < len(found) and found[place].distinctive:
+            place += 1
+        return _Name((), position, found[max(place, 1) - 1].end)
+
+    known = _known_after(source, found)
+    if known:
+        names, place = known
+        behind = found[place] if place < len(found) else None
+        if not link and behind and (behind.number or behind.key in ("§", "§§", "section", "chapter", "verse")):
+            return _NAMELESS                # the next reference's name: "verse 4:8, Rivers 5:1"
+        if behind and not found[place - 1].ends_sentence:
+            if behind.distinctive:
+                return unknown(place)
+            if behind.key == "of" and place + 1 < len(found) and found[place + 1].distinctive:
+                return unknown(place + 1)  # "section 5 of the Example Code of Elsewhere"
+        return _Name(names, position, found[place - 1].end)
+    first = found[0]
+    if first.key in _GENERIC:
+        behind = found[1:3]
+        if behind and (behind[0].distinctive
+                       or (behind[0].key == "of" and len(behind) > 1 and behind[1].distinctive)):
+            return unknown(1 if behind[0].distinctive else 2)
+        return _NO_REFERENCE if owned and not the else _NAMELESS
+    if first.distinctive and (link or the or not match["comma"] or not first.number):
+        return unknown(0)
+    if first.capital or first.common:
+        return _NAMELESS
+    if link == "of" or (link and (owned or the)):
+        return _NO_REFERENCE                # "section 5 of our lease"
+    return _NAMELESS
+
+
+# ── Numbers of each format ────────────────────────────────────────────────────
+
+def _verse(chapter: str, verse: str) -> str | None:
+    """The number as a source has it; leading zeros don't count."""
+    chapter, verse = chapter.lstrip("0"), verse.lstrip("0")
+    return f"{chapter}:{verse}" if 1 <= len(chapter) <= 3 and 1 <= len(verse) <= 3 else None
+
+
+def _verse_of(match: re.Match, chapter: str | None = None) -> str | None:
+    for c, v in (("c3", "v3"), ("c1", "v1"), ("c2", "v2")):
+        if match[c] is not None:
+            return _verse(match[c], match[v])
+    return _verse(chapter or "", match["v"])
+
+
+def _section(number: str) -> str | None:
+    number = re.sub(_HYPHEN, "-", re.sub(r"\s", "", number))
+    return number if len(number) <= 64 else None
+
+
+def _finish(text: str, entry: _Entry, bad_end: re.Pattern) -> bool:
+    """Marks `entry` when what follows makes another number of it."""
+    tail = bad_end.match(text, entry.end)
+    if tail:
+        entry.end, entry.bad = tail.end(), True
+    return entry.bad
+
+
+def _verse_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    """The entry that starts at `start`, and those listed after it."""
+    dotted = start["c2"] is not None
+    entry = _Entry(start.start(), start.end(), None if start["junk"] else _verse_of(start), bad=bool(start["junk"]))
+    entries = [entry]
+    while True:
+        chapter = entry.first.split(":")[0] if entry.first else None
+        if _finish(text, entry, _CV_BAD_END):
+            break
+        link = _RANGE.match(text, entry.end)
+        until = _CV_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _verse_of(until, chapter)
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if entry.last:
+                chapter = entry.last.split(":")[0]
+            if _finish(text, entry, _CV_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        following = _CV_NEXT.match(text, link.end()) if link else None
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if following["v"] is not None and not following["mark"] and not _LIST_GOES_ON.match(text, following.end()) \
+                and not re.match(r"[a-z]\b", text[following.end():following.end() + 2]):
+            break
+        if following["c2"] is not None and not dotted and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break                          # "Rivers 4:8 and verse 5:1 of Lakes"
+        entry = _Entry(following.start(), following.end(), _verse_of(following, chapter))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _section_entries(source: Source, text: str, start: re.Match, named: bool) -> list[_Entry]:
+    entry = _Entry(start.start(), start.end(), _section(start["marked"] or start["plain"]))
+    entries = [entry]
+    while not _finish(text, entry, _SECTION_BAD_END):
+        link = _RANGE_WORD.match(text, entry.end)
+        until = _SECTION_NEXT.match(text, link.end()) if link else None
+        if until:
+            entry.last = _section(until["number"])
+            entry.bad = entry.last is None
+            entry.end = until.end()
+            if _finish(text, entry, _SECTION_BAD_END):
+                break
+        link = _MORE.match(text, entry.end)
+        if not link:
+            break
+        part = _SECTION_PART.match(text, link.end())
+        if part:
+            entry = _Entry(part.start(), part.end(), None, bad=True)
+            entries.append(entry)
+            break
+        following = _SECTION_NEXT.match(text, link.end())
+        if not following or _CLOCK.match(text, following.end()) or _AMOUNT.match(text, following.end()):
+            break
+        if not following["mark"] and following["number"].isalnum() and not _LIST_GOES_ON.match(text, following.end()):
+            break
+        if named and isinstance(_name_after(source, text, following.end(), only_linked=True), _Name):
+            break
+        entry = _Entry(following.start(), following.end(), _section(following["number"]))
+        entries.append(entry)
+        if len(entries) > MAX_REFERENCES:
+            raise _TooMany
+    return entries
+
+
+def _joined(text: str, start: int, end: int) -> bool:
+    """Only a comma, "and" or the like between two references."""
+    return all(word.key in _LIST_WORDS or word.key in (",", ";") or word.key in _VERSE_WORDS
+               for word in _words(text, start, end))
+
+
+def _is_time(text: str, match: re.Match, entries: list[_Entry]) -> bool:
+    """10:05, 4:30:15, 3:1 odds, 10.0.0.1:80: with no known name these are no references."""
+    if match["junk"] or match["c1"] is None:
+        return bool(match["junk"])
+    return (match["v1"].startswith("0") or bool(re.match(r":[0-9]{2}", text[match.end():match.end() + 3]))
+            or any(_CLOCK.match(text, end) or _MEASURE.match(text, end)
+                   for end in (match.end(), *(entry.end for entry in entries))))
+
+
+def _references(question: str, source: Source) -> list[_Reference]:
+    """Every reference in `question`, in its order. Raises _TooMany."""
+    verses = source.format == "chapter_verse"
+    starts = _CV_START if verses else _SECTION_START
+    read = _verse_entries if verses else _section_entries
+    found: list[_Reference] = []
+    # `floor`: what is before it belongs to another number, so no name starts there.
+    position = floor = seen = 0
+    previous: _Name | None = None
+    while match := starts.search(question, position):
+        seen += 1
+        if seen > _MAX_STARTS:
+            raise _TooMany
+        position = match.end()
+        if not verses and match["plain"] and match["plain"].isalnum():
+            continue                       # "Example Code 5": no section mark, so no reference
+        before = _words_before(question, floor, match.start())
+        floor = position
+        if _CLOCK.match(question, position):
+            continue
+        # Kinds of numbers that are references only with a known name, and those
+        # with a word or sign of their own, which can do without one.
+        if verses:
+            needs_name = match["c2"] is not None or (
+                match["c3"] is not None and match[0][0].isdigit() and not match["word"].lower().startswith("verse"))
+            marked = not needs_name and (match["c3"] is not None or (bool(before) and before[-1].key in _VERSE_WORDS))
+        else:
+            needs_name, marked = match["plain"] is not None, match["plain"] is None
+        name = _name_before(source, before, marked)
+        known = isinstance(name, _Name) and (bool(name.names) or name.near)
+        if name == _NO_REFERENCE or (needs_name and not known):
+            continue
+        if verses and match["c2"] is not None and _AMOUNT.match(question, position):
+            continue
+        entries = read(source, question, match, isinstance(name, _Name))
+        if verses and not known and not marked and (
+                name == _NAMELESS or _is_time(question, match, entries) or _one_letter(before, match.start())):
+            continue
+        behind = False
+        start = _mark_start(before, match.start()) if verses else match.start()
+        if name == _NAMELESS:
+            name = _name_after(source, question, entries[-1].end)
+            behind = isinstance(name, _Name)
+            if name == _NO_REFERENCE:
+                floor = position = entries[-1].end
+                continue
+            if not behind:
+                since = before[0].start if before else start
+                name = previous if previous and _joined(question, since, match.start()) \
+                    else _Name(tuple(source.texts), start, start)
+        for place, entry in enumerate(entries):
+            shown = question[entry.start:entry.end]
+            if behind:
+                shown = question[start:entry.end] if place == 0 else shown
+                shown += question[name.start:name.end]
+            elif place == 0 and name is not previous:
+                shown = question[name.start:entry.end]
+            elif name.start < name.end:
+                shown = f"{question[name.start:name.end]} {shown}"
+            found.append(_Reference(name.names, entry, _echo(shown)))
+            if len(found) > MAX_REFERENCES:
+                raise _TooMany
+        previous = name
+        floor = position = max(entries[-1].end, name.end)
+    return found
+
+
+def _mark_start(before: list[_Word], start: int) -> int:
+    """Where "chapter" or "verse" in front of a number starts, for the reply."""
+    for word in reversed(before):
+        if word.key not in _VERSE_WORDS:
+            break
+        start = word.start
+    return start
+
+
+def _one_letter(before: list[_Word], end: int) -> bool:
+    """T14:30, 2026-12-16T14:30: a letter written against the number is no name."""
+    return bool(before) and before[-1].end == end and (
+        len(before[-1].key) == 1 or any(char.isdigit() for char in before[-1].key))
+
+
+def _echo(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= _MAX_ECHO else text[:_MAX_ECHO - 1].rstrip() + "…"
+
+
+# ── The source's texts ────────────────────────────────────────────────────────
+
+def _verses_between(source: Source, name: str, first: str, last: str) -> list[str] | None:
+    """Every verse from `first` to `last`, or None when one is missing."""
+    texts, lasts = source.texts[name], source.last_verse[name]
+    (chapter, verse), (end_chapter, end_verse) = (tuple(map(int, number.split(":"))) for number in (first, last))
+    if (end_chapter, end_verse) < (chapter, verse) or first not in texts or last not in texts:
+        return None
+    found: list[str] = []
+    while chapter <= end_chapter:
+        if chapter not in lasts:
+            return None
+        for number in range(verse, (end_verse if chapter == end_chapter else lasts[chapter]) + 1):
+            if f"{chapter}:{number}" not in texts:
+                return None
+            found.append(f"{chapter}:{number}")
+        chapter, verse = chapter + 1, 1
+    return found
+
+
+def _numbers(source: Source, name: str, entry: _Entry) -> list[str] | None:
+    """The numbers of `name` that `entry` asks for, or None: not found."""
+    texts = source.texts[name]
+    if entry.bad or entry.first not in texts:
+        return None
+    if entry.last is None:
+        return [entry.first]
+    if entry.last not in texts:
+        return None
+    if source.format == "chapter_verse":
+        return _verses_between(source, name, entry.first, entry.last)
+    order = list(texts)
+    first, last = order.index(entry.first), order.index(entry.last)
+    return order[first:last + 1] if first <= last else None
+
+
+def _label(name: str, numbers: list[str]) -> str:
+    return f"{name} {numbers[0]}" if len(numbers) == 1 else f"{name} {numbers[0]} to {numbers[-1]}"
+
+
+def look_up(question: str, source: Source) -> Lookup | None:
+    """The text of every reference in `question`, or what stands in the way of it.
+    None when the question has no reference."""
+    blocks: dict[tuple[str, str], str] = {}
+    problems: list[str] = []
+    missing = False
+    try:
+        references = _references(question, source)
+        if not references:
+            return None
+        characters = 0
+        for reference in references:
+            having = {name: numbers for name in reference.names
+                      if (numbers := _numbers(source, name, reference.entry)) is not None}
+            if not having:
+                missing = True
+                problems.append(f'"{reference.echo}" was not found in {source.label}.')
+                continue
+            if len(reference.names) > 1 and len(having) > 1:
+                candidates = ", ".join(_label(name, having[name]) for name in list(having)[:_MAX_CANDIDATES])
+                problems.append(f'"{reference.echo}" could mean more than one text in {source.label}: {candidates}. '
+                                "Please name the one you mean.")
+                continue
+            if len(reference.names) > 1:
+                names = ", ".join(reference.names[:_MAX_CANDIDATES])
+                more = ", …" if len(reference.names) > _MAX_CANDIDATES else ""
+                (name, numbers), = having.items()
+                problems.append(f'"{reference.echo}" could mean more than one name in {source.label} ({names}{more}); '
+                                f"only {_label(name, numbers)} is there. Please name the one you mean.")
+                continue
+            (name, numbers), = having.items()
+            for number in numbers:
+                if (name, number) in blocks:
+                    continue
+                text = source.texts[name][number]
+                characters += len(text)
+                if len(blocks) >= MAX_ENTRIES or characters > MAX_CHARACTERS:
+                    raise _TooMany
+                blocks[name, number] = f"{name} {number} (source: {source.label})\n{text}"
+    except _TooMany:
+        return Lookup(_TOO_LONG, False)
+    if not problems:
+        return Lookup("\n\n".join(blocks.values()), True, tuple(f"{name} {number}" for name, number in blocks))
+    lines = list(dict.fromkeys(problems)) + ([_ASK_AGAIN] if missing else [])
+    return Lookup("\n\n".join([*blocks.values(), "\n".join(lines)]), False)
 ```
 
 ### api/services/batch_write.py
@@ -5001,6 +6764,7 @@ from services import collection_writes, collection_recovery
 from config import settings
 from models.schemas import CreateCollectionRequest, StoredCollectionRequest
 from services import answer_config
+from services import anonymous_qa
 from services import ingest_config
 from services import retrieval_config
 from services import sources
@@ -5017,7 +6781,7 @@ DISTANCE_MAP = {
     "l2-squared": VectorDistances.L2_SQUARED,
 }
 
-COLLECTION_PROPERTIES = [
+STANDARD_PROPERTIES = [
     Property(name="content", data_type=DataType.TEXT, index_searchable=True, index_filterable=True),
     Property(name="source_file", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
     Property(name="source_type", data_type=DataType.TEXT, index_searchable=False, index_filterable=True),
@@ -5027,6 +6791,28 @@ COLLECTION_PROPERTIES = [
     Property(name="chunk_overlap", data_type=DataType.INT, index_filterable=True),
     Property(name="created_at", data_type=DataType.DATE, index_filterable=True),
 ]
+
+# Where a passage comes from, for its citation (#1108). Optional: a value that
+# isn't known is left out. Kept out of embeddings, keyword search and filters.
+CITATION_PROPERTIES = [
+    Property(name="source_url", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # Text, because it can be a year, a year and month, or a full date.
+    Property(name="source_date", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    # The document's latest upload, as origins.added writes it. created_at can't
+    # say it: a re-chunk resets that.
+    Property(name="added_at", data_type=DataType.TEXT, index_searchable=False,
+             index_filterable=False, skip_vectorization=True),
+    Property(name="page", data_type=DataType.INT, index_filterable=False, skip_vectorization=True),
+    Property(name="start_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+    Property(name="end_seconds", data_type=DataType.NUMBER, index_filterable=False,
+             skip_vectorization=True),
+]
+CITATION_FIELDS = tuple(p.name for p in CITATION_PROPERTIES)
+
+COLLECTION_PROPERTIES = STANDARD_PROPERTIES + CITATION_PROPERTIES
 
 
 def get_client() -> weaviate.WeaviateClient:
@@ -5153,8 +6939,13 @@ def _delete_collection_sync(name: str) -> int:
     # create or import of the name, so the rest of the delete goes on.
     try:
         answer_config.delete(canonical_name)
-    except OSError:
+    except (OSError, answer_config.InvalidAnswerSettings):
         log.exception("Could not remove the answer settings of deleted collection %r", canonical_name)
+    # A deleted collection is no longer open to anonymous questions (#1109).
+    try:
+        anonymous_qa.forget(canonical_name)
+    except OSError:
+        log.exception("Could not remove the anonymous Q&A setting of deleted collection %r", canonical_name)
     collection_recovery.retire_deleted(canonical_name, client)
     # Retained originals must go with the collection. The sources volume is
     # surfaced nowhere in the UI, so a leak here would be invisible.
@@ -5334,9 +7125,12 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
     # Property names/types and skip/name flags also determine provider input.
     # Refuse unknown module options and custom properties instead of copying
     # old vectors into the fixed schema with different future insert rules.
+    # A collection from before the citation properties may lack them (#1108).
     expected_properties = {p.name: p._to_dict() for p in COLLECTION_PROPERTIES}
     properties = list(getattr(cfg, "properties", None) or [])
-    compatible = compatible and len(properties) == len(expected_properties) and {p.name for p in properties} == set(expected_properties)
+    names = {p.name for p in properties}
+    compatible = (compatible and len(properties) == len(names)
+                  and {p.name for p in STANDARD_PROPERTIES} <= names <= set(expected_properties))
     for prop in properties:
         expected = expected_properties.get(prop.name)
         rules = getattr(prop, "vectorizer_config", None)
@@ -5354,6 +7148,38 @@ def _validate_reindex_vectorizer_sync(name: str) -> None:
                          "re-embed with the configured model first")
 
 
+def _add_citation_properties(coll) -> list[str]:
+    """Add the citation properties a standard collection lacks (#1108), and return
+    their names. Only the schema changes: no object is written or re-embedded. A
+    collection without all the standard properties isn't ours and is left alone."""
+    cfg = telemetry.call("weaviate.config", coll.config.get)
+    present = {p.name for p in getattr(cfg, "properties", None) or []}
+    if not {p.name for p in STANDARD_PROPERTIES} <= present:
+        return []
+    missing = [p for p in CITATION_PROPERTIES if p.name not in present]
+    for prop in missing:
+        telemetry.call("weaviate.config", coll.config.add_property, prop)
+    return [p.name for p in missing]
+
+
+@collection_writes.serialized("name")
+def _upgrade_collection_sync(name: str) -> list[str]:
+    return _add_citation_properties(get_client().collections.get(name))
+
+
+def upgrade_collections() -> list[str]:
+    """Give every existing collection the citation properties (#1108); the names
+    of those changed. One that fails is logged and gets them when a passage that
+    needs them is stored."""
+    upgraded = []
+    for name in sorted(telemetry.call("weaviate.list", get_client().collections.list_all, simple=True)):
+        try:
+            if _upgrade_collection_sync(name):
+                upgraded.append(name)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to collection %r", name)
+    return upgraded
+
 
 # Just after a collection is created under a name that was dropped moments
 # earlier, Weaviate can reject writes until the new index is loaded.
@@ -5367,6 +7193,9 @@ _INSERT_RETRY_DELAY = 1.0
 def _insert_chunks_sync(collection_name: str, chunks: list[dict]) -> None:
     client = get_client()
     coll = client.collections.get(collection_name)
+    if any(chunk.get(field) is not None for chunk in chunks for field in CITATION_FIELDS):
+        # Added here too in case the startup upgrade didn't reach this one (#1108).
+        _add_citation_properties(coll)
     for attempt in range(1, _INSERT_ATTEMPTS + 1):
         try:
             # The writer verifies persisted records and removes only UUIDs
@@ -5590,6 +7419,22 @@ def _distance_to_score(coll):
     return to_score
 
 
+def _retrieved(obj, score: float | None) -> dict:
+    """A query result as the answer uses it. The queries name no properties, so
+    one on a collection that lacks the citation properties still works (#1108)."""
+    found = obj.properties
+    row = {
+        "content": found.get("content", ""),
+        "source_file": found.get("source_file", ""),
+        "chunk_index": found.get("chunk_index", 0),
+        "score": score,
+    }
+    for name in ("source_type", *CITATION_FIELDS):
+        if found.get(name) is not None:
+            row[name] = found[name]
+    return row
+
+
 def _near_vector_query_sync(
     collection_name: str, vector: list[float], top_k: int
 ) -> list[dict]:
@@ -5600,16 +7445,10 @@ def _near_vector_query_sync(
         near_vector=vector,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5629,16 +7468,10 @@ def _near_text_query_sync(
         query=query,
         limit=top_k,
         return_metadata=MetadataQuery(distance=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            "score": to_score(obj.metadata.distance),
-        })
+        rows.append(_retrieved(obj, to_score(obj.metadata.distance)))
     return rows
 
 
@@ -5658,17 +7491,11 @@ def _hybrid_query_sync(
         alpha=alpha,
         limit=top_k,
         return_metadata=MetadataQuery(score=True),
-        return_properties=["content", "source_file", "chunk_index"],
     )
     rows = []
     for obj in result.objects:
-        rows.append({
-            "content": obj.properties.get("content", ""),
-            "source_file": obj.properties.get("source_file", ""),
-            "chunk_index": obj.properties.get("chunk_index", 0),
-            # Weaviate's fusion score, higher is better; missing reads as None (#376).
-            "score": obj.metadata.score,
-        })
+        # Weaviate's fusion score, higher is better; missing reads as None (#376).
+        rows.append(_retrieved(obj, obj.metadata.score))
     return rows
 
 
@@ -5799,9 +7626,11 @@ def same_model(a: str, b: str) -> bool:
 
 
 def required_models() -> list[str]:
-    """The embedding, answer and build models, `name:tag`, each once, in that order."""
+    """The embedding, answer and build models, `name:tag`, each once, in that order.
+    The answer model isn't needed when the Anthropic API answers (#1105)."""
     seen: list[str] = []
-    for model in (settings.embed_model, settings.answer_model, settings.build_model):
+    answer = () if settings.hosted_answers else (settings.answer_model,)
+    for model in (settings.embed_model, *answer, settings.build_model):
         if tagged(model) not in seen:
             seen.append(tagged(model))
     return seen
@@ -5856,9 +7685,13 @@ async def loaded_models() -> list[dict]:
 async def check_health(with_version: bool = True) -> dict:
     """`llm` is the answer model, `build_llm` the build model (#671). A model is
     present only when Ollama lists its exact `name:tag` (#673). `with_version`
-    adds `version` (`GET /api/version`), for /health/details."""
+    adds `version` (`GET /api/version`), for /health/details. With hosted answers
+    (#1105) `llm` names the Claude model and is never checked: a call costs money,
+    and an outage there must not mark this stack unhealthy."""
     answer, build = settings.answer_model, settings.build_model
-    same = same_model(answer, build)
+    hosted = ({"status": "ok", "latency_ms": None, "model": settings.anthropic_model,
+               "provider": "anthropic"} if settings.hosted_answers else None)
+    same = hosted is None and same_model(answer, build)
     start = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -5871,7 +7704,7 @@ async def check_health(with_version: bool = True) -> dict:
                 ok = tagged(model) in models
                 return {"status": "ok" if ok else "error", "latency_ms": latency_ms, "model": model}
 
-            result = {"llm": entry(answer), "build_llm": entry(build),
+            result = {"llm": hosted or entry(answer), "build_llm": entry(build),
                       "embed": entry(settings.embed_model), "same_model": same}
             if any(result[k]["status"] != "ok" for k in ("llm", "build_llm", "embed")):
                 telemetry.outcome("error")
@@ -5879,7 +7712,7 @@ async def check_health(with_version: bool = True) -> dict:
         telemetry.outcome("error", exc)
         latency_ms = int((time.monotonic() - start) * 1000)
         return {
-            "llm": {"status": "error", "latency_ms": latency_ms, "model": answer},
+            "llm": hosted or {"status": "error", "latency_ms": latency_ms, "model": answer},
             "build_llm": {"status": "error", "latency_ms": latency_ms, "model": build},
             "embed": {"status": "error", "latency_ms": latency_ms, "model": settings.embed_model},
             "same_model": same,
@@ -5889,6 +7722,155 @@ async def check_health(with_version: bool = True) -> dict:
     if with_version:
         result["version"] = await version()
     return result
+```
+
+### api/services/anthropic_client.py
+
+```python
+"""The optional hosted answer model (#1105): Claude through the Anthropic API.
+
+Used only with ANSWER_LLM_PROVIDER=anthropic, for the two calls of a question
+(its rewrite and its answer). Each question, the passages retrieved for it
+(with their source file names in the engineer format), the collection's
+answer instructions (#1106) and the names of the references shown (#1107,
+never their text) leave this host; embeddings and every other model call stay
+with Ollama.
+
+Nothing here may log, or pass on, the API key, a request's text or Anthropic's
+response body: an exception from the SDK holds the body, so none leaves here.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from config import settings
+from services import telemetry
+
+_log = logging.getLogger(__name__)
+
+# Fixed, so no ANTHROPIC_BASE_URL in the environment can send the key and the
+# passages elsewhere.
+BASE_URL = "https://api.anthropic.com"
+# The model's thinking counts towards it, so it is far above an answer's length.
+MAX_TOKENS = 16000
+# A retry after an attempt that timed out has under 20 s of CALL_SECONDS left, and
+# sends the passages again. The attempt limit stays, as a shorter one would cut
+# long answers.
+ATTEMPT_SECONDS = 120.0
+CONNECT_SECONDS = 5.0
+MAX_RETRIES = 2
+# One call, its retries and waits included: a question makes two, and the proxy
+# gives it 300 s.
+CALL_SECONDS = 140.0
+
+# AnswerModelError.reason by HTTP status. 408, 409 and 5xx are `unavailable`,
+# and any other status is `request_refused`.
+_REASONS = {401: "key_refused", 403: "key_refused", 402: "billing", 404: "model_not_found",
+            429: "rate_limited", 408: "unavailable", 409: "unavailable"}
+
+# The stop reasons a log line may name; anything else is logged without its text.
+_STOPS = {"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn",
+          "model_context_window_exceeded"}
+
+
+class AnswerModelError(Exception):
+    """The hosted model gave no usable answer. `reason` is one of `unavailable`,
+    `rate_limited`, `key_refused`, `billing`, `model_not_found`,
+    `request_refused`, `declined` and `incomplete`."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _sdk():
+    """The SDK, imported on first use so that an instance answering with Ollama never loads it."""
+    import anthropic
+    # At DEBUG these log whole requests, and ANTHROPIC_LOG or a root logger set
+    # to DEBUG would turn that on.
+    for name in ("anthropic", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return anthropic
+
+
+def _http_client(sdk):
+    # The SDK's own client follows redirects, which could carry the key to another host.
+    # The proxy variables of the api container's environment (HTTPS_PROXY, ALL_PROXY,
+    # NO_PROXY) apply, on purpose, for sites that reach the internet only through a
+    # proxy; through one, the TLS connection still ends at api.anthropic.com.
+    return sdk.DefaultAsyncHttpxClient(follow_redirects=False)
+
+
+async def _send(sdk, system: str, user: str):
+    async with sdk.AsyncAnthropic(
+        api_key=settings.anthropic_api_key.get_secret_value(),
+        base_url=BASE_URL,
+        timeout=sdk.Timeout(ATTEMPT_SECONDS, connect=CONNECT_SECONDS),
+        max_retries=MAX_RETRIES,
+        http_client=_http_client(sdk),
+        # Its own spans, and this stack's trace IDs sent to Anthropic, stay off.
+        open_telemetry={"traces": False, "propagation": False},
+    ) as client:
+        # The SDK adds ANTHROPIC_CUSTOM_HEADERS from the environment after its own headers, so it could
+        # replace the key's header or add one of its own: none is sent.
+        client._custom_headers = {}
+        return await client.messages.create(
+            model=settings.anthropic_model,
+            max_tokens=MAX_TOKENS,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+
+
+def _failure(reason: str, kind: str, status=None, request_id=None,
+             cause: Exception | None = None) -> AnswerModelError:
+    """The error to raise, after its one log line. `cause` is a blank exception
+    that only tells telemetry a timeout from a connection failure."""
+    if not (isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id)):
+        request_id = None
+    _log.warning("The Anthropic API gave no answer: %s (%s, HTTP status %s, request ID %s)",
+                 reason, kind, status or "none", request_id or "none")
+    error = AnswerModelError(reason)
+    error.__cause__ = cause
+    return error
+
+
+def _failed_call(sdk, exc: Exception) -> AnswerModelError:
+    kind = type(exc).__name__
+    if isinstance(exc, (TimeoutError, sdk.APITimeoutError)):
+        return _failure("unavailable", kind, cause=TimeoutError())
+    if isinstance(exc, sdk.APIConnectionError):
+        return _failure("unavailable", kind, cause=ConnectionError())
+    if isinstance(exc, sdk.APIStatusError):
+        status = exc.status_code
+        reason = "unavailable" if status >= 500 else _REASONS.get(status, "request_refused")
+        return _failure(reason, kind, status, exc.request_id)
+    return _failure("unavailable", kind)      # a reply that can't be read
+
+
+@telemetry.traced("anthropic.chat")
+async def chat(system: str, user: str) -> str:
+    """The hosted model's reply to one system and one user text, or AnswerModelError."""
+    sdk = await asyncio.to_thread(_sdk)
+    failure = None
+    try:
+        message = await asyncio.wait_for(_send(sdk, system, user), CALL_SECONDS)
+        if not isinstance(message, sdk.types.Message) or getattr(message, "type", None) != "message":
+            raise TypeError("not a message")
+        stop, request_id = message.stop_reason, message._request_id
+        # Only text: a thinking block is never returned, logged or stored.
+        text = "".join(block.text for block in message.content if block.type == "text")
+    except Exception as exc:                          # noqa: BLE001
+        failure = _failed_call(sdk, exc)
+    if failure is not None:
+        raise failure           # outside the handler, so it doesn't carry the SDK's exception
+    if stop == "refusal":
+        raise _failure("declined", "refusal", 200, request_id)
+    if stop != "end_turn" or not text.strip():
+        raise _failure("incomplete", f"stop reason {stop if stop in _STOPS else 'unknown'}", 200, request_id)
+    return text
 ```
 
 ### api/services/ollama_startup.py
@@ -5998,6 +7980,19 @@ def _get_semantic_model():
     return _semantic_model
 
 
+class Merged(str):
+    """Chunks joined by _enforce_min_chunk_size. Their text can overlap in the
+    file, so each piece's own position is looked up (#1108, positions.locate)."""
+
+    pieces: list[str]
+
+
+def _join(first: str, second: str) -> Merged:
+    joined = Merged(first + " " + second)
+    joined.pieces = [*getattr(first, "pieces", [first]), second]
+    return joined
+
+
 def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
     if not chunks or min_size <= 0:
         return chunks
@@ -6006,7 +8001,7 @@ def _enforce_min_chunk_size(chunks: list[str], min_size: int) -> list[str]:
         # Merge a short chunk into the previous one, unless that would take the
         # previous one over the ceiling: then it stays short rather than long.
         if len(chunk) < min_size and result and len(result[-1]) + 1 + len(chunk) <= MAX_CHUNK_CHARACTERS:
-            result[-1] = result[-1] + " " + chunk
+            result[-1] = _join(result[-1], chunk)
         else:
             result.append(chunk)
     return [c for c in result if c.strip()] or chunks
@@ -6020,6 +8015,10 @@ def _cap_chunk_length(chunks: list[str]) -> list[str]:
     """
     capped: list[str] = []
     for chunk in chunks:
+        if len(chunk) <= MAX_CHUNK_CHARACTERS:
+            if chunk:
+                capped.append(chunk)                # as it is: it may be a Merged
+            continue
         start, end = 0, len(chunk)
         while end - start > MAX_CHUNK_CHARACTERS:
             limit = start + MAX_CHUNK_CHARACTERS
@@ -6300,7 +8299,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from services import chunker
+from services import chunker, positions
 from services.chunker import ChunkLimitError
 
 _BLOCK = 1024 * 1024
@@ -6343,7 +8342,7 @@ class Settings:
 # ── types ────────────────────────────────────────────────────────────────────
 
 def file_type(path: Path) -> str:
-    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`)."""
+    """jsonl, json, txt, md, csv or elements (`.pdf`, `.docx`, `.srt`, `.vtt`)."""
     from services import ingest_pipeline as ip
     if ip._is_jsonl(path.name):
         return "jsonl"
@@ -6476,11 +8475,17 @@ def _cut_text(text: str, limit: int) -> list[str]:
 
 
 def _new_element(element: Any, text: str) -> Any:
+    """A piece of a cut element, which keeps its page or its time (#1108)."""
+    if hasattr(element, "with_text"):
+        return element.with_text(text)
     try:
-        return type(element)(text=text)
+        piece = type(element)(text=text)
     except Exception:
         from unstructured.documents.elements import Text
-        return Text(text=text)
+        piece = Text(text=text)
+    if hasattr(element, "metadata"):
+        piece.metadata = element.metadata
+    return piece
 
 
 def _csv_row(cells: list[str], dialect: Any) -> str:
@@ -6760,7 +8765,7 @@ def _chunk_units(source: _Source, units: list[Unit]) -> Iterator[list[str]]:
             raise
         yield from _chunk_units(source, pieces)
         return
-    yield chunks
+    yield positions.locate(source.path, chunks, elements, source.settings)
 
 
 # ── a file (S2, S3.1) ────────────────────────────────────────────────────────
@@ -6855,7 +8860,7 @@ def split_file(path: Path, settings: Settings, parse: Callable | None = None,
             except ChunkLimitError:
                 pass
             else:
-                yield "whole", chunks
+                yield "whole", positions.locate(path, chunks, elements, settings)
                 return
         source.check_header()
         yield from _parts(source, first, pending, units)
@@ -7007,6 +9012,216 @@ def _parts(source: _Source, first: list[Unit], pending: Unit | None,
         if alone or isinstance(exc, StoredTextTooLarge):
             raise
         raise PartError(number + 1, exc) from exc
+```
+
+### api/services/subtitles.py
+
+```python
+"""Subtitle files, .srt and .vtt, read into cues that keep their times (#1108)."""
+from __future__ import annotations
+
+import html
+import re
+from pathlib import Path
+
+from services import splitter
+
+EXTENSIONS = {".srt", ".vtt"}
+MAX_SUBTITLE_BYTES = 50_000_000
+
+_LINES = re.compile(r"\r\n|\r|\n")
+_SRT_TIME = r"([0-9]{1,5}):([0-5][0-9]):([0-5][0-9])[,.]([0-9]{3})"
+_VTT_TIME = r"(?:([0-9]{1,5}):)?([0-5][0-9]):([0-5][0-9])\.([0-9]{3})"
+# What follows the end time is VTT cue settings, or SRT coordinates: ignored.
+_SRT_CUE = re.compile(rf"\s*{_SRT_TIME}\s*-->\s*{_SRT_TIME}(?:\s.*)?")
+_VTT_CUE = re.compile(rf"\s*{_VTT_TIME}\s*-->\s*{_VTT_TIME}(?:\s.*)?")
+# A time line written wrong, such as `0:01 -> 0:02`, so that it isn't read as text.
+_ALMOST = re.compile(r"\s*[0-9][0-9:.,]*\s*-+>")
+# No `<` or `{` inside, so a long run of them is read once. Tags start with a
+# letter or a slash, or are a VTT time, so `1 < 2` stays.
+_MARKUP = re.compile(r"</?[A-Za-z][^<>]*>|</>|<[0-9:.]+>|\{\\[^{}]*\}")
+_VTT_SKIPPED = re.compile(r"(?:NOTE(?:\s.*)?|STYLE\s*|REGION\s*)")
+
+
+class Cue:
+    """One subtitle, shaped as the chunkers and the splitter use a parsed element."""
+
+    category = "NarrativeText"
+
+    def __init__(self, text: str, start: float, end: float) -> None:
+        self.text, self.start, self.end = text, start, end
+
+    def __str__(self) -> str:
+        return self.text
+
+    def with_text(self, text: str) -> "Cue":
+        """A piece of this cue, when it is cut: the same times."""
+        return Cue(text, self.start, self.end)
+
+
+def _seconds(hours: str | None, minutes: str, seconds: str, millis: str) -> float:
+    return (int(hours or 0) * 3_600_000 + int(minutes) * 60_000
+            + int(seconds) * 1000 + int(millis)) / 1000
+
+
+def _plain(lines: list[str]) -> str:
+    return " ".join(html.unescape(_MARKUP.sub("", " ".join(lines))).split())
+
+
+def parse(path: Path) -> list[Cue]:
+    """The cues with text, in file order. ValueError names the line that is wrong."""
+    if path.stat().st_size > MAX_SUBTITLE_BYTES:
+        raise ValueError(f"is over {MAX_SUBTITLE_BYTES // 1_000_000} MB, the most a subtitle file can be")
+    text = path.read_bytes().decode(splitter.text_encoding(path)).removeprefix("\ufeff")
+    vtt = path.suffix.lower() == ".vtt"
+    cue_line = _VTT_CUE if vtt else _SRT_CUE
+    lines = _LINES.split(text)
+    if vtt and not re.match(r"WEBVTT(?:\s|$)", lines[0]):
+        raise ValueError("is not a WebVTT file: its first line must start with WEBVTT")
+
+    found: list[tuple[float, float, list[str]]] = []
+    current: list[str] | None = None        # the open cue's text lines
+    skipping = False                        # inside a VTT comment, style or region
+    fresh = True                            # at a block's start: a blank line, or its counter, came before
+    previous_counter = False                # the line just read was digits, added to the open SRT cue
+    for number, line in enumerate(lines, 1):
+        if vtt and number == 1:
+            fresh = False
+            continue
+        if not line.strip():
+            fresh, skipping, previous_counter = True, False, False
+            if vtt:
+                current = None
+            continue
+        if skipping:
+            continue
+        if vtt and fresh and current is None and _VTT_SKIPPED.fullmatch(line):
+            skipping = True
+            continue
+        match = cue_line.fullmatch(line) if "-->" in line else None
+        if match:
+            # An SRT counter, right before its time line, was read as the last
+            # line of the cue before it. Digits with a blank line after them are text.
+            if previous_counter:
+                current.pop()
+            start, end = _seconds(*match.groups()[:4]), _seconds(*match.groups()[4:])
+            if end < start:
+                raise ValueError(f"has a subtitle that ends before it starts, at line {number}")
+            current = []
+            found.append((start, end, current))
+            fresh = previous_counter = False
+            continue
+        counter = not vtt and fresh and line.strip().isdecimal()
+        # A time line written wrong counts only where a time line is expected;
+        # inside a cue, `3 -> 4 today` is text.
+        expected = fresh or current is None
+        if not counter and (("-->" in line and (vtt or fresh)) or (expected and _ALMOST.match(line))
+                            or (not vtt and current is None)):
+            raise ValueError(f"has no valid time line where one is expected, at line {number}")
+        if current is not None:
+            current.append(line)
+        previous_counter = not vtt and current is not None and line.strip().isdecimal()
+        fresh = counter
+
+    cues = [Cue(text, start, end) for start, end, kept in found if (text := _plain(kept))]
+    if not cues:
+        raise ValueError("has no subtitles with text")
+    return cues
+```
+
+### api/services/positions.py
+
+```python
+"""The page or the time each chunk of a file comes from (#1108).
+
+The chunkers return text alone. Each chunk is found again in the parsed
+elements, in order, so every strategy, every part of a split file and every
+re-chunk gets positions the same way, and no chunk's text changes.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import accumulate
+from pathlib import Path
+from typing import Any
+
+# How far past the previous chunk the next one is looked for, in compared
+# characters. It is right there unless chunks in between weren't found.
+_AHEAD = 200_000
+_REPEATING = ("overlap", "language")
+
+
+class Located(str):
+    """A chunk with the position properties to store with it."""
+
+    position: dict[str, Any]
+
+
+def of(chunk: str) -> dict[str, Any]:
+    return dict(getattr(chunk, "position", {}))
+
+
+def _compared(text: str) -> str:
+    # Whitespace and full stops are all the chunkers add or remove.
+    return "".join(text.split()).replace(".", "")
+
+
+def _page(first: Any, last: Any) -> dict[str, Any]:
+    page = getattr(getattr(first, "metadata", None), "page_number", None)
+    return {} if page is None else {"page": page}
+
+
+def _time(first: Any, last: Any) -> dict[str, Any]:
+    if last.end < first.start:                  # cues out of order
+        return {"start_seconds": first.start}
+    return {"start_seconds": first.start, "end_seconds": last.end}
+
+
+_POSITIONS = {".pdf": _page, ".srt": _time, ".vtt": _time}
+
+
+def locate(path: Path, chunks: list[str], elements: list[Any] | None, settings: Any) -> list[str]:
+    """The same chunks, each with its position when the file's type has one."""
+    position = _POSITIONS.get(path.suffix.lower())
+    if position is None or not elements:
+        return chunks
+    texts = [_compared(str(element)) for element in elements]
+    text = "".join(texts)
+    starts = [0, *accumulate(len(t) for t in texts)][:-1]
+    # These two repeat up to chunk_overlap characters of the chunk before.
+    overlap = settings.chunk_overlap if settings.strategy in _REPEATING else 0
+    end = 0
+    previous = ""
+
+    def find(piece: str) -> tuple[int, int] | None:
+        nonlocal end, previous
+        needle = _compared(piece)
+        repeated = len(_compared(previous[-overlap:])) if overlap else 0
+        previous = piece
+        if not needle:
+            return None
+        # From where the repeat can start, and never a match that ends before
+        # the previous chunk did.
+        begin = text.find(needle, max(end - repeated, end - len(needle), 0),
+                          end + _AHEAD + len(needle))
+        if begin < 0:
+            return None
+        end = begin + len(needle)
+        return begin, end
+
+    located = []
+    for chunk in chunks:
+        found = [span for piece in getattr(chunk, "pieces", [chunk]) if (span := find(piece))]
+        chunk = Located(chunk)
+        chunk.position = {}
+        if found:
+            # An element with nothing to compare shares its start with the next
+            # one; bisect_right takes the one the character is in.
+            first = elements[bisect_right(starts, found[0][0]) - 1]
+            last = elements[bisect_right(starts, found[-1][1] - 1) - 1]
+            chunk.position = position(first, last)
+        located.append(chunk)
+    return located
 ```
 
 ### api/services/ingest_estimate.py
@@ -7312,7 +9527,7 @@ from services import batch_write, collection_writes, jobstore
 from config import settings
 from models.schemas import IngestConfig
 from services.chunker import MAX_TEXT_CHARACTERS, chunk as do_chunk
-from services import ingest_estimate, parts, sources, splitter
+from services import ingest_estimate, origins, parts, positions, sources, splitter, subtitles
 from services import weaviate_client as wc
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".jsonl"}
@@ -7392,6 +9607,11 @@ def _is_jsonl(name: str) -> bool:
 
 def _skip_reason(name: str) -> str:
     """Why a file is not ingested, for the job's `skipped` list."""
+    # Ingest takes both of these; only document preparation skips them (#1108).
+    if origins.is_metadata_file(name):
+        return "upload it in an import, together with the files it describes"
+    if Path(name.lower()).suffix in subtitles.EXTENSIONS:
+        return "subtitles need no preparation; import the file as it is"
     return f"unsupported type '{Path(name.lower()).suffix or 'none'}'"
 
 
@@ -7934,6 +10154,8 @@ def _parse_file(path: Path) -> tuple[str, list[Any]]:
         elements = partition_csv(filename=str(path))
     elif ext == ".json":
         return _parse_json(path)
+    elif ext in subtitles.EXTENSIONS:
+        elements = subtitles.parse(path)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
 
@@ -8118,6 +10340,7 @@ def _process_job_sync(
     min_chunk_size: int,
     labels: dict[Path, str] | None = None,
     names: dict[Path, str] | None = None,
+    origin_of: dict[Path, dict[str, str]] | None = None,
 ) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
@@ -8145,6 +10368,9 @@ def _process_job_sync(
                 # removal of a failed file's parts tell its chunks apart by it.
                 created = datetime.now(timezone.utc)
                 now = created.isoformat()
+                # Its URL and date, from the upload's metadata file, and the date
+                # it was added (#1108).
+                origin = {**(origin_of or {}).get(path, {}), "added": origins.added(created)}
                 stored, part_count, kind, replacing = 0, 0, "whole", False
                 try:
                     # A file over the per-file limits comes as parts (#621), each
@@ -8162,7 +10388,7 @@ def _process_job_sync(
                         source = name if kind == "whole" else parts.part_name(name, part_count)
                         weaviate_chunks = [
                             {
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -8170,6 +10396,8 @@ def _process_job_sync(
                                 "chunk_size": chunk_size,
                                 "chunk_overlap": chunk_overlap,
                                 "created_at": now,
+                                **origins.properties(origin),
+                                **positions.of(c),
                             }
                             for i, c in enumerate(chunks)
                         ]
@@ -8221,6 +10449,7 @@ def _process_job_sync(
                         path,
                         "application/gzip" if encoding else media_type,
                         replace=True,
+                        origin=origin,
                     )
                 except (OSError, ValueError) as exc:
                     # Retention failing must not fail an otherwise good ingest;
@@ -8724,7 +10953,28 @@ def _unreadable(safe_name: str, remedy: str) -> UploadRejected:
         safe_name)
 
 
-def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget) -> None:
+def _accepted(name: str, collector: origins.Collector | None) -> bool:
+    """Whether an uploaded file or ZIP member is a document this upload takes.
+    Subtitles only where a metadata file is too: in an import (#1108)."""
+    suffix = PurePosixPath(name).suffix.lower()
+    return (suffix in SUPPORTED_EXTENSIONS or _is_jsonl_gz(name)
+            or (collector is not None and suffix in subtitles.EXTENSIONS))
+
+
+def _collect(collector: origins.Collector, data: bytes, folder: str, label: str,
+             safe_name: str) -> None:
+    """Read one rag-metadata.json; a wrong one refuses the whole upload (#1108)."""
+    try:
+        collector.add(data, folder)
+    except ValueError as exc:
+        raise _rejected(
+            "METADATA_INVALID",
+            f"'{label}' can't be used: {exc}. Nothing was imported. Correct it and upload again.",
+            safe_name) from exc
+
+
+def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBudget,
+                 collector: origins.Collector | None = None) -> None:
     """Validate one uploaded ZIP, then queue its supported members.
 
     Every member is read to its end first, including the ones that will be
@@ -8851,8 +11101,14 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} (macOS metadata (AppleDouble), not a document)")
                 continue
-            if not (PurePosixPath(logical).suffix.lower() in SUPPORTED_EXTENSIONS
-                    or _is_json_gz(basename) or _is_jsonl_gz(basename)):
+            if origins.is_metadata_file(logical) and collector is not None:
+                with z.open(member) as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                _collect(collector, data, posixpath.dirname(logical),
+                         f"{safe_name}:{member.filename}", safe_name)
+                continue
+            if origins.is_metadata_file(logical) or not (
+                    _accepted(logical, collector) or _is_json_gz(basename)):
                 queue.skipped.append(
                     f"{safe_name}:{member.filename} ({_skip_reason(member.filename)})")
                 continue
@@ -8874,14 +11130,17 @@ def _extract_zip(dest: Path, safe_name: str, queue: _Queue, budget: _ExpansionBu
 
 
 async def stage_uploads(files: list[Any], tmp_dir: Path,
-                        names: list[str] | None = None) -> tuple["_Queue", list[str]]:
+                        names: list[str] | None = None,
+                        collector: origins.Collector | None = None,
+                        ) -> tuple["_Queue", list[str]]:
     """Save an upload's files under tmp_dir and queue every supported one, ZIPs
     validated and expanded (#290, #298, #28): the queue and the skipped list.
     Ingest and document preparation (#638) stage uploads the same way.
 
     `names`, when given, is each file's logical name in place of its file name
-    (#638: a prepared part keeps its folder path). The caller removes tmp_dir
-    when this raises."""
+    (#638: a prepared part keeps its folder path). `collector`, when given,
+    takes the upload's metadata files, and subtitles are queued too (#1108).
+    The caller removes tmp_dir when this raises."""
     # Files the caller sent that this build cannot parse, and inputs replaced by
     # a later one with the same name. Dropping them without a word makes a ZIP
     # of 8 files silently report 6, with nothing saying which two or why.
@@ -8911,10 +11170,18 @@ async def stage_uploads(files: list[Any], tmp_dir: Path,
 
         if safe_name.lower().endswith(".zip"):
             # Off the event loop, like the copy above (#298).
-            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget)
+            await asyncio.to_thread(_extract_zip, dest, safe_name, queue, budget, collector)
             os.remove(dest)
-        elif (Path(safe_name).suffix.lower() in SUPPORTED_EXTENSIONS
-              or _is_jsonl_gz(safe_name)):
+        elif origins.is_metadata_file(safe_name) and names is None:
+            # Given names are prepared parts, documents whatever they are called.
+            if collector is None:
+                skipped.append(f"{safe_name} ({_skip_reason(safe_name)})")
+            else:
+                with dest.open("rb") as src:
+                    data = src.read(origins.MAX_METADATA_BYTES + 1)
+                await asyncio.to_thread(_collect, collector, data, "", safe_name, safe_name)
+            os.remove(dest)
+        elif _accepted(safe_name, collector):
             # A directly uploaded .json.gz is still skipped (#291 scope).
             queue.add(dest, logical, logical)
         else:
@@ -8966,7 +11233,8 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     # The prefix is how the startup sweep finds a killed job's staging (#377).
     tmp_dir = Path(tempfile.mkdtemp(prefix="ingest-", dir=settings.upload_dir))
     try:
-        queue, skipped = await stage_uploads(files, tmp_dir, names)
+        collector = origins.Collector() if names is None else None
+        queue, skipped = await stage_uploads(files, tmp_dir, names, collector)
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -8976,6 +11244,11 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
     file_paths = [path for path, _ in queue.entries.values()]
     labels = {path: label for path, label in queue.entries.values()}
     names = {path: logical for logical, (path, _) in queue.entries.items()}
+    origin_of = {}
+    if collector is not None:
+        skipped.extend(collector.unmatched(queue.entries))
+        origin_of = {path: collector.entries[logical] for path, logical in names.items()
+                     if logical in collector.entries}
 
     if not file_paths:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -9066,6 +11339,7 @@ async def _admit_ingest_job(job_id: str, files: list[Any], collection: str, stra
         min_chunk_size,
         labels,
         names,
+        origin_of,
     )
     future.add_done_callback(_on_done)
 
@@ -11085,13 +13359,17 @@ async def collection_exists(collection: str) -> bool:
 from __future__ import annotations
 from services import telemetry
 import asyncio
+import math
 import time
+from typing import Any
 
 import httpx
 
+from config import settings
 from models.schemas import QueryRequest
-from services import answer_config
+from services import answer_config, anthropic_client, reference_lookup, reference_source
 from services import ollama_client as ollama
+from services import origins, subtitles
 from services import weaviate_client as wc
 
 REFORMULATE_SYSTEM = (
@@ -11110,8 +13388,7 @@ SYNTHESIS_END_USER_SYSTEM = (
 
 SYNTHESIS_ENGINEER_SYSTEM = (
     "You are a precise technical assistant. Answer the user's question using only the provided context. "
-    "Include relevant technical details. Indicate the confidence level of your answer (high/medium/low) "
-    "based on how directly the context addresses the question. "
+    "Include relevant technical details. "
     "If the context is insufficient, state this explicitly."
 )
 
@@ -11143,6 +13420,15 @@ async def _from_ollama(call):
         return await call
     except httpx.HTTPError as exc:
         raise ServiceUnavailable("Ollama") from exc
+
+
+async def _answer_llm(system: str, user: str, **options) -> str:
+    """The answer model's reply: the local one's, or with ANSWER_LLM_PROVIDER=anthropic
+    the Anthropic API's (#1105). `options` are Ollama's only: every current Claude
+    model refuses a temperature."""
+    if settings.hosted_answers:
+        return await anthropic_client.chat(system, user)
+    return await _from_ollama(ollama.chat(system, user, **options))
 
 
 async def _from_weaviate(call, embedder: str | None = None):
@@ -11188,9 +13474,50 @@ def _answer_system(base: str, config: dict | None) -> str:
                      f"reply with exactly this text and nothing else:\n{config['no_answer_reply']}")
     if config.get("rules"):
         parts.append(f"When you answer, also follow these rules:\n{config['rules']}")
+    if config.get("shown_references"):
+        references = "\n".join(f"- {reference}" for reference in config["shown_references"])
+        parts.append("The exact text of these references is already shown to the user above your answer:\n"
+                     f"{references}\n"
+                     "Do not quote, repeat or restate that text. Answer the question from the context.")
     if not parts:
         return base
     return "\n\n".join([base, *parts, ANSWER_SETTINGS_END])
+
+
+def _is_time(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def _citation_origin(chunk: dict) -> dict[str, Any]:
+    """What is known of where a chunk comes from (#1108): its document's date, or
+    else the date it was added, its page or times, and a link. Stored values can
+    come from an imported package, so one that isn't usable is left out."""
+    found: dict[str, Any] = {}
+    stored = origins.clean({"url": chunk.get("source_url"), "date": chunk.get("source_date"),
+                            "added": chunk.get("added_at")})
+    if "date" in stored:
+        found["source_date"] = stored["date"]
+    elif "added" in stored:
+        found["added_at"] = stored["added"]
+    page, start, end = (chunk.get(name) for name in ("page", "start_seconds", "end_seconds"))
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+        found["page"] = page
+    if _is_time(start):
+        found["start_seconds"] = start
+        if _is_time(end) and end >= start:
+            found["end_seconds"] = end
+    link = origins.link(stored.get("url"), found.get("page"), found.get("start_seconds"))
+    if link is not None:
+        found["link"] = link
+    if f".{chunk.get('source_type')}" in subtitles.EXTENSIONS:
+        found["transcript"] = True
+    return found
+
+
+def _reference(question: str, name: str) -> reference_lookup.Lookup | None:
+    """The text of the references in `question`, from the source `name` (#1107)."""
+    return reference_lookup.look_up(question, reference_source.load(name))
 
 
 @telemetry.traced("rag.query")
@@ -11211,11 +13538,28 @@ async def run_query(
     # The named collection's own answer settings (#1106), read once, before any
     # model or retrieval call: settings that can't be used refuse the question.
     answer_settings = await asyncio.to_thread(answer_config.load, config.collection)
+    # Text asked for by its reference (#1107) is written here, by code. The models
+    # get the names of what is shown, never the text.
+    found = None
+    if (answer_settings or {}).get("reference_source"):
+        found = await asyncio.to_thread(_reference, question, answer_settings["reference_source"])
+        if found and not found.complete:
+            # Something wasn't found or isn't certain: no model may fill it in.
+            return {
+                "answer": found.text,
+                "reference_text": found.text,
+                "citations": [] if include_citations else None,
+                "retrieval_latency_ms": 0,
+                "llm_latency_ms": 0,
+                "chunks_retrieved": 0,
+            }
+        if found:
+            answer_settings = {**answer_settings, "shown_references": found.shown}
     temperature = (answer_settings or {}).get("temperature")
     answer_options = {} if temperature is None else {"temperature": temperature}
     with telemetry.span("rag.reformulate"):
-        reformulated = await _from_ollama(
-            ollama.chat(REFORMULATE_SYSTEM, f"Original question: {question}"))
+        reformulated = await _answer_llm(
+            REFORMULATE_SYSTEM, f"Original question: {question}")
         reformulated = reformulated.strip()
 
     t0 = time.monotonic()
@@ -11235,14 +13579,14 @@ async def run_query(
     with telemetry.span("rag.synthesis"):
         if response_format == "engineer":
             context = _build_context_engineer(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_ENGINEER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
         else:
             context = _build_context_end_user(chunks)
-            answer = await _from_ollama(ollama.chat(
+            answer = await _answer_llm(
                 _answer_system(SYNTHESIS_END_USER_SYSTEM, answer_settings),
-                f"Context:\n{context}\n\nQuestion: {question}", **answer_options))
+                f"Context:\n{context}\n\nQuestion: {question}", **answer_options)
     llm_ms = int((time.monotonic() - t1) * 1000)
 
     citations = None
@@ -11253,12 +13597,17 @@ async def run_query(
                 "chunk_index": c["chunk_index"],
                 "score": None if c["score"] is None else round(c["score"], 4),
                 "excerpt": c["content"][:200],
+                **_citation_origin(c),
             }
             for c in chunks
         ]
 
+    answer = answer.strip()
+    if found:
+        answer = f"{found.text}\n\n{reference_lookup.ANSWER_LINE}\n\n{answer}"
     return {
-        "answer": answer.strip(),
+        "answer": answer,
+        "reference_text": found.text if found else None,
         "citations": citations,
         "retrieval_latency_ms": retrieval_ms,
         "llm_latency_ms": llm_ms,
@@ -12705,7 +15054,14 @@ from services import weaviate_client as wc
 
 _log = logging.getLogger(__name__)
 
-PACKAGE_FORMAT = 1
+# The highest format this version reads. A package is written as 1 unless a chunk
+# has a source_url, source_date, page, start_seconds or end_seconds (#1108), so a
+# version from before them can import it.
+PACKAGE_FORMAT = 2
+# The chunks' added dates by source_file (#1108). A file of their own, which a
+# version from before them ignores, so they don't change the format.
+ADDED_DATES = "added_dates.json"
+ADDED_DATES_MAX_BYTES = 16 * 1024 * 1024
 _TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 # Files generated *from* the manifest, so they cannot appear in its `files` map:
@@ -12915,9 +15271,12 @@ def read_chunks(collection: str, documents: dict | None = None,
         if isinstance(vector, dict):
             vector = vector.get("default") or next(iter(vector.values()), None)
 
-        props = dict(obj.properties or {})
+        # Every chunk has the eight standard properties; a citation property only
+        # when it is known (#1108).
+        props = {name: value for name, value in (obj.properties or {}).items()
+                 if value is not None or name not in wc.CITATION_FIELDS}
         # source_sha256 is a sibling field, not a stored property: spec §4.5
-        # keeps the eight chunk properties unchanged. Resolve it from retention.
+        # keeps the chunk properties unchanged. Resolve it from retention.
         # A part `<name> (part N)` links to its original `<name>` (#621).
         source_file = props.get("source_file")
         listed = parts.resolve(source_file, by_filename) if isinstance(source_file, str) else None
@@ -13252,15 +15611,24 @@ def build(
         dimensions: int | None = None
         first_props: dict | None = None
         unresolved = 0
+        package_format = 1
+        added_dates: dict[str, str | None] = {}
+        differing: set[str] = set()
 
         def write_chunks(path: Path) -> None:
-            nonlocal chunk_count, dimensions, first_props, unresolved
+            nonlocal chunk_count, dimensions, first_props, unresolved, package_format
             with path.open("w", encoding="utf-8") as fh:
                 for record in read_chunks(collection, index["documents"], shipped):
                     if dimensions is None and record["vector"]:
                         dimensions = len(record["vector"])
                     if first_props is None:
                         first_props = record["properties"]
+                    added_at = record["properties"].pop("added_at", None)
+                    name = record["properties"].get("source_file")
+                    if isinstance(name, str) and added_dates.setdefault(name, added_at) != added_at:
+                        differing.add(name)
+                    if not record["properties"].keys().isdisjoint(wc.CITATION_FIELDS):
+                        package_format = 2
                     if record["source_sha256"] is None:
                         unresolved += 1
                     fh.write(json.dumps(record, sort_keys=True, default=_json_default))
@@ -13272,6 +15640,17 @@ def build(
         b.add("chunks.jsonl", write_chunks)
         if progress:
             progress(chunk_count)
+
+        # 1b. the added date of each name whose chunks all have the same one
+        dates = {name: added_at for name, added_at in added_dates.items()
+                 if added_at is not None and name not in differing}
+        if differing:
+            warnings.append(f"{len(differing)} document name(s) have chunks with different added "
+                            "dates, or some without one; the package has no added date for them")
+        if dates and b.add_json(ADDED_DATES, dates).stat().st_size > ADDED_DATES_MAX_BYTES:
+            b.discard([ADDED_DATES])
+            warnings.append(f"the added dates are over {ADDED_DATES_MAX_BYTES:,} bytes; "
+                            "the package was built without them")
 
         # 2. collection.json
         b.add_json("collection.json", collection_cfg)
@@ -13357,7 +15736,7 @@ def build(
             }
 
         manifest = {
-            "package_format": PACKAGE_FORMAT,
+            "package_format": package_format,
             "created_at": created_at,
             "produced_by": {
                 "platform": "rag-docker",
@@ -14732,7 +17111,7 @@ loads. Only a process that runs the API lifespan binds its stores.
 
 **When a change reaches the disk.** A record changed through its own methods is
 written at once when its `status` changes, and at once whenever its status is
-already terminal (import names its recovery copy after `finish`). Other changes
+already terminal. Other changes
 (progress counters, which export and import update every few hundred chunks) are
 written at most once a second per job, and never later than about a second
 after they were made. Changes made in place to a nested list or dict
@@ -16106,6 +18485,7 @@ from services import answer_config
 from services import goldstandard
 from services import ingest_config
 from services import model_bundle
+from services import origins
 from services import packager
 from services import retrieval_config
 from services import sources
@@ -16708,6 +19088,10 @@ def _ensure_models_external(pkg: Path, manifest: dict) -> list[str]:
             f"then import again.",
             {"model": embed_ref, "package_model": pkg_model, "bundled": bundled})
     notes.append(f"model '{embed_ref}' reported by the external Ollama")
+    if settings.hosted_answers:
+        notes.append(f"the Anthropic API ({settings.anthropic_model}) answers questions here, so "
+                     "no local answer model was checked")
+        return notes
     answer_ref = ollama_client.tagged(settings.answer_model)
     answer = _ollama_reports(settings.answer_model)
     if answer is None:
@@ -16736,7 +19120,34 @@ def _create_from_package(name: str, pkg: Path, instance: str | None = None) -> N
     )
 
 
+def _added_dates(pkg: Path, manifest: dict) -> tuple[dict[str, str], str | None]:
+    """The package's valid added dates by source_file (#1108), and a note on what
+    couldn't be used. A bad date never refuses the import: its chunks have none."""
+    name = packager.ADDED_DATES
+    if name not in manifest.get("files", {}):
+        return {}, None
+    path = pkg / name
+    if path.stat().st_size > packager.ADDED_DATES_MAX_BYTES:
+        return {}, (f"the package's added dates were left out: {name} is over "
+                    f"{packager.ADDED_DATES_MAX_BYTES:,} bytes")
+    try:
+        stored = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        return {}, f"the package's added dates were left out: {name} is not a JSON object"
+    dates = {}
+    for source_file, value in stored.items():
+        try:
+            dates[source_file] = origins.check_added(value)
+        except ValueError:
+            pass
+    dropped = len(stored) - len(dates)
+    return dates, f"{dropped} added date(s) in {name} are not valid and were left out" if dropped else None
+
+
 def _package_records(pkg: Path, manifest: dict):
+    dates, _ = _added_dates(pkg, manifest)
     expected_dims = (manifest.get("embedding") or {}).get("dimensions")
     for record in packager.iter_chunks_file(pkg):
         try:
@@ -16751,6 +19162,12 @@ def _package_records(pkg: Path, manifest: dict):
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has no valid vector.")
         if expected_dims and len(vector) != expected_dims:
             raise PackageError("PACKAGE_CORRUPT", f"Chunk {record.get('id')} has the wrong vector width.")
+        # The added date comes from added_dates.json only (#1108).
+        properties = record["properties"]
+        properties.pop("added_at", None)
+        source_file = properties.get("source_file")
+        if isinstance(source_file, str) and source_file in dates:
+            properties["added_at"] = dates[source_file]
         yield record
 
 
@@ -17034,7 +19451,7 @@ def _build(target: str, pkg: Path, manifest: dict, progress, instance: str | Non
                                {"collection": target, "cleanup_pending": True}) from original
         try:
             answer_config.delete(target)
-        except OSError:
+        except (OSError, answer_config.InvalidAnswerSettings):
             # The next create or import of the name clears them.
             _log.exception("Could not remove the answer settings of failed import target %r", target)
         raise
@@ -17110,11 +19527,9 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
     def progress(n: int) -> None:
         job["chunks_written"] = n
 
-    def finish(**fields) -> None:
-        # The registration ends before the status turns terminal, so a client
-        # that sees the import finish can delete the collection at once (#40).
-        collection_writes.end_job("import", job_id)
-        job.update(fields)
+    # How the import ended. Published last, once the cleanup is done and the
+    # claims are free (#1161); until then the job reads `running`.
+    outcome: dict = {}
 
     try:
         archive = packager.exports_dir() / Path(filename).name
@@ -17148,7 +19563,8 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
         retrieval_notes: list[str] = []
         validated_retrieval = _read_retrieval_config(pkg, original, retrieval_notes)
         validated_ingest = _read_ingest_config(pkg, original)
-        _read_answer_config(pkg, original)                          # _build saves them
+        brought_answers = _read_answer_config(pkg, original) is not None    # _build saves them
+        _, added_note = _added_dates(pkg, manifest)
 
         # One import per target, whatever its conflict mode, claimed before any
         # model is installed and before the existence check, so a refused import
@@ -17227,6 +19643,12 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             notes = model_notes + replace_notes + _restore_sidecars(
                 target, pkg, original, validated_sessions, job["restored_sessions"],
                 validated_retrieval, validated_ingest) + retrieval_notes
+            if brought_answers:
+                # Their text is never in a note: it is the owner's (#1158).
+                notes.append("the package brought answer settings, which now apply to every answer "
+                             f"from '{target}'; check them with GET /api/answer/config/{target}")
+            if added_note:
+                notes.append(added_note)
 
             if staged and temp_collection:
                 try:
@@ -17235,31 +19657,30 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
                     _log.exception("Could not remove staging collection %r", temp_collection)
                 staged = False
 
-            finish(status="completed", collection=target, original_collection=original,
-                   chunks_written=written, renamed=(target != canonical(original)),
-                   notes=notes)
+            outcome.update(status="completed", collection=target, original_collection=original,
+                           chunks_written=written, renamed=(target != canonical(original)),
+                           notes=notes)
 
     except PackageError as exc:
         telemetry.outcome("error", exc)
-        finish(status="failed", error_code=exc.code, error=exc.message,
-               error_detail=exc.detail)
+        outcome.update(status="failed", error_code=exc.code, error=exc.message,
+                       error_detail=exc.detail)
         if staged and temp_collection:
             # The real build failed after the target was deleted. Keeping the
             # staging collection means the data is recoverable, not lost.
-            job["error"] = (exc.message + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] = (exc.message + f" The imported data is available as "
+                                f"'{temp_collection}'.")
+            outcome["error_detail"] = {**(exc.detail or {}), "recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except Exception as exc:                          # noqa: BLE001
         telemetry.outcome("error", exc)
         _log.exception("Import of %r failed", filename)
-        finish(status="failed", error_code="IMPORT_FAILED",
-               error=f"{type(exc).__name__}: {exc}")
+        outcome.update(status="failed", error_code="IMPORT_FAILED",
+                       error=f"{type(exc).__name__}: {exc}")
         if staged and temp_collection:
-            job["error"] = (job["error"] + f" The imported data is available as "
-                            f"'{temp_collection}'.")
-            job["error_detail"] = {"recovered_as": temp_collection,
-                                   "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
+            outcome["error"] += f" The imported data is available as '{temp_collection}'."
+            outcome["error_detail"] = {"recovered_as": temp_collection,
+                                       "sidecar_snapshots": collection_recovery.sidecar_reference(ownership)}
     except asyncio.CancelledError:
         # A cancellation still ends the job (#871), with the code of an
         # unexpected failure. _build removed a partial target; one it could not
@@ -17274,45 +19695,52 @@ def _run(job_id: str, filename: str, on_conflict: str, passphrase: str | None = 
             error += f" The imported data is available as '{temp_collection}'."
             detail.update(recovered_as=temp_collection,
                           sidecar_snapshots=collection_recovery.sidecar_reference(ownership))
-        finish(status="failed", error_code="IMPORT_FAILED", error=error,
-               error_detail=detail or None)
+        outcome.update(status="failed", error_code="IMPORT_FAILED", error=error,
+                       error_detail=detail or None)
         raise
     finally:
-        # A handled failure already removed the partial collection, so the
-        # marker has nothing left to describe. Only a hard kill leaves one
-        # behind, which is the case the startup sweep exists for.
-        if marked and not (job.get("error_detail") or {}).get("cleanup_pending"):
-            try:
-                _mark_finished(marked)
-            except Exception:
-                _log.exception("Could not finish import marker for %r; startup will retry", marked)
-        if new_access and not built and job.get("status") == "failed":
-            # The state this job wrote goes back to what it replaced, unless a
-            # create of the same name wrote its own since (#606), but only once
-            # the collection is known to be gone: a build whose cleanup failed
-            # (cleanup_pending), or a create Weaviate applied but answered with
-            # an error, leaves a partial collection, which keeps the
-            # restriction (#788). A collection it did build keeps its state.
-            if ((job.get("error_detail") or {}).get("cleanup_pending")
-                    or exists_fail_closed(new_access[0])):
-                _log.warning("Import into %r failed but the collection may still exist; "
-                             "its access state stays", new_access[0])
-            else:
+        try:
+            # A handled failure already removed the partial collection, so the
+            # marker has nothing left to describe. Only a hard kill leaves one
+            # behind, which is the case the startup sweep exists for.
+            if marked and not (outcome.get("error_detail") or {}).get("cleanup_pending"):
                 try:
-                    auth_store.put_back(*new_access)
-                except Exception:                         # noqa: BLE001
-                    _log.exception("Could not put back the access state of %r after a failed import",
-                                   new_access[0])
-        if ownership and ownership["state"] == "scratch":
-            try:
-                collection_recovery.discard(ownership, wc.get_client())
-            except Exception:
-                _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
-        shutil.rmtree(work, ignore_errors=True)
-        collection_writes.end_job("import", job_id)
-        with _lock:
-            _active.discard(_package_key(filename))
-        _release_targets(job_id)
+                    _mark_finished(marked)
+                except Exception:
+                    _log.exception("Could not finish import marker for %r; startup will retry", marked)
+            if new_access and not built and outcome.get("status") == "failed":
+                # The state this job wrote goes back to what it replaced, unless a
+                # create of the same name wrote its own since (#606), but only once
+                # the collection is known to be gone: a build whose cleanup failed
+                # (cleanup_pending), or a create Weaviate applied but answered with
+                # an error, leaves a partial collection, which keeps the
+                # restriction (#788). A collection it did build keeps its state.
+                if ((outcome.get("error_detail") or {}).get("cleanup_pending")
+                        or exists_fail_closed(new_access[0])):
+                    _log.warning("Import into %r failed but the collection may still exist; "
+                                 "its access state stays", new_access[0])
+                else:
+                    try:
+                        auth_store.put_back(*new_access)
+                    except Exception:                         # noqa: BLE001
+                        _log.exception("Could not put back the access state of %r after a failed import",
+                                       new_access[0])
+            if ownership and ownership["state"] == "scratch":
+                try:
+                    collection_recovery.discard(ownership, wc.get_client())
+                except Exception:
+                    _log.exception("Could not remove owned scratch collection %r", ownership["staging"])
+            shutil.rmtree(work, ignore_errors=True)
+        finally:
+            # The registration and the claims end before the status turns
+            # terminal, so a client that sees the import finish can delete the
+            # collection (#40) or import the package again (#1161) at once. They
+            # end after the cleanup, so a new import can't race it.
+            collection_writes.end_job("import", job_id)
+            _release_package(_package_key(filename))
+            _release_targets(job_id)
+            if outcome:
+                job.update(outcome)
 
 
 def _worker(job_id: str, filename: str, on_conflict: str, passphrase: str | None = None,
@@ -17921,7 +20349,7 @@ from pathlib import Path, PurePosixPath
 from services import answer_config, collection_writes, jobstore
 from config import settings
 from services import goldstandard
-from services import parts, sources, splitter
+from services import origins, parts, positions, sources, splitter
 from services import weaviate_client as wc
 from services import batch_write, collection_recovery
 from services.chunker import chunk as do_chunk
@@ -18403,6 +20831,9 @@ class _SourceChunks:
                     shutil.copyfile(blob, staged)
 
                     source_type = source_type_of(staged)
+                    stored = entry.get("origins")
+                    origin = origins.properties(origins.clean(
+                        stored.get(filename) if isinstance(stored, dict) else None))
                     # Split as ingest splits it (#621): a file over the per-file
                     # limits under the new settings is rebuilt as parts, however
                     # many parts it had before.
@@ -18413,7 +20844,7 @@ class _SourceChunks:
                             number += 1
                             source = filename if kind == "whole" else parts.part_name(filename, number)
                             part = [{
-                                "content": c,
+                                "content": str(c),
                                 "source_file": source,
                                 "source_type": source_type,
                                 "chunk_index": i,
@@ -18421,6 +20852,8 @@ class _SourceChunks:
                                 "chunk_size": split_settings.chunk_size,
                                 "chunk_overlap": split_settings.chunk_overlap,
                                 "created_at": self.now,
+                                **origin,
+                                **positions.of(c),
                             } for i, c in enumerate(chunks)]
                             del chunks
                             if part:
@@ -19044,7 +21477,7 @@ from models.schemas import (
     CollectionsResponse,
     CreateCollectionRequest,
 )
-from services import answer_config, audit, collection_writes
+from services import anonymous_qa, answer_config, audit, collection_writes
 from services import weaviate_client as wc
 from services.collection_writes import CollectionInUseError, aliases
 from services.folder_sync import sync_folder as _sync_folder  # shared helper (#488)
@@ -19373,6 +21806,17 @@ async def set_collection_access(name: CollectionName, body: CollectionAccessRequ
     audit.note(restricted_before=before.restricted, restricted_after=after.restricted,
                added={"users": added_users, "service_principals": added_svc, "groups": added_groups},
                removed={"users": removed_users, "service_principals": removed_svc, "groups": removed_groups})
+    if after.restricted:
+        # Only some accounts may use it now: it is no longer open to anonymous
+        # questions (#1109). A failure here still leaves it closed, since
+        # every anonymous question checks the access again.
+        try:
+            closed = await asyncio.to_thread(anonymous_qa.forget, name)
+        except OSError:
+            _log.exception("Could not close anonymous questions on restricted collection %r", name)
+            closed = False
+        if closed:
+            audit.note(anonymous_qa_closed=True)
     actor = getattr(access.principal_of(request), "username", "?")
     _log.warning("Admin %r set the access of collection %r: %s, %d people, %d service principals and %d groups "
                  "granted", actor, name, "restricted" if after.restricted else "open", len(after.users),
@@ -19389,9 +21833,9 @@ import logging
 from fastapi import APIRouter, Form, Request, UploadFile, File
 from pydantic import ValidationError
 
-from models.schemas import (CollectionName, IngestConfig, IngestConfigResponse,
-                            IngestJobEntry, IngestJobList, IngestUploadResponse,
-                            JobStatusResponse)
+from models.schemas import (COLLECTION_NAME_MAX, CollectionName, IngestConfig,
+                            IngestConfigResponse, IngestJobEntry, IngestJobList,
+                            IngestUploadResponse, JobStatusResponse)
 from services import audit, ingest_config, ingest_estimate, job_lists
 from services import ingest_pipeline
 from services import weaviate_client as wc
@@ -19409,7 +21853,7 @@ class SaveIngestConfigBody(IngestConfig):
 
 @router.post("/upload", response_model=IngestUploadResponse, status_code=202)
 async def ingest_upload(
-    collection: str = Form(...),
+    collection: str = Form(..., max_length=COLLECTION_NAME_MAX),
     strategy: str = Form("overlap"),
     # Strings, so IngestConfig parses them and a non-numeric value is
     # INVALID_SETTINGS like any other invalid setting, not a form error.
@@ -19422,7 +21866,8 @@ async def ingest_upload(
     request: Request = None,
 ):
     # A form field's default is not validated through CollectionName, so the
-    # stored-name rule is applied here (#372).
+    # stored-name rule is applied here (#372); its length limit is the form
+    # field's own max_length (#1197).
     collection = canonical(collection)
     # The audit record's parameters (#29): the uploaded files' names and sizes,
     # never their content.
@@ -19967,9 +22412,11 @@ from models.schemas import QueryRequest, QueryResponse
 from config import settings
 from services import audit, metrics
 from services.answer_config import InvalidAnswerSettings
+from services.reference_source import InvalidReferenceSource
 from services import rag_pipeline
 from services import weaviate_client as wc
-from utils import answer_settings_invalid, api_error, collection_check_unavailable
+from services.anthropic_client import AnswerModelError
+from utils import answer_settings_invalid, api_error, collection_check_unavailable, reference_source_invalid
 
 router = APIRouter(prefix="/query")
 _log = logging.getLogger(__name__)
@@ -19991,7 +22438,40 @@ def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> JSONR
     return api_error(503, "SERVICE_UNAVAILABLE", message, detail={"collection": collection})
 
 
-@router.post("", response_model=QueryResponse)
+# A failure of the hosted answer model (#1105): status, code and what went wrong,
+# by AnswerModelError.reason. Never 401 or 403, which mean the caller's own login.
+_HOSTED_FAILURES = {
+    "unavailable": (503, "SERVICE_UNAVAILABLE",
+                    "the Anthropic API could not be reached, timed out or returned an error. "
+                    "Try again when the Anthropic API is available."),
+    "rate_limited": (503, "ANSWER_MODEL_ERROR",
+                     "the Anthropic API's rate limit for this instance's key is reached. Try again later."),
+    "key_refused": (502, "ANSWER_MODEL_ERROR",
+                    "the Anthropic API refused this instance's API key. Its operator has to check the key."),
+    "billing": (502, "ANSWER_MODEL_ERROR",
+                "the Anthropic API reported a billing problem. This instance's operator has to check "
+                "its Anthropic account."),
+    "model_not_found": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API doesn't offer the configured model to this instance's key. "
+                        "Its operator has to check ANTHROPIC_MODEL."),
+    "request_refused": (502, "ANSWER_MODEL_ERROR",
+                        "the Anthropic API refused the request. The API log has its status and request ID."),
+    "declined": (502, "ANSWER_MODEL_ERROR", "the hosted model declined to answer it."),
+    "incomplete": (502, "ANSWER_MODEL_ERROR", "the hosted model's answer was cut off or empty. Try again."),
+}
+
+
+def _hosted_failure(collection: str, exc: AnswerModelError) -> JSONResponse:
+    """The error for a failed hosted call; services/anthropic_client.py logged its cause."""
+    status, code, message = _HOSTED_FAILURES[exc.reason]
+    detail = {"collection": collection}
+    if exc.reason != "unavailable":
+        detail["reason"] = exc.reason
+    return api_error(status, code, f"The question was not answered: {message}", detail=detail)
+
+
+# Unset, not null: a citation leaves out what isn't known of its origin (#1108).
+@router.post("", response_model=QueryResponse, response_model_exclude_unset=True)
 async def run_query(body: QueryRequest, request: Request = None):
     # The audit record's parameters (#29); the question only when the operator
     # turned AUDIT_LOG_QUESTIONS on, and never the answer.
@@ -20023,17 +22503,27 @@ async def run_query(body: QueryRequest, request: Request = None):
     except rag_pipeline.ServiceUnavailable as exc:
         # The cause is logged, not sent (#373).
         return _unavailable(body.collection, exc)
+    except AnswerModelError as exc:
+        return _hosted_failure(body.collection, exc)
     except InvalidAnswerSettings:
         # Logged where it was read; an answer without the rules would be wrong (#1106).
         return answer_settings_invalid(body.collection, "The question was not answered")
+    except InvalidReferenceSource:
+        # Also logged where it was read. Without the source a model would write
+        # the text of a reference itself (#1107).
+        return reference_source_invalid(
+            body.collection, f"The reference source of '{body.collection}' can't be used. The question was not "
+                             "answered. The API's log says what is wrong with it.")
 
-    await metrics.record(
-        collection=body.collection,
-        retrieval_mode=body.retrieval_mode,
-        retrieval_ms=result["retrieval_latency_ms"],
-        llm_ms=result["llm_latency_ms"],
-        chunks_retrieved=result["chunks_retrieved"],
-    )
+    # A reply without a model call has no latency to count (#1107).
+    if result["answer"] != result.get("reference_text"):
+        await metrics.record(
+            collection=body.collection,
+            retrieval_mode=body.retrieval_mode,
+            retrieval_ms=result["retrieval_latency_ms"],
+            llm_ms=result["llm_latency_ms"],
+            chunks_retrieved=result["chunks_retrieved"],
+        )
 
     return QueryResponse(**result)
 ```
@@ -20095,8 +22585,8 @@ import asyncio
 from fastapi import APIRouter, Request
 
 from models.schemas import AnswerConfigResponse, CollectionName, SaveAnswerConfigBody
-from services import answer_config, audit
-from utils import answer_settings_invalid, usable_collection
+from services import answer_config, audit, reference_source
+from utils import answer_settings_invalid, reference_source_invalid, usable_collection
 
 router = APIRouter(prefix="/answer")
 
@@ -20120,9 +22610,253 @@ async def save_answer_config(body: SaveAnswerConfigBody, request: Request = None
     refusal = await usable_collection(request, body.collection, "No settings were saved")
     if refusal is not None:
         return refusal
+    if body.reference_source:
+        # Checked now, so a mistake shows here and not at the next question (#1107).
+        try:
+            await asyncio.to_thread(reference_source.load, body.reference_source)
+        except reference_source.InvalidReferenceSource as exc:
+            return reference_source_invalid(body.collection, f"{exc} No settings were saved.")
     cfg = body.model_dump()
     await asyncio.to_thread(answer_config.save, cfg)
     return AnswerConfigResponse(is_default=False, **cfg)
+```
+
+### api/routers/anonymous_qa.py
+
+```python
+"""Anonymous questions to one collection (#1109).
+
+`docker-compose.anonymous-qa.yml` turns the feature on (RAG_ANONYMOUS_QA). An
+AI Engineer then opens one collection, that every account may use, with
+`PUT /anonymous-qa/settings`; `POST /anonymous-qa/query` answers questions on
+it without an account, within the limits of services/anonymous_qa.py.
+
+The anonymous route is public: its refusals name neither the collection nor a
+cause inside the server, and nothing in it records or logs the question, the
+answer or the client's address.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from fastapi import APIRouter, Request
+
+from auth import access, store
+from auth.middleware import same_origin
+from config import settings
+from models.schemas import (AnonymousAnswer, AnonymousQaSettingsRequest, AnonymousQaSettingsResponse,
+                            AnonymousQuestion)
+from services import anonymous_qa, audit, metrics, rag_pipeline, retrieval_config
+from services import weaviate_client as wc
+from services.answer_config import InvalidAnswerSettings
+from services.anthropic_client import AnswerModelError
+from services.reference_source import InvalidReferenceSource
+from utils import api_error, collection_check_unavailable
+
+router = APIRouter(prefix="/anonymous-qa")
+_log = logging.getLogger(__name__)
+
+
+def _not_here():
+    return api_error(404, "NOT_FOUND", "Anonymous questions aren't available here.")
+
+
+def _busy():
+    return api_error(503, "SERVICE_UNAVAILABLE", "Anonymous questions can't be answered right now.")
+
+
+def _restricted_sync(name: str) -> bool:
+    """Whether only some accounts may use the collection, or the copy it was made
+    from (#606, #792); True when the access store can't be read."""
+    try:
+        restricted = store.restricted_collections()
+        return any(n in restricted for n in access.scope(name))
+    except Exception:                                   # noqa: BLE001
+        _log.exception("Could not read the access of %r for anonymous questions", name)
+        return True
+
+
+def _cross_site(request: Request) -> bool:
+    """A browser request sent by a page of another site (F6). A request with
+    neither Origin nor Sec-Fetch-Site, from a program, isn't one."""
+    if request.headers.get("origin") is not None:
+        return not same_origin(request.scope)
+    return request.headers.get("sec-fetch-site") not in (None, "same-origin", "none")
+
+
+def _settings_body_sync() -> dict:
+    try:
+        saved = anonymous_qa.load_settings()
+        damaged = False
+    except anonymous_qa.Unusable:
+        saved, damaged = None, True
+    try:
+        day, questions = anonymous_qa.usage_today()
+        usage_ok = True
+    except anonymous_qa.Unusable:
+        day, questions = anonymous_qa._today(anonymous_qa._now()), 0
+        usage_ok = False
+    if damaged:
+        state = "unavailable"
+    elif saved is None:
+        state = "closed"
+    elif settings.rag_anonymous_qa and usage_ok and not _restricted_sync(saved["collection"]):
+        state = "open"
+    else:
+        state = "unavailable"
+    return {
+        "enabled": settings.rag_anonymous_qa,
+        "collection": saved["collection"] if saved else None,
+        "show_sources": saved["show_sources"] if saved else False,
+        "state": state,
+        "limits": {
+            "per_address_per_minute": settings.anonymous_qa_per_address_per_minute,
+            "per_minute": settings.anonymous_qa_per_minute,
+            "per_day": settings.anonymous_qa_per_day,
+            "max_running": settings.anonymous_qa_max_running,
+            "max_question_chars": settings.anonymous_qa_max_question_chars,
+        },
+        "today": {"day": day, "questions": questions},
+    }
+
+
+@router.get("/settings", response_model=AnonymousQaSettingsResponse)
+async def get_settings():
+    return await asyncio.to_thread(_settings_body_sync)
+
+
+def _previous_sync() -> str | None:
+    try:
+        saved = anonymous_qa.load_settings()
+    except anonymous_qa.Unusable:
+        return None
+    return saved["collection"] if saved else None
+
+
+@router.put("/settings", response_model=AnonymousQaSettingsResponse)
+async def put_settings(body: AnonymousQaSettingsRequest, request: Request = None):
+    actor = getattr(access.principal_of(request), "username", "?")
+    name = body.collection
+    if name is None:
+        closed = await asyncio.to_thread(anonymous_qa.close)
+        audit.note(collection=closed, opened=False, show_sources=body.show_sources, previous=closed)
+        _log.warning("Engineer %r closed anonymous questions (was %r)", actor, closed)
+        return await asyncio.to_thread(_settings_body_sync)
+    audit.note(collection=name)
+    if not settings.rag_anonymous_qa:
+        return api_error(409, "ANONYMOUS_QA_OFF", "Anonymous questions are off on this instance. "
+                         "Start the stack with docker-compose.anonymous-qa.yml first.")
+    if not body.confirm_public:
+        return api_error(400, "CONFIRMATION_REQUIRED",
+                         f"Anyone who can reach this instance will be able to ask questions of '{name}' "
+                         "without signing in. Send confirm_public: true to open it.")
+    if len(access.chain(name)) > 1:
+        return api_error(409, "COLLECTION_NOT_OPENABLE",
+                         f"'{name}' is a staging or recovery copy and can't be opened to anonymous questions.")
+    try:
+        exists = await wc.collection_exists(name)
+    except Exception:                                   # noqa: BLE001
+        _log.exception("Could not check whether %r exists to open it to anonymous questions", name)
+        return collection_check_unavailable(name, "Nothing was changed")
+    if not exists:
+        return api_error(404, "COLLECTION_NOT_FOUND", f"Collection '{name}' not found.")
+    state = await asyncio.to_thread(store.collection_access, name)
+    if state.restricted:
+        return api_error(409, "COLLECTION_RESTRICTED",
+                         f"Only some accounts may use '{name}'. Open its access to everyone first, "
+                         "or pick another collection.")
+    previous = await asyncio.to_thread(_previous_sync)
+    await asyncio.to_thread(anonymous_qa.save_settings, name, body.show_sources)
+    audit.note(opened=True, show_sources=body.show_sources, previous=previous)
+    _log.warning("Engineer %r opened collection %r to anonymous questions (replacing %r)", actor, name, previous)
+    return await asyncio.to_thread(_settings_body_sync)
+
+
+def _unavailable(collection: str, exc: rag_pipeline.ServiceUnavailable) -> None:
+    """Log a dependency failure as routers/query.py does, without the question."""
+    if exc.embedder is None:
+        _log.exception("Anonymous question on %r failed: %s did not answer", collection, exc.service)
+    else:
+        _log.exception("Anonymous question on %r failed: %s (or %s, embedding the question for it) "
+                       "did not answer", collection, exc.service, exc.embedder)
+
+
+@router.post("/query", response_model=AnonymousAnswer)
+async def ask(body: AnonymousQuestion, request: Request):
+    if not settings.rag_anonymous_qa:
+        return _not_here()
+    try:
+        saved = await asyncio.to_thread(anonymous_qa.load_settings)
+    except anonymous_qa.Unusable:
+        return _not_here()
+    if saved is None:
+        return _not_here()
+    if _cross_site(request):
+        return api_error(403, "CROSS_ORIGIN_REFUSED", "This request came from another site and was refused.")
+    name, show_sources = saved["collection"], saved["show_sources"]
+    if await asyncio.to_thread(_restricted_sync, name):
+        return _not_here()
+    question = body.question.strip()
+    if not question:
+        return api_error(422, "QUESTION_EMPTY", "The question is empty.")
+    limit = settings.anonymous_qa_max_question_chars
+    if len(question) > limit:
+        return api_error(422, "QUESTION_TOO_LONG", f"The question is longer than {limit} characters.",
+                         detail={"max_chars": limit})
+
+    # The proxy sets X-Real-IP to the client's address; X-Forwarded-For is never read.
+    address = request.headers.get("x-real-ip") or (request.client.host if request.client else None) or "unknown"
+    try:
+        refusal = await anonymous_qa.limiter.admit(address)
+    except anonymous_qa.Unusable as exc:
+        _log.error("Anonymous questions refused: the usage file %s can't be read or written; "
+                   "remove it to start today's count again", exc)
+        return _busy()
+    if refusal is not None:
+        response = api_error(429, refusal.code, refusal.message)
+        response.headers["Retry-After"] = str(refusal.retry_after)
+        return response
+
+    try:
+        try:
+            exists = await wc.collection_exists(name)
+        except Exception:                               # noqa: BLE001
+            _log.exception("Could not check whether %r, open to anonymous questions, exists", name)
+            return _not_here()
+        if not exists:
+            _log.warning("Collection %r is open to anonymous questions but doesn't exist", name)
+            return _not_here()
+        config, _ = await asyncio.to_thread(retrieval_config.resolve, name)
+        try:
+            result = await rag_pipeline.run_query(
+                question=question,
+                collection=name,
+                retrieval_mode=config["retrieval_mode"],
+                top_k=config["top_k"],
+                alpha=config["alpha"],
+                include_citations=show_sources,
+                response_format="end_user",
+            )
+        except rag_pipeline.ServiceUnavailable as exc:
+            _unavailable(name, exc)
+            return _busy()
+        except (AnswerModelError, InvalidAnswerSettings, InvalidReferenceSource):
+            # Each is logged where it happened, without the question.
+            return _busy()
+        # A reply without a model call has no latency to count (#1107).
+        if result["answer"] != result.get("reference_text"):
+            await metrics.record(
+                collection=name,
+                retrieval_mode=config["retrieval_mode"],
+                retrieval_ms=result["retrieval_latency_ms"],
+                llm_ms=result["llm_latency_ms"],
+                chunks_retrieved=result["chunks_retrieved"],
+            )
+        return AnonymousAnswer(answer=result["answer"], reference_text=result.get("reference_text"),
+                               citations=result["citations"] if show_sources else None)
+    finally:
+        await anonymous_qa.limiter.release()
 ```
 
 ### api/routers/transfer.py
@@ -21238,6 +23972,7 @@ it won't be listed.
 manifest.json           what this package is; authoritative
 collection.json         schema, stored embedding_model, index type, distance metric, HNSW parameters
 chunks.jsonl            one JSON object per chunk, with its vector
+added_dates.json        when each document was uploaded, for the chunks that have it
 ingest_config.json      chunking settings, if the collection had any saved
 answer_config.json      rules for its answers, if the collection had any saved
 retrieval_config.json   the retrieval settings the collection was tuned with
@@ -22162,6 +24897,10 @@ ACCESS: dict[tuple[str, str], str] = {
     ("POST", "/auth/mfa/enroll/confirm"): MFA,
     ("POST", "/auth/mfa/recovery-codes"): MFA,
     ("POST", "/auth/mfa/disable"): MFA,
+    # A question without an account, on the one collection an Engineer opened
+    # (#1109). The only public route that answers questions; it answers 404
+    # unless docker-compose.anonymous-qa.yml turned it on.
+    ("POST", "/anonymous-qa/query"): PUBLIC,
     # What the Q&A page needs (Q4).
     ("GET", "/collections"): END_USER,
     ("POST", "/query"): END_USER,
@@ -22216,6 +24955,9 @@ ACCESS: dict[tuple[str, str], str] = {
     # Who may use a collection (#606): Engineers, in a browser session only.
     ("GET", "/collections/{name}/access"): ENGINEER,
     ("PUT", "/collections/{name}/access"): ENGINEER,
+    # Anonymous questions (#1109): which one collection, if any, is open to them.
+    ("GET", "/anonymous-qa/settings"): ENGINEER,
+    ("PUT", "/anonymous-qa/settings"): ENGINEER,
     ("POST", "/tune/rechunk"): ENGINEER,
     ("POST", "/tune/reembed"): ENGINEER,
     ("POST", "/tune/reindex"): ENGINEER,
@@ -22264,11 +25006,13 @@ ACCESS: dict[tuple[str, str], str] = {
 # read who did what, or question text when that is recorded. And two-step
 # verification (#607): service keys are unchanged and have no second factor.
 # And per-collection access (#606), and groups (#784), so a leaked key can't
-# open a collection to another principal.
+# open a collection to another principal. And the anonymous Q&A setting
+# (#1109), so a leaked key can't open a collection to everyone.
 HUMAN_ONLY = frozenset(path for _, path in ACCESS
                        if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa",
                                            "/auth/groups"))) | {
-    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access"}
+    "/auth/logout", "/auth/password", "/audit", "/audit.csv", "/collections/{name}/access",
+    "/anonymous-qa/settings"}
 
 
 # GET routes that change state (#794): a full download of a package exported
@@ -24016,11 +26760,12 @@ or the original (`package_source`; services/importer.py, routers/transfer.py).
 from __future__ import annotations
 
 import asyncio
-import re
 
 from . import store
 
-_STAGING = re.compile(r"(.+)__(?:tuning|importing)_[0-9a-f]{32}")
+_MARKERS = ("__tuning_", "__importing_")       # collection_recovery.begin's markers
+_TOKEN = 32                                    # its token, uuid.uuid4().hex
+_HEX = frozenset("0123456789abcdef")
 
 
 def canonical(name: str) -> str:
@@ -24028,10 +26773,18 @@ def canonical(name: str) -> str:
 
 
 def target_of(name: str) -> str:
-    """The target of a staging or recovery copy's name; any other name, canonical."""
+    """The target of a staging or recovery copy's name; any other name, canonical.
+    A copy's name is its target (one character or more, no newline), a marker
+    and a 32-character lowercase hex token. Only the fixed-length end is
+    checked, with string operations, so the time is linear in the name's
+    length whatever the input (#1195)."""
     name = canonical(name)
-    found = _STAGING.fullmatch(name)
-    return found.group(1) if found else name
+    for marker in _MARKERS:
+        cut = len(name) - len(marker) - _TOKEN
+        if (cut > 0 and name.startswith(marker, cut) and _HEX.issuperset(name[-_TOKEN:])
+                and name.find("\n", 0, cut) == -1):
+            return name[:cut]
+    return name
 
 
 def chain(name: str) -> tuple[str, ...]:
@@ -25031,6 +27784,7 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/ingest/config"): "ingest.config",
     ("POST", "/retrieval/config"): "retrieval.config",
     ("POST", "/answer/config"): "answer.config",                      # #1106
+    ("PUT", "/anonymous-qa/settings"): "anonymous-qa.settings",       # #1109
     ("POST", "/export"): "export",
     ("POST", "/import"): "import",
     ("POST", "/tune/rechunk"): "tune.rechunk",
@@ -25790,6 +28544,11 @@ async def lifespan(app: FastAPI):
         except Exception:                                 # noqa: BLE001
             log.exception("Startup sweep of interrupted answer settings writes failed")
         try:
+            from services import anonymous_qa
+            await asyncio.to_thread(anonymous_qa.remove_interrupted_saves)
+        except Exception:                                 # noqa: BLE001
+            log.exception("Startup sweep of interrupted anonymous Q&A settings writes failed")
+        try:
             from services import sources
             await asyncio.to_thread(sources.remove_interrupted_saves)
         except Exception:                                 # noqa: BLE001
@@ -25859,6 +28618,15 @@ async def lifespan(app: FastAPI):
                             "earlier state: %s", len(restored), ", ".join(restored))
         except Exception:                                 # noqa: BLE001
             log.exception("Could not recover the preparation area")
+        # Collections from before the citation properties get them, empty (#1108).
+        try:
+            from services import weaviate_client as wc
+            upgraded = await asyncio.to_thread(wc.upgrade_collections)
+            if upgraded:
+                log.info("Added the citation properties to %d collection(s): %s",
+                         len(upgraded), ", ".join(upgraded))
+        except Exception:                                 # noqa: BLE001
+            log.exception("Could not add the citation properties to the collections")
         # Export packages nobody downloaded are deleted after EXPORT_RETENTION_HOURS
         # (#677): a sweep now, after the job records are loaded, then every 15 minutes.
         from services import package_retention
@@ -25875,6 +28643,13 @@ async def lifespan(app: FastAPI):
         # Writes the count records of repeated failed logins as their windows
         # close; the open ones are written at shutdown, below (#577).
         flusher = asyncio.create_task(audit.login_flusher())
+        if settings.hosted_answers:
+            # A warning, so the default log level shows it (#1105).
+            log.warning("Questions are answered by the Anthropic API (%s): each question, the passages "
+                        "retrieved for it (with their source file names, in the engineer format), the "
+                        "collection's answer instructions and the names of the exact references shown "
+                        "leave this host.",
+                        settings.anthropic_model)
         # One line per model Ollama doesn't have, with the exact pull command
         # (#673); in the background, so an unreachable Ollama doesn't delay start.
         from services import ollama_startup
@@ -25960,6 +28735,7 @@ app.add_middleware(AuditMiddleware)
 app.add_middleware(RequestTracing)
 
 from routers import answer_config as answer_config_router
+from routers import anonymous_qa as anonymous_qa_router
 from routers import audit as audit_router
 from routers import auth as auth_router, help as help_router, health, collections, ingest, prepare, query, goldstandard, metrics, retrieval_config, transfer, tuning
 
@@ -25974,6 +28750,7 @@ app.include_router(goldstandard.router)
 app.include_router(metrics.router)
 app.include_router(retrieval_config.router)
 app.include_router(answer_config_router.router)
+app.include_router(anonymous_qa_router.router)
 app.include_router(transfer.router)
 app.include_router(tuning.router)
 app.include_router(audit_router.router)
@@ -26006,7 +28783,7 @@ CMD ["serve", "-s", "dist", "-l", "3000"]
 ```json
 {
   "name": "rag-ui",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -26890,9 +29667,12 @@ export interface SaveRetrievalConfigBody {
 }
 export interface Citation {
   source_file: string; chunk_index: number; score: number | null; excerpt: string
+  // Where the passage comes from (#1108); each is absent when it isn't known.
+  source_date?: string; added_at?: string; page?: number; start_seconds?: number; end_seconds?: number; link?: string; transcript?: boolean
 }
+// `answer` begins with `reference_text`, the text code wrote for the references in the question (#1107).
 export interface QueryResult {
-  answer: string; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
+  answer: string; reference_text: string | null; citations: Citation[] | null; retrieval_latency_ms: number; llm_latency_ms: number; chunks_retrieved: number
 }
 export interface GenerateBody { collection: string; sample_size: number; seed?: number }
 export interface GenerateResult { session_id: string; status: string; pairs_total: number; pairs_completed: number }
@@ -27019,7 +29799,9 @@ export interface HealthResult {
     ollama: {
       // `llm` answers questions; `build_llm` prepares documents and writes gold
       // standard pairs; `same_model` says they are one model (#671).
-      llm: { status: string; latency_ms: number; model: string }
+      // `provider` is there only when a hosted model answers (#1105): it isn't
+      // checked, so it has no latency.
+      llm: { status: string; latency_ms: number | null; model: string; provider?: string }
       build_llm: { status: string; latency_ms: number; model: string }
       embed: { status: string; latency_ms: number; model: string }
       same_model: boolean
@@ -27311,6 +30093,25 @@ export default function NavBar() {
 ```typescript
 import { Citation } from '../api/client'
 
+function clock(seconds: number): string {
+  const s = Math.floor(seconds)
+  const mmss = `${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss
+}
+
+// The document's date, or else the day it was added, and the passage's page or time, when known (#1108).
+function origin(c: Citation): string {
+  const parts: string[] = []
+  if (c.transcript) parts.push('transcript')
+  if (c.source_date) parts.push(c.source_date)
+  else if (c.added_at) parts.push(`added on ${new Date(c.added_at).toLocaleDateString()}`)
+  if (c.page !== undefined) parts.push(`page ${c.page}`)
+  if (c.start_seconds !== undefined) {
+    parts.push(clock(c.start_seconds) + (c.end_seconds !== undefined ? `–${clock(c.end_seconds)}` : ''))
+  }
+  return parts.join(' · ')
+}
+
 export default function CitationsPanel({ citations }: { citations: Citation[] }) {
   return (
     <div className="mt-4 border-t pt-4">
@@ -27319,9 +30120,14 @@ export default function CitationsPanel({ citations }: { citations: Citation[] })
         {citations.map((c, i) => (
           <div key={i} className="text-xs bg-gray-50 border rounded p-2">
             <div className="flex justify-between mb-1">
-              <span className="font-medium">{c.source_file}</span>
+              <span className="font-medium">
+                {c.link
+                  ? <a href={c.link} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">{c.source_file}</a>
+                  : c.source_file}
+              </span>
               <span className="text-gray-500">chunk {c.chunk_index} · score {c.score === null ? 'n/a' : c.score.toFixed(3)}</span>
             </div>
+            {origin(c) && <p className="text-gray-500 mb-1">{origin(c)}</p>}
             <p className="text-gray-700 italic">{c.excerpt}</p>
           </div>
         ))}
@@ -27879,11 +30685,15 @@ export default function ChangePasswordPage({ forced = false }: { forced?: boolea
 
 ```typescript
 import { useState, useEffect, useRef } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import { api, CollectionInfo, Citation } from '../api/client'
 import { useRole } from '../context/AuthContext'
 import { useQueryConfig } from '../context/QueryConfigContext'
 import CitationsPanel from '../components/CitationsPanel'
+
+// An answer loads no image: the model can be told to write one, and its address
+// could carry the question to another site (#1158). Its description is shown.
+const NO_IMAGES: Components = { img: ({ alt }) => <>{alt}</> }
 
 export default function QAPage() {
   const { role } = useRole()
@@ -27894,6 +30704,8 @@ export default function QAPage() {
   const [question, setQuestion] = useState('')
   const [loading, setLoading] = useState(false)
   const [answer, setAnswer] = useState('')
+  // What `answer` begins with when code, not a model, wrote it (#1107).
+  const [referenceText, setReferenceText] = useState('')
   const [citations, setCitations] = useState<Citation[] | null>(null)
   const [showCitations, setShowCitations] = useState(false)
   const [latency, setLatency] = useState<{ ret: number; llm: number } | null>(null)
@@ -27934,6 +30746,7 @@ export default function QAPage() {
     setLoading(true)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     try {
@@ -27948,6 +30761,7 @@ export default function QAPage() {
       })
       if (ticket !== generation.current) return
       setAnswer(result.answer)
+      setReferenceText(result.reference_text ?? '')
       setCitations(result.citations)
       setLatency({ ret: result.retrieval_latency_ms, llm: result.llm_latency_ms })
     } catch (e: unknown) {
@@ -27966,6 +30780,7 @@ export default function QAPage() {
     setLoading(false)
     setError('')
     setAnswer('')
+    setReferenceText('')
     setCitations(null)
     setLatency(null)
     setCollection(name)
@@ -27977,6 +30792,9 @@ export default function QAPage() {
       submit()
     }
   }
+
+  // The rest of the answer is a model's. Empty when no model was asked.
+  const modelAnswer = answer.slice(referenceText.length)
 
   return (
     <div className="max-w-3xl mx-auto">
@@ -28024,15 +30842,21 @@ export default function QAPage() {
       {error && <p className="text-red-600 text-sm mb-3">{error}</p>}
       {answer && (
         <div className="bg-white border rounded p-4">
-          <div className="prose prose-sm max-w-none">
-            <ReactMarkdown>{answer}</ReactMarkdown>
-          </div>
-          {latency && (
+          {/* Exact text: shown as it is, never read as Markdown (#1107). */}
+          {referenceText && (
+            <div data-testid="reference-text" className="text-sm whitespace-pre-wrap break-words mb-3">{referenceText}</div>
+          )}
+          {modelAnswer && (
+            <div className="prose prose-sm max-w-none">
+              <ReactMarkdown components={NO_IMAGES}>{modelAnswer}</ReactMarkdown>
+            </div>
+          )}
+          {modelAnswer && latency && (
             <p className="text-xs text-gray-400 mt-3">
               Retrieved in {latency.ret}ms · Generated in {latency.llm}ms
             </p>
           )}
-          {showCitations && citations && <CitationsPanel citations={citations} />}
+          {modelAnswer && showCitations && citations && <CitationsPanel citations={citations} />}
         </div>
       )}
     </div>
@@ -28266,8 +31090,8 @@ export default function ImportPage() {
         onClick={() => document.getElementById('file-input')?.click()}
       >
         <p className="text-gray-500">Drop files here or click to browse</p>
-        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
-        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip"
+        <p className="text-xs text-gray-400 mt-1">PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to {MAX_UPLOAD_MB} MB per upload</p>
+        <input id="file-input" type="file" multiple className="hidden" accept=".pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip"
           onChange={e => setFiles(prev => [...prev, ...Array.from(e.target.files || [])])} />
       </div>
       {/* A static file of the UI build (ui/public), so it is in every install,
@@ -30796,7 +33620,11 @@ export default function HealthPage() {
                   <StatusBadge status={health.services.ollama.llm.status} />
                   Answer LLM ({health.services.ollama.llm.model})
                 </div>
-                <div className="text-xs text-gray-500">{health.services.ollama.llm.latency_ms}ms</div>
+                <div className="text-xs text-gray-500">
+                  {health.services.ollama.llm.provider === 'anthropic'
+                    ? 'Hosted (Anthropic API), not checked'
+                    : `${health.services.ollama.llm.latency_ms}ms`}
+                </div>
               </div>
               <div className="bg-white border rounded p-4">
                 <div className="flex items-center text-sm font-medium mb-1">
@@ -31691,7 +34519,8 @@ const ACTIONS = [
   'admin.group.create', 'admin.group.delete', 'admin.group.members', 'admin.group.rename',
   'admin.key.issue', 'admin.key.revoke', 'admin.mfa.policy', 'admin.principal.create', 'admin.principal.disable',
   'admin.principal.enable', 'admin.principal.set-role', 'admin.user.create', 'admin.user.disable',
-  'admin.user.enable', 'admin.user.reset-mfa', 'admin.user.reset-password', 'admin.user.set-role', 'answer.config', 'audit.download',
+  'admin.user.enable', 'admin.user.reset-mfa', 'admin.user.reset-password', 'admin.user.set-role',
+  'anonymous-qa.settings', 'answer.config', 'audit.download',
   'audit.view', 'auth.login', 'auth.logout', 'auth.mfa', 'auth.mfa.disable', 'auth.mfa.enroll',
   'auth.mfa.recovery-codes', 'auth.password', 'collection.access', 'collection.access.refused', 'collection.create',
   'collection.delete', 'export',
@@ -32536,7 +35365,9 @@ valid ones as validated, pre-#53 sizes unchanged, and leaves out a file that isn
 JSON. Run it with the same API dependencies as the session import test.
 `05_transfer.sh` registers it and `retrieval_settings.py` (E28), which submits
 15 malformed settings imports across abort/rename/replace and verifies live
-collection counts and saved settings are unchanged. The normal rename import
+collection counts and saved settings are unchanged. A request the API refuses
+prints its method, path, status and response body, and fails the check without
+being sent again (#1161, tested by `test_verify_stack.py`). The normal rename import
 also checks all saved retrieval fields round-trip. `legacy_retrieval.py` (E28,
 #184) writes a legacy `ef` and other invalid saved settings into the API
 container, then checks through the real API that a legacy `ef` exports and
@@ -32678,7 +35509,10 @@ is cancelled before its worker runs frees the package name, then reads `failed`
 `IMPORT_FAILED` with the cancelled message and logs a warning, a worker that starts late
 runs nothing, and one that started is left to settle its own job (#871); one whose task
 fails before its worker runs frees the package name, then reads `failed` `IMPORT_FAILED`
-with the error's own type and message, logged with its traceback (#932). `05_transfer.sh` runs it
+with the error's own type and message, logged with its traceback (#932). With an import's
+cleanup held open, a completed, refused, failed or cancelled job still reads `running` and
+its package and target stay claimed; when its terminal status is written, they and its
+registration are free, also when a cleanup step raises (#1161). `05_transfer.sh` runs it
 in the verify project's API container.
 
 `scripts/tests/test_ingest_errors.py` (#290) checks that damaged or unreadable ZIPs are
@@ -33057,6 +35891,19 @@ all deleted, in batches.
 page shows "Replaced N chunk(s) from a previous version" only when `chunks_replaced` is above
 0, and the plain "N file(s) skipped:" heading with each entry's own reason.
 
+`scripts/tests/test_citation_metadata.py` (#1108) checks a citation's date, page, time and link
+with Weaviate replaced by fakes: `rag-metadata.json` loose, in a ZIP, nested, wrong, conflicting
+and naming files that aren't there; `.srt` and `.vtt` parsing and its errors; the page or time of
+each passage under every strategy; links for pages, YouTube and media files, and unsafe URLs
+refused; a response without the new fields unchanged; a re-chunk keeping the URL and date; the
+date a document was added, through uploads, failed uploads, re-chunks, re-embeds and packages; the
+package format; and adding the properties to a collection that lacks them. `citation_fields.py`
+then uses the real Weaviate, on a scratch collection made without the six properties: the three
+queries answer before and after the upgrade, the upgrade adds exactly six properties and changes
+no record or vector, an insert with them reads back, and a reindex completes. It also prints,
+without judging it, what Weaviate answers when an insert or a query names a property the
+collection lacks.
+
 `scripts/tests/test_split_parts.py` (#621) checks that a file over the per-file limits is
 stored as parts `<name> (part N)` instead of failing, with Weaviate replaced by an in-memory
 collection that keeps the replacement helpers' contract (`accept` included): 13,000 JSON Lines
@@ -33188,7 +36035,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_collection_registry.py` | controlled collection-registry regressions (#388, #445): atomic save, a failed save keeps the old file, an unreadable registry is kept and logged, the folder is fsynced after the replace, startup removes interrupted saves' temporary files, and a failed startup sweep is logged and startup carries on (#488); registered by suite 01 |
 | `memory_override.py` | helper for suite 01, on the host: the in-process `RECOMMENDED_MEMORY_GB` its memory checks raise past the allocation, derived from the `allocated_gb` `/health/details` reports (in external-Ollama mode, which reports none, from the API container's own `system_info.memory_info()` report, #981), so the status flips to `below_recommended` on any host (#536) |
 | `../tests/test_memory_override.py` | host-side, standard library: the derived override makes `system_info.memory_info` report `below_recommended` with a note for allocations below and above the 12.35 GB a fixed 13 GB could flip, and no override without a usable allocation (#536); embedded copies; registered by suite 01 |
-| `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
+| `17_auth.sh` | §10.6 — authentication (#25): the endpoint/role matrix, sessions, origin rules, throttling, the operator command, account administration, service API keys, two-step verification (#607), per-collection access (#606), anonymous questions to one collection (#1109); registers `../tests/test_auth.py`, `../tests/test_collection_access.py`, `../tests/test_anonymous_qa.py`, `../tests/test_auth_enforcement.py` and `../tests/test_verify_auth.py`; opt-in restart check |
 | `auth_setup.py` | the test accounts and their credentials file, and a role's login into a cookie jar; run by `lib.sh` (#25) |
 | `auth_stack.py` | the stack checks of `17_auth.sh`, one per subcommand (#25) |
 | `auth_headers.py` | the suite's session as `Cookie` and `Origin` headers, for the host-side Python helpers (#25) |
@@ -33242,6 +36089,8 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_package_download.py` | controlled package download and expiry regressions (#677): the record of exported packages, `expires_at`, `GET /packages/{filename}` (deletion after a complete download only, HEAD, names, roles, access, busy), an interrupted download, the sweep and the audit records; registered by suite 05 |
 | `../tests/test_session_implementation.py` | exact embedded source checks, registered by transfer |
 | `../tests/test_batch_implementation.py` | host-side: exact embedded source checks for `api/main.py`, the Weaviate client, the batch-write, recovery, import and tuning services and their verify scripts, and the restart-recovery block of `05_transfer.sh` with stubbed commands (refused-prefix skip, `RAG_ALLOW_RESTART`, the #152 refusal), registered by transfer |
+| `../tests/test_citation_metadata.py` | controlled regressions for a citation's date, page, time and link (#1108): the metadata file, subtitles, positions, links, response shape, re-chunk, the added date, package format and the schema upgrade, registered by ingest in the API image with the repository mounted |
+| `citation_fields.py` | helper for ingest (#1108), run in the API container: on a scratch collection made without the six citation properties in the real Weaviate, the queries before and after the upgrade, records and vectors unchanged by it, an insert with the properties, and a reindex; the collection is removed afterwards |
 | `../tests/test_chunk_limits.py` / `../tests/test_insert_chunks.py` | controlled chunker per-file limits, chunk ceiling and semantic floor (#111) / insert batching and the "index not ready" retry, registered by ingest in the API image with the repository mounted (#386) |
 | `../tests/test_embed_batching.py` | controlled embedding writes (#613): a write that leaves vectors to Weaviate's `text2vec-ollama` uses `fixed_size(10, 1)` batches and one with every vector `dynamic()`; only objects whose embed request timed out in Weaviate are sent again, at most twice, with the write counts and rollback unchanged, and no other failure is retried. Registered by ingest in the API image with the repository mounted, after which ingest writes 45 vectorless chunks to a scratch `<prefix>EmbedBatch` collection on the real Weaviate and Ollama and checks they are all stored, through `fixed_size(10, 1)` and never `dynamic()`; the collection is removed afterwards |
 | `../tests/test_corpus_rules.py` | controlled: the corpus preparation rules the Import page offers (`ui/public/corpus-preparation-rules.md`) state every ingest limit as the chunker, the ingest pipeline, the settings defaults, the chunk-setting bounds, `docker-compose.yml` and the proxy define it, and no other number (#615), registered by ingest in the API image with the repository mounted |
@@ -33249,7 +36098,10 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_scanned_pdf_ocr.py` | an image-only (scanned) PDF is read by OCR through the ingest pipeline's own parser, and the installed Pillow is the version `api/requirements.txt` pins (#522, #524); run in the built API image with no network, registered by suite 02 |
 | `../tests/test_model_bundle.py` | controlled bundled-model install safety, E21 and E22 with a temporary store, registered by transfer in the API image with the repository mounted (#386) |
 | `../tests/test_settings_validation.py` | controlled settings refusals before work, registered by settings in the API image with the repository mounted (#386) |
-| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files, and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_anthropic_answer.py` | controlled: the optional hosted answer model (#1105): its settings and refusals, the exact request, each failure, the key and question kept out of logs, a collection's answer settings (#1106) giving both providers the same prompt, the health and model checks, and the overlay; the Anthropic API mocked at the HTTP transport; registered by settings in the API image with the repository mounted |
+| `anthropic_config.py` | host-side, standard library, run by suite 07: `docker-compose.yml`, alone and with each other mode file, with and without `docker-compose.anthropic.yml` as `docker compose config` resolves them; only the api's three settings and the key file's secret may differ, and Compose refuses the overlay without `ANTHROPIC_API_KEY_FILE` (#1105) |
+| `../tests/test_answer_config.py` | controlled: a collection's answer settings (#1106): validation, the exact request sent to Ollama with and without them, isolation between collections, roles and access, damaged files and failed lookups (#1158), and delete, create, export, import and rebuild; Weaviate and Ollama faked; registered by settings in the API image with the repository mounted |
+| `../tests/test_reference_lookup.py` | controlled: exact text for references in a question (#1107): the source file's rules, what is and isn't recognized, exact insertion, not-found replies with no model call, a hosted answer model (#1105) that never gets the text, unusable sources and the overlay, with invented texts; Weaviate, Ollama and the Anthropic API faked; registered by settings in the API image with the repository mounted |
 | `../tests/test_retrieval_controls.py` | controlled collection list rows and retrieval-mode dispatch, registered by retrieval (suite 11) in the API image with the repository mounted (#386) |
 | `20_offline_model.sh` | the Hugging Face libraries run offline in the api container (#618): the pre-cached sentence-transformers model loads with no Hugging Face call; `DO_NOT_TRACK` is `1` in the running api container (#695); registers `../tests/test_offline_ingest.py` (#695, #640) |
 | `../tests/test_offline_ingest.py` | API image, no network: real ingest jobs of every supported type (`.txt`, `.md`, and `.pdf`, `.docx`, `.csv`, `.json` from `fixtures.py`; backends faked) complete with every name lookup and non-Unix connect refused and recorded from before the API is imported, so nothing may dial out; `DO_NOT_TRACK` is set and the bundled spaCy model `en_core_web_sm` is the version `unstructured` expects (#695); a `.txt` and a `.md` are also prepared with a stub LLM, their parts checked by the real parser (#640); registered by `20_offline_model.sh` |
@@ -33272,6 +36124,7 @@ live under `UPLOAD_DIR/collection_operations`, outside extraction workspaces.
 | `../tests/test_check_external_ollama.py` | host-side, standard library, run by suite 26 in every run: `scripts/check-external-ollama.sh` with stub `uname`, `lsof`, `ss`, `ip` and `docker`: loopback and docker0 pass, a wildcard or LAN address warns (exit 3), nothing listening fails (exit 1), `--host-only` skips the container check (#673), `--host-only --port N` checks another port and a bad one is a usage error (#954) |
 | `query_only_config.py` | host-side, standard library: `docker-compose.yml` with and without `docker-compose.query-only.yml` as `docker compose config` resolves them; only the api's `RAG_QUERY_ONLY` may differ (#670) |
 | `../tests/test_query_only.py` | API image, no network (also on the host): `RAG_QUERY_ONLY` parsing, the refused and kept routes, the refusals through the app and their order, `query_only` in the user answers, `lan_mode` in the user answers (#676), the loader (usage, refusals, lock, passphrase, a key package's key file on standard input with `KEY_FILE_REQUIRED` and `KEY_FILE_INVALID` (#676), results `success`/`refused`/`failed`/`interrupted`, the Ctrl-C handler) and the access of a collection it creates (#670) |
+| `../tests/test_anonymous_qa.py` | API image, no network (also on the host), from `17_auth.sh`: anonymous questions to one collection (#1109): `RAG_ANONYMOUS_QA` and the limits' ranges, the hosted-model daily cap, the overlay, the routes' policy, opening and closing with each refusal in order, the scope (no other collection, restricted, deleted, a damaged setting), the pipeline's arguments and failures, each limit with `Retry-After` and the daily count on disk, cross-site refusals, no question, answer or address kept, the proxy location, and that exports and copies don't carry the folder |
 | `25_weaviate_upgrade.sh` | the Weaviate upgrade path (#805), full runs only: the previous Weaviate (`RAG_WEAVIATE_FROM`, else `origin/main`'s pin) writes data on a throwaway volume, the checkout's reads it back, and again after a Raft snapshot and a restart; only on the verify project |
 | `weaviate_upgrade.py` | helper for suite 25, on the host with the docker CLI: the throwaway container, volume and internal network of the verify project, the steps and their checks; its client part runs in one-off api-image containers (#805) |
 | `../tests/test_suite_registration.py` | host-only: the suites above run the files #386 registered and `check` their status, registered by infrastructure |
@@ -33329,7 +36182,7 @@ through the proxy that download refuses other upload state with 400 (#370).
 | `RAG_ALLOW_RESTART` | `0` | `1` allows suites to restart the stack (persistence checks, job status across a restart in `02_ingest.sh` and `05_transfer.sh`, the query metrics reload in `03_query.sh`, the batch recovery acceptance in `05_transfer.sh`, retrieval settings and metrics across a restart and the first start from empty volumes in `16_api_paths.sh`, a session and a login lockout across a restart in `17_auth.sh`, and audit records across a restart in `19_audit.sh`); never the `rag-docker` project |
 | `RAG_RESTART_LIMIT_S` | `240` | seconds `01_infrastructure.sh`'s restart check allows from `down` to a healthy `/health`: Weaviate's `start_period` plus 60. The result line reports the measured time on a pass and on a fail (#130) |
 | `RAG_GS_SAMPLE` | `3` | gold-standard pairs to generate |
-| `RAG_FORMAT_TRIALS` | `3` | paired trials for the answer-length comparison |
+| `RAG_FORMAT_TRIALS` | `9` | paired trials for the answer-length comparison |
 | `RAG_UI_BASE` | `http://localhost` | the address `06_ui.sh`'s browser opens. The browser runs in the proxy container's network namespace, so `localhost` is the proxy and the `Host` is one the proxy answers for (#664); `RAG_NETWORK` is no longer used |
 | `RAG_AUTH_DIR` | `${TMPDIR:-/tmp}/rag-verify-auth-<uid>` | the folder of the test accounts' credentials and cookie jars (#25) |
 
@@ -33516,7 +36369,7 @@ make no backend calls; like the other modules, the file runs standalone with
 
 `browser/qa_page.js` (#511), registered in `06_ui.sh` through `ui_criteria.js`, stubs every
 API call the Q&A page makes and holds each query's answer until the check releases it. Eleven
-cases: an answer, and a failure, for collection A released after the switch to B show nothing
+cases for that: an answer, and a failure, for collection A released after the switch to B show nothing
 under B; an answer released after A→B→A is not shown; with a query on A and a newer one on B
 in flight, A's answer arriving last does not replace B's; a second Ctrl+Enter while a question
 is being answered sends no query; changing the collection clears an answer (with its citations
@@ -33525,10 +36378,18 @@ an answer, and a failure, for A that arrive while B's query is in flight show no
 B awaited; and changing the collection keeps the question and the citations toggle. All but the
 last fail on the code before #511.
 
+One more checks that the exact text for references (#1107) is shown as written, with its line
+breaks and without reading it as Markdown or HTML, and that a reply no model wrote shows no latency
+and no sources.
+
 Three more cases cover an account that can use no collection (#1128): an empty list shows "No
 collections yet: import documents, or ask an AI Engineer for access.", not as an error; the
 message is not shown while the list is loading or once it has collections; and a failed list
 shows only its alert, until a **Retry** that loads an empty list shows the message instead.
+
+One more checks that an answer loads no image (#1158): with two images at another site in the
+answer, the browser sends that site no request, and the page shows the image's description and
+the rest of the answer. It fails on the code before #1158.
 
 Like the other modules, it runs on its own against a UI with no backend:
 
@@ -35915,6 +38776,8 @@ section "Auth units: passwords, store, policy, middleware, routes, operator comm
 check "test_auth.py registered regression checks" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_collection_access.py)
 check "test_collection_access.py: per-collection access (#606) in the store, the routes and the audit log" $?
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anonymous_qa.py)
+check "test_anonymous_qa.py: anonymous questions to one collection (#1109)" $?
 (cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_auth_enforcement.py)
 check "test_auth_enforcement.py: every protected route refuses a request without a session" $?
 python3 "$REPO_ROOT/scripts/tests/test_verify_auth.py"
@@ -35973,6 +38836,10 @@ check "keys: no principal login, rotation, role change, disable, revoke and expi
 section "Per-collection access (#606)"
 stack collection-access
 check "a new collection is restricted to its creator: hidden from and refused to others until granted; a key can't change access; audited" $?
+
+section "Anonymous questions (#1109)"
+stack anonymous-qa-off
+check "off by default: a question without a session answers 404, not 401; nginx's 64k body limit; nothing opens" $?
 
 section "Request protection and login throttling (H4)"
 stack control-path
@@ -36091,6 +38958,10 @@ MATRIX = (
     # Per-collection access (#606): a 404 for no such collection, a 422 for no value.
     ("GET", "/collections/" + X + "/access", None, "engineer"),
     ("PUT", "/collections/" + X + "/access", {}, "engineer"),
+    # Anonymous questions (#1109): which collection is open to them. An allowed
+    # PUT is a 422 for an unknown field; nothing is opened or closed.
+    ("GET", "/anonymous-qa/settings", None, "engineer"),
+    ("PUT", "/anonymous-qa/settings", {"vfy_unknown": 1}, "engineer"),
     ("POST", "/tune/rechunk", {}, "engineer"),
     ("POST", "/tune/reembed", {}, "engineer"),
     ("POST", "/tune/reindex", {}, "engineer"),
@@ -36133,9 +39004,9 @@ MATRIX = (
 )
 # Routes an API key can't use whatever its role (S5 of PR 3): every account,
 # principal and key route, logout and the password change; the audit log (#29);
-# and groups (#784).
+# groups (#784); and the anonymous Q&A setting (#1109).
 KEY_REFUSED = ("/auth/users", "/auth/service-principals", "/auth/logout", "/auth/password", "/audit", "/auth/mfa",
-               "/auth/groups")
+               "/auth/groups", "/anonymous-qa/settings")
 # And per-collection access (#606), by its path's end.
 KEY_REFUSED_SUFFIX = "/access"
 SESSION_ROUTES = (("GET", "/auth/me", None), ("POST", "/auth/logout", None), ("POST", "/auth/password", {}))
@@ -36605,6 +39476,45 @@ def check_login_body_limit(operator_ok):
     status, raw, _ = code("POST", "/auth/login", {"username": name, "password": "y" * 1024})
     expect(status == 401 and error_code(raw) == "LOGIN_FAILED",
            "a login at the field limits answered {} {}".format(status, error_code(raw)))
+
+
+def check_anonymous_qa_off(operator_ok):
+    """#1109 on the stack as it starts by default, without
+    docker-compose.anonymous-qa.yml: the question route is public, so it answers
+    without a session, but 404 NOT_FOUND, and nothing can be opened. nginx gives
+    it its own 64k body limit, refused with nginx's own 413 before the API."""
+    question = "vfy anonymous question " + secrets.token_hex(3)
+    for headers in ({}, {"Origin": auth_setup.origin()}):
+        status, raw, _ = code("POST", "/anonymous-qa/query", {"question": question}, headers=headers)
+        try:
+            message = json.loads(raw)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            message = None
+        expect(status == 404 and error_code(raw) == "NOT_FOUND"
+               and message == "Anonymous questions aren't available here.",
+               "a question without a session ({}) answered {} {!r}".format(headers or "no Origin", status, raw[:200]))
+    status, raw, headers = code("POST", "/anonymous-qa/query", {"question": "x" * 70000}, headers={})
+    expect(status == 413 and error_code(raw) is None
+           and not headers.get("Content-Type", "").startswith("application/json"),
+           "a 70k question body answered {} {} (not nginx's 413)".format(status, error_code(raw)))
+    status, raw, _ = code("POST", "/anonymous-qa/query", {"question": "y" * 60000}, headers={})
+    expect(status == 404 and error_code(raw) == "NOT_FOUND",
+           "a 60k question body answered {} {}: it should reach the API".format(status, error_code(raw)))
+    admin = role_token("engineer")
+    try:
+        status, raw, _ = code("GET", "/anonymous-qa/settings", token=admin)
+        found = json.loads(raw) if status == 200 else {}
+        expect((found.get("enabled"), found.get("collection"), found.get("state")) == (False, None, "closed"),
+               "GET /anonymous-qa/settings answered {} {!r}".format(status, raw[:300]))
+        expect(found.get("limits") == {"per_address_per_minute": 5, "per_minute": 20, "per_day": 500,
+                                       "max_running": 2, "max_question_chars": 1000},
+               "the default limits are {}".format(found.get("limits")))
+        status, raw, _ = code("PUT", "/anonymous-qa/settings", {"collection": X, "confirm_public": True},
+                              token=admin)
+        expect(status == 409 and error_code(raw) == "ANONYMOUS_QA_OFF",
+               "opening a collection with the feature off answered {} {}".format(status, error_code(raw)))
+    finally:
+        request("POST", "/auth/logout", token=admin)
 
 
 def check_throttle(operator_ok):
@@ -40285,6 +43195,96 @@ curl -s -o /dev/null -m 600 "$API/packages/$kpkg"
 summary
 ```
 
+### scripts/verify/anthropic_config.py
+
+```python
+"""The hosted answer model's overlay, resolved without starting it (#1105). Host-side, standard library, Python 3.9+.
+
+    python3 anthropic_config.py CHECKOUT
+
+Resolves CHECKOUT's docker-compose.yml, alone and with each other mode file, with
+and without docker-compose.anthropic.yml through `docker compose config` (which
+creates no container, volume or network), under a project name that is neither
+rag-docker nor rag-verify, with no .env file and none of the caller's COMPOSE_*,
+RAG_* or ANTHROPIC_* variables. Checks that the overlay adds only the api's three
+settings and the key file's secret, and that Compose refuses it without
+ANTHROPIC_API_KEY_FILE. The key file is a made-up path that is never read.
+Prints each problem; exits 0 or 1.
+"""
+import json
+import os
+import subprocess
+import sys
+
+PROJECT = "rag-anthropic-config"
+KEY_FILE = "/nonexistent/anthropic_api_key"
+OVERLAY = "docker-compose.anthropic.yml"
+MODES = (None, "docker-compose.lan.yml", "docker-compose.query-only.yml", "docker-compose.external-ollama.yml",
+         "docker-compose.references.yml", "docker-compose.anonymous-qa.yml", "docker-compose.telemetry.yml")
+SETTINGS = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "",
+            "ANTHROPIC_API_KEY_FILE": "/run/secrets/anthropic_api_key"}
+
+
+def compose(checkout, files, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "RAG_", "ANTHROPIC_"))}
+    args = [arg for name in files if name for arg in ("-f", os.path.join(checkout, name))]
+    return subprocess.run(
+        ["docker", "compose", "--env-file", os.devnull, "-p", PROJECT, *args, "config", "--format", "json"],
+        cwd=checkout, env={**env, **extra}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+
+
+def resolve(checkout, files, **extra):
+    result = compose(checkout, files, **extra)
+    if result.returncode != 0:
+        raise RuntimeError("docker compose config failed: " + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def problems(base, hosted):
+    """What the overlay changes other than its own settings and secret."""
+    found = []
+    changed = json.loads(json.dumps(hosted))
+    api = changed["services"]["api"]
+    added = {name: api["environment"].pop(name, None) for name in SETTINGS}
+    if added != SETTINGS:
+        found.append("the api's settings must be {}, not {}".format(SETTINGS, added))
+    mounts = [(m.get("source"), m.get("target")) for m in api.pop("secrets", [])]
+    if mounts not in ([("anthropic_api_key", SETTINGS["ANTHROPIC_API_KEY_FILE"])], [("anthropic_api_key", None)]):
+        found.append("the api must mount only the key's secret, not {}".format(mounts))
+    files = {name: secret.get("file") for name, secret in changed.pop("secrets", {}).items()}
+    if files != {"anthropic_api_key": KEY_FILE}:
+        found.append("the only secret must be the host's key file, not {}".format(files))
+    if changed != base:
+        found.append("the overlay changes more than the api's three settings and its secret")
+    return found
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    checkout = os.path.realpath(argv[1])
+    found = []
+    try:
+        for mode in MODES:
+            files = ["docker-compose.yml", mode]
+            pair = resolve(checkout, files), resolve(checkout, files + [OVERLAY], ANTHROPIC_API_KEY_FILE=KEY_FILE)
+            found += ["{}: {}".format(mode or "docker-compose.yml alone", p) for p in problems(*pair)]
+        refused = compose(checkout, ["docker-compose.yml", OVERLAY])
+        if refused.returncode == 0 or "ANTHROPIC_API_KEY_FILE" not in refused.stderr:
+            found.append("without ANTHROPIC_API_KEY_FILE, Compose must refuse the overlay and name it")
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        found.append(str(exc))
+    for problem in found:
+        print("    " + problem, file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+```
+
 ### scripts/verify/query_only_config.py
 
 ```python
@@ -41486,9 +44486,9 @@ class NginxTests(unittest.TestCase):
         lines = directives(self.locations)
         self.assertEqual([l for l in lines if l.startswith("location")],
                          ["location = /api/goldstandard/regenerate {", "location = /api/auth/login {",
-                          "location = /api/auth/login/mfa {", "location @login_rate_limited {", "location /api/ {",
-                          "location / {"])
-        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 4)
+                          "location = /api/auth/login/mfa {", "location @login_rate_limited {",
+                          "location = /api/anonymous-qa/query {", "location /api/ {", "location / {"])
+        self.assertEqual(lines.count("proxy_set_header Host $http_host;"), 5)
 
     def test_only_listed_hosts_are_served(self):
         # #664: a map of the accepted hosts, and a server-level 421 for any other.
@@ -41701,6 +44701,8 @@ KEPT = {
     # Groups for collection access (#784): /auth routes, like account administration.
     ("POST", "/auth/groups"), ("POST", "/auth/groups/{name}/rename"), ("PUT", "/auth/groups/{name}/members"),
     ("POST", "/auth/groups/{name}/delete"),
+    # Anonymous questions (#1109): the setting changes no collection data, and a question is a question.
+    ("PUT", "/anonymous-qa/settings"), ("POST", "/anonymous-qa/query"),
 }
 
 
@@ -42247,6 +45249,714 @@ class AccessTests(Folders):
 class ImplementationNotes(unittest.TestCase):
     def test_the_loader_docstring_is_its_usage(self):
         self.assertIn("python -m loader PACKAGE [--on-conflict abort|rename|replace]", loader.__doc__)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+```
+
+### scripts/tests/test_anonymous_qa.py
+
+```python
+"""Anonymous questions to one collection (#1109).
+
+With docker-compose.anonymous-qa.yml on, an AI Engineer opens one collection
+that every account may use (PUT /anonymous-qa/settings), and anyone who can
+reach the instance asks it questions without signing in
+(POST /anonymous-qa/query), within per-address, per-minute, daily and running
+limits. Nothing records the question, the answer or the client's address.
+SPECIFICATIONS.md "Anonymous questions (one collection)".
+
+Runs with the API's dependencies, in the built API image with no network
+(`17_auth.sh`):
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_anonymous_qa.py
+
+or on the host with them installed. Every test has its own account store,
+upload folder and audit folder. Requests go through `main.app` with FastAPI's
+TestClient, without the lifespan, with real sessions and keys. Weaviate is a
+fake set of collection names and the pipeline a mock; nothing reaches a
+backend. Time is `anonymous_qa._now`, patched, so no test sleeps. On the code
+before #1109 every route case fails.
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
+sys.path.insert(0, API_DIR)
+ROOT = Path(API_DIR).parent
+
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import config
+from config import settings
+from main import app
+from auth import passwords, policy, store
+from services import anonymous_qa, audit, metrics, rag_pipeline, retrieval_config
+from services import weaviate_client as wc
+from services.answer_config import InvalidAnswerSettings
+from services.anthropic_client import AnswerModelError
+from services.reference_source import InvalidReferenceSource
+
+ORIGIN = "http://testserver"
+OPEN, OTHER, SECRET = "Open1", "Other2", "Secret"
+STAGING = OPEN + "__tuning_" + "0" * 32
+QUESTION = "What does the zebra clause say?"
+SAVED = {"retrieval_mode": "bm25", "top_k": 7, "alpha": 0.25}
+RESULT = {"answer": "Seven days.", "reference_text": None,
+          "citations": [{"source_file": "lease.pdf", "chunk_index": 3, "score": 0.9, "excerpt": "seven days"}],
+          "retrieval_latency_ms": 11, "llm_latency_ms": 22, "chunks_retrieved": 1}
+# 2027-03-10 23:59:00 UTC: a minute before a new UTC day.
+NOW = datetime(2027, 3, 10, 23, 59, 0, tzinfo=timezone.utc).timestamp()
+LIMITS = {"anonymous_qa_per_address_per_minute": 5, "anonymous_qa_per_minute": 20, "anonymous_qa_per_day": 500,
+          "anonymous_qa_max_running": 2, "anonymous_qa_max_question_chars": 1000}
+ENV_NAMES = ("RAG_ANONYMOUS_QA", "ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE", "ANONYMOUS_QA_PER_MINUTE",
+             "ANONYMOUS_QA_PER_DAY", "ANONYMOUS_QA_MAX_RUNNING", "ANONYMOUS_QA_MAX_QUESTION_CHARS",
+             "ANSWER_LLM_PROVIDER", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE")
+
+
+def _no_weaviate():
+    raise ConnectionError("test_anonymous_qa.py runs without a network: there is no Weaviate")
+
+
+def load(**env):
+    """config.Settings() with only these anonymous Q&A and answer-model settings set."""
+    with patch.dict(os.environ, env):
+        for name in ENV_NAMES:
+            if name not in env:
+                os.environ.pop(name, None)
+        return config.Settings(_env_file=None)
+
+
+def refused(**env):
+    try:
+        load(**env)
+    except ValidationError as exc:
+        return config.refusal_lines(exc)
+    return []
+
+
+# ── settings, overlay, defaults: no API ──────────────────────────────────────
+
+class SettingTests(unittest.TestCase):
+    def test_off_by_default_and_exactly_true_or_false(self):
+        self.assertIs(config.Settings.model_fields["rag_anonymous_qa"].default, False)
+        self.assertIs(load().rag_anonymous_qa, False)
+        self.assertIs(load(RAG_ANONYMOUS_QA="true").rag_anonymous_qa, True)
+        for value in ("yes", "1", "TRUE", "on", ""):
+            with self.subTest(value=value):
+                self.assertEqual(refused(RAG_ANONYMOUS_QA=value),
+                                 ["Settings refused: RAG_ANONYMOUS_QA must be exactly true or false"])
+
+    def test_the_defaults(self):
+        found = load()
+        for name, value in LIMITS.items():
+            with self.subTest(name=name):
+                self.assertEqual(getattr(found, name), value)
+
+    def test_limits_outside_their_range_are_refused(self):
+        for env, low, high in (("ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE", 1, 1000),
+                               ("ANONYMOUS_QA_PER_MINUTE", 1, 10000), ("ANONYMOUS_QA_PER_DAY", 0, 1000000),
+                               ("ANONYMOUS_QA_MAX_RUNNING", 1, 32), ("ANONYMOUS_QA_MAX_QUESTION_CHARS", 1, 4000)):
+            for value in (low, high):
+                with self.subTest(env=env, value=value):
+                    self.assertEqual(getattr(load(**{env: str(value)}), env.lower()), value)
+            for value in (low - 1, high + 1):
+                with self.subTest(env=env, value=value):
+                    self.assertEqual(refused(**{env: str(value)}), [f"Settings refused: {env} must be {low} to {high}"])
+
+    def test_the_hosted_model_needs_a_daily_cap(self):
+        hosted = {"ANSWER_LLM_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "made-up-key-0123456789"}
+        self.assertEqual(refused(RAG_ANONYMOUS_QA="true", ANONYMOUS_QA_PER_DAY="0", **hosted),
+                         ["Settings refused: RAG_ANONYMOUS_QA=true with ANSWER_LLM_PROVIDER=anthropic needs "
+                          "ANONYMOUS_QA_PER_DAY above 0, a daily cap on paid questions"])
+        self.assertEqual(load(RAG_ANONYMOUS_QA="true", ANONYMOUS_QA_PER_DAY="50", **hosted).anonymous_qa_per_day, 50)
+        self.assertEqual(load(RAG_ANONYMOUS_QA="true", ANONYMOUS_QA_PER_DAY="0").anonymous_qa_per_day, 0)
+        self.assertEqual(load(RAG_ANONYMOUS_QA="false", ANONYMOUS_QA_PER_DAY="0", **hosted).anonymous_qa_per_day, 0)
+
+
+class ComposeTests(unittest.TestCase):
+    def test_the_base_file_sets_it_off_once(self):
+        base = (ROOT / "docker-compose.yml").read_text()
+        self.assertEqual(base.count("RAG_ANONYMOUS_QA"), 1)
+        self.assertIn('      RAG_ANONYMOUS_QA: "false"\n', base)
+
+    def test_the_overlay_sets_only_the_api_environment(self):
+        text = (ROOT / "docker-compose.anonymous-qa.yml").read_text()
+        body = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(body, [
+            "services:", "  api:", "    environment:", '      RAG_ANONYMOUS_QA: "true"',
+            '      ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE: "${ANONYMOUS_QA_PER_ADDRESS_PER_MINUTE:-5}"',
+            '      ANONYMOUS_QA_PER_MINUTE: "${ANONYMOUS_QA_PER_MINUTE:-20}"',
+            '      ANONYMOUS_QA_PER_DAY: "${ANONYMOUS_QA_PER_DAY:-500}"',
+            '      ANONYMOUS_QA_MAX_RUNNING: "${ANONYMOUS_QA_MAX_RUNNING:-2}"',
+            '      ANONYMOUS_QA_MAX_QUESTION_CHARS: "${ANONYMOUS_QA_MAX_QUESTION_CHARS:-1000}"'])
+        self.assertIn("OFFICE NETWORK ONLY", text)
+        self.assertIn('"docker-compose.anonymous-qa.yml"', (ROOT / "scripts/verify/anthropic_config.py").read_text())
+
+
+class ProxyTests(unittest.TestCase):
+    def test_the_location_logs_nothing_and_limits_the_body(self):
+        text = (ROOT / "proxy/locations.conf").read_text()
+        start = text.index("location = /api/anonymous-qa/query {")
+        block = text[start:text.index("\n}", start)]
+        self.assertLess(start, text.index("location /api/ {"))
+        for line in ("access_log off;", "client_max_body_size 64k;", "proxy_pass http://api/anonymous-qa/query;",
+                     "proxy_set_header X-Real-IP $remote_addr;", "proxy_read_timeout 300s;"):
+            with self.subTest(line=line):
+                self.assertIn("    " + line + "\n", block + "\n")
+
+
+class NotCarriedTests(unittest.TestCase):
+    def test_copies_and_packages_never_name_the_folder(self):
+        for name in ("packager.py", "importer.py", "collection_recovery.py", "tuning.py"):
+            with self.subTest(name=name):
+                self.assertNotIn("anonymous_qa", (Path(API_DIR) / "services" / name).read_text())
+
+
+class PolicyTests(unittest.TestCase):
+    def test_the_routes(self):
+        public = {route for route, level in policy.ACCESS.items() if level == policy.PUBLIC}
+        # The question is the only public route #1109 adds.
+        self.assertEqual(public, {("GET", "/health"), ("GET", "/auth/status"), ("POST", "/auth/login"),
+                                  ("POST", "/auth/login/mfa"), ("POST", "/anonymous-qa/query")})
+        self.assertEqual(policy.ACCESS[("GET", "/anonymous-qa/settings")], policy.ENGINEER)
+        self.assertEqual(policy.ACCESS[("PUT", "/anonymous-qa/settings")], policy.ENGINEER)
+        self.assertIn("/anonymous-qa/settings", policy.HUMAN_ONLY)
+        self.assertNotIn("/anonymous-qa/query", policy.HUMAN_ONLY)
+        self.assertIn(("PUT", "/anonymous-qa/settings"), policy.QUERY_ONLY_KEPT)
+        self.assertNotIn(("POST", "/anonymous-qa/query"), policy.QUERY_ONLY_REFUSED)
+        self.assertEqual(audit.ACTIONS[("PUT", "/anonymous-qa/settings")], "anonymous-qa.settings")
+        self.assertNotIn(("POST", "/anonymous-qa/query"), audit.ACTIONS)
+        self.assertIn("'anonymous-qa.settings'", (ROOT / "ui/src/pages/AuditPage.tsx").read_text())
+
+
+# ── the routes ───────────────────────────────────────────────────────────────
+
+class RouteTestCase(unittest.TestCase):
+    """A fresh store, upload and audit folder; an Engineer, a Developer and an
+    End User and a Developer service principal; Weaviate holding OPEN, OTHER,
+    SECRET (restricted to `dev`) and a staging copy of OPEN; the feature on
+    with the default limits, a fresh limiter and a patched clock."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        values = {"audit_dir": str(self.root / "audit"), "auth_dir": str(self.root / "auth"),
+                  "upload_dir": str(self.root / "uploads"), "sources_dir": str(self.root / "sources"),
+                  "exports_dir": str(self.root / "exports"), "rag_anonymous_qa": True, **LIMITS}
+        for name, value in values.items():
+            self.start(patch.object(settings, name, value))
+        (self.root / "uploads").mkdir()
+        self.collections = {OPEN, OTHER, SECRET, STAGING}
+        self.exists_error = None
+
+        async def exists(name):
+            if self.exists_error:
+                raise self.exists_error
+            return name[:1].upper() + name[1:] in self.collections
+
+        self.start(patch.object(wc, "get_client", _no_weaviate))
+        self.start(patch.object(wc, "collection_exists", exists))
+        self.start(patch.object(wc, "_collection_exists_sync", lambda n: n[:1].upper() + n[1:] in self.collections))
+        self.now = NOW
+        self.start(patch.object(anonymous_qa, "_now", lambda: self.now))
+        self.start(patch.object(anonymous_qa, "limiter", anonymous_qa.Limiter()))
+        self.start(patch.object(anonymous_qa, "_logged_damage", None))
+        self.pipeline = self.start(patch.object(rag_pipeline, "run_query", AsyncMock(return_value=dict(RESULT))))
+        self.resolve = self.start(patch.object(retrieval_config, "resolve", return_value=(dict(SAVED), False)))
+        self.metrics = self.start(patch.object(metrics, "record", AsyncMock()))
+        for username, role in (("eng", "engineer"), ("dev", "developer"), ("user", "end_user")):
+            store.create_user(username, role, passwords.generate_password(), bootstrap=not store.is_set_up(),
+                              must_change_password=False)
+        store.create_principal("svc", "developer")
+        self.key = store.issue_key("svc")[1]
+        self.client = TestClient(app, raise_server_exceptions=False)
+        self.addCleanup(self.client.close)
+        answer = self.client.put(f"/collections/{SECRET}/access", headers=self.as_("eng"),
+                                 json={"restricted": True, "users": ["dev"], "service_principals": []})
+        self.assertEqual(answer.status_code, 200, answer.text)
+
+    def start(self, target):
+        found = target.start()
+        self.addCleanup(target.stop)
+        return found
+
+    def as_(self, who):
+        if who == "svc":
+            return {"Authorization": "Bearer " + self.key}
+        token = store.create_session(store.get_user(who).id)
+        return {"Cookie": f"{store.COOKIE}={token}", "Origin": ORIGIN}
+
+    def open_(self, name=OPEN, show_sources=False, confirm=True, who="eng"):
+        body = {"collection": name, "show_sources": show_sources, "confirm_public": confirm}
+        return self.client.put("/anonymous-qa/settings", json=body, headers=self.as_(who))
+
+    def close_(self):
+        return self.client.put("/anonymous-qa/settings", json={"collection": None}, headers=self.as_("eng"))
+
+    def get(self):
+        answer = self.client.get("/anonymous-qa/settings", headers=self.as_("eng"))
+        self.assertEqual(answer.status_code, 200, answer.text)
+        return answer.json()
+
+    def ask(self, question=QUESTION, headers=None, address="198.51.100.7", **extra):
+        sent = {"X-Real-IP": address} if address else {}
+        return self.client.post("/anonymous-qa/query", json={"question": question, **extra},
+                                headers={**sent, **(headers or {})})
+
+    def code(self, answer, status, code):
+        self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (status, code), answer.text)
+
+    def opened(self, name=OPEN, show_sources=False):
+        answer = self.open_(name, show_sources)
+        self.assertEqual(answer.status_code, 200, answer.text)
+
+    def records(self, action=None):
+        return [r for r in reversed(list(audit.newest_first())) if action is None or r["action"] == action]
+
+    def usage(self):
+        path = anonymous_qa.usage_path()
+        return json.loads(path.read_text()) if path.exists() else None
+
+
+class DefaultOffTests(RouteTestCase):
+    def test_off_nothing_is_answered_and_nothing_opens(self):
+        self.opened()
+        with patch.object(settings, "rag_anonymous_qa", False):
+            self.code(self.ask(), 404, "NOT_FOUND")
+            self.code(self.open_(OTHER), 409, "ANONYMOUS_QA_OFF")
+            found = self.get()
+            self.assertEqual((found["enabled"], found["collection"], found["state"]), (False, OPEN, "unavailable"))
+        self.pipeline.assert_not_called()
+        self.assertIsNone(self.usage())
+
+    def test_nothing_saved_is_not_found(self):
+        self.code(self.ask(), 404, "NOT_FOUND")
+        self.assertEqual(self.ask().json()["error"]["message"], "Anonymous questions aren't available here.")
+        self.assertEqual(self.get()["state"], "closed")
+
+
+class AccessTests(RouteTestCase):
+    def test_signing_in_is_still_needed_everywhere_else(self):
+        for method, path in (("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
+                             ("POST", "/query"), ("GET", "/collections")):
+            with self.subTest(route=f"{method} {path}"):
+                answer = self.client.request(method, path, json={} if method != "GET" else None)
+                self.code(answer, 401, "AUTH_REQUIRED")
+
+    def test_only_an_engineer_in_a_browser_changes_it(self):
+        answer = self.client.put("/anonymous-qa/settings", headers=self.as_("svc"),
+                                 json={"collection": OPEN, "confirm_public": True})
+        self.code(answer, 403, "KEY_NOT_ALLOWED")
+        for who in ("dev", "user"):
+            with self.subTest(who=who):
+                self.assertEqual(self.open_(who=who).status_code, 403)
+                self.assertEqual(self.client.get("/anonymous-qa/settings", headers=self.as_(who)).status_code, 403)
+        foreign = {**self.as_("eng"), "Origin": "http://elsewhere.example"}
+        answer = self.client.put("/anonymous-qa/settings", headers=foreign,
+                                 json={"collection": OPEN, "confirm_public": True})
+        self.code(answer, 403, "CROSS_ORIGIN_REFUSED")
+        self.assertFalse(anonymous_qa.settings_path().exists())
+
+
+class OpeningTests(RouteTestCase):
+    def test_each_refusal_in_order(self):
+        with patch.object(settings, "rag_anonymous_qa", False):
+            self.code(self.open_(STAGING, confirm=False), 409, "ANONYMOUS_QA_OFF")
+        answer = self.open_(STAGING, confirm=False)
+        self.code(answer, 400, "CONFIRMATION_REQUIRED")
+        self.assertIn("without signing in", answer.json()["error"]["message"])
+        self.exists_error = ConnectionError("down")
+        self.code(self.open_(STAGING), 409, "COLLECTION_NOT_OPENABLE")
+        answer = self.open_(OPEN)
+        self.code(answer, 503, "SERVICE_UNAVAILABLE")
+        self.assertIn("Nothing was changed", answer.json()["error"]["message"])
+        self.exists_error = None
+        self.code(self.open_("Missing"), 404, "COLLECTION_NOT_FOUND")
+        self.code(self.open_(SECRET), 409, "COLLECTION_RESTRICTED")
+        self.assertFalse(anonymous_qa.settings_path().exists())
+        self.pipeline.assert_not_called()
+
+    def test_opening_saves_the_canonical_name_and_a_second_replaces_the_first(self):
+        answer = self.open_("open1", show_sources=True)
+        self.assertEqual(answer.status_code, 200, answer.text)
+        found = answer.json()
+        self.assertEqual((found["enabled"], found["collection"], found["show_sources"], found["state"]),
+                         (True, OPEN, True, "open"))
+        self.assertEqual(found["limits"], {"per_address_per_minute": 5, "per_minute": 20, "per_day": 500,
+                                           "max_running": 2, "max_question_chars": 1000})
+        self.assertEqual(found["today"], {"day": "2027-03-10", "questions": 0})
+        self.assertEqual(json.loads(anonymous_qa.settings_path().read_text()),
+                         {"collection": OPEN, "show_sources": True})
+        self.opened(OTHER)
+        self.assertEqual(self.get()["collection"], OTHER)
+        records = self.records("anonymous-qa.settings")
+        self.assertEqual([(r["collection"], r["details"]) for r in records],
+                         [(OPEN, {"opened": True, "show_sources": True, "previous": None}),
+                          (OTHER, {"opened": True, "show_sources": False, "previous": OPEN})])
+
+    def test_closing_works_with_the_feature_off(self):
+        self.opened()
+        with patch.object(settings, "rag_anonymous_qa", False):
+            answer = self.close_()
+        self.assertEqual(answer.status_code, 200, answer.text)
+        self.assertEqual((answer.json()["collection"], answer.json()["state"]), (None, "closed"))
+        self.assertFalse(anonymous_qa.settings_path().exists())
+        last = self.records("anonymous-qa.settings")[-1]
+        self.assertEqual((last["collection"], last["details"]["opened"], last["details"]["previous"]),
+                         (OPEN, False, OPEN))
+        self.assertEqual(self.close_().status_code, 200)        # closing what is closed
+        self.code(self.ask(), 404, "NOT_FOUND")
+
+    def test_unknown_fields_are_refused(self):
+        answer = self.client.put("/anonymous-qa/settings", headers=self.as_("eng"),
+                                 json={"collection": OPEN, "confirm_public": True, "public": True})
+        self.assertEqual(answer.status_code, 422)
+        self.assertFalse(anonymous_qa.settings_path().exists())
+
+
+class ScopeTests(RouteTestCase):
+    def test_the_caller_cant_name_another_collection(self):
+        self.opened()
+        for extra in ({"collection": OTHER}, {"top_k": 50}, {"response_format": "developer"},
+                      {"include_citations": True}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.ask(**extra).status_code, 422)
+        self.pipeline.assert_not_called()
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.pipeline.await_args.kwargs["collection"], OPEN)
+
+    def test_a_restricted_collection_answers_not_found_even_if_forget_failed(self):
+        self.opened()
+        with patch.object(anonymous_qa, "forget", return_value=False):
+            answer = self.client.put(f"/collections/{OPEN}/access", headers=self.as_("eng"),
+                                     json={"restricted": True, "users": ["dev"], "service_principals": []})
+        self.assertEqual(answer.status_code, 200, answer.text)
+        self.assertTrue(anonymous_qa.settings_path().exists())
+        self.code(self.ask(), 404, "NOT_FOUND")
+        self.assertEqual(self.get()["state"], "unavailable")
+        self.assertIsNone(self.usage())         # refused before counting
+
+    def test_a_restricted_source_copy_answers_not_found(self):
+        anonymous_qa.save_settings(STAGING, False)
+        store.copy_collection_access(SECRET, STAGING)
+        self.code(self.ask(), 404, "NOT_FOUND")
+
+    def test_restricting_it_closes_it(self):
+        self.opened()
+        answer = self.client.put(f"/collections/{OPEN}/access", headers=self.as_("eng"),
+                                 json={"restricted": True, "users": ["dev"], "service_principals": []})
+        self.assertEqual(answer.status_code, 200, answer.text)
+        self.assertFalse(anonymous_qa.settings_path().exists())
+        self.assertTrue(self.records("collection.access")[-1]["details"].get("anonymous_qa_closed"))
+        # Restricting another collection leaves it open.
+        self.opened(OTHER)
+        self.client.put(f"/collections/{OPEN}/access", headers=self.as_("eng"),
+                        json={"restricted": False, "users": [], "service_principals": []})
+        self.client.put(f"/collections/{OPEN}/access", headers=self.as_("eng"),
+                        json={"restricted": True, "users": ["dev"], "service_principals": []})
+        self.assertEqual(self.get()["collection"], OTHER)
+        self.assertNotIn("anonymous_qa_closed", self.records("collection.access")[-1]["details"])
+
+    def fake_client(self):
+        def get(name):
+            return SimpleNamespace(config=SimpleNamespace(get=lambda: SimpleNamespace(name=name[:1].upper() + name[1:])),
+                                   aggregate=SimpleNamespace(over_all=lambda **kw: SimpleNamespace(total_count=1)))
+        return SimpleNamespace(collections=SimpleNamespace(get=get, delete=lambda n: self.collections.discard(n),
+                                                           exists=lambda n: n in self.collections,
+                                                           list_all=lambda **kw: {}))
+
+    def test_deleting_it_closes_it(self):
+        self.opened()
+        with patch.object(wc, "get_client", self.fake_client):
+            wc._delete_collection_sync(OTHER)
+            self.assertEqual(self.get()["collection"], OPEN)
+            wc._delete_collection_sync("open1")
+        self.assertFalse(anonymous_qa.settings_path().exists())
+        self.code(self.ask(), 404, "NOT_FOUND")
+
+    def test_a_setting_that_outlives_its_collection_reopens_the_name(self):
+        # SPECIFICATIONS.md §2.9: the delete goes on and logs it; the setting stays.
+        self.opened()
+        with patch.object(wc, "get_client", self.fake_client), \
+                patch.object(anonymous_qa, "forget", side_effect=OSError("disk full")), \
+                self.assertLogs(wc.log.name, "ERROR") as logged:
+            wc._delete_collection_sync(OPEN)
+        self.assertIn("Could not remove the anonymous Q&A setting of deleted collection", logged.output[-1])
+        self.assertNotIn(OPEN, self.collections)
+        self.assertEqual(self.get()["collection"], OPEN)
+        self.code(self.ask(), 404, "NOT_FOUND")
+        # A later collection of the name, open to every account, is answered without a new confirmation.
+        self.collections.add(OPEN)
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.close_().status_code, 200)
+        self.code(self.ask(), 404, "NOT_FOUND")
+
+    def test_a_damaged_settings_file_opens_nothing_and_is_logged_once(self):
+        path = anonymous_qa.settings_path()
+        path.parent.mkdir(parents=True)
+        for text in ("{", "[]", '{"collection": "Open1"}', '{"collection": "", "show_sources": false}',
+                     '{"collection": "Open1", "show_sources": "yes"}',
+                     '{"collection": "Open1", "show_sources": false, "extra": 1}'):
+            with self.subTest(text=text):
+                path.write_text(text)
+                with self.assertLogs("services.anonymous_qa", "WARNING") as logged:
+                    self.code(self.ask(), 404, "NOT_FOUND")
+                    self.code(self.ask(), 404, "NOT_FOUND")
+                    found = self.get()
+                self.assertEqual(len(logged.records), 1, logged.output)
+                self.assertEqual((found["collection"], found["state"]), (None, "unavailable"))
+        self.pipeline.assert_not_called()
+        self.opened()                       # PUT overwrites it
+        self.assertEqual(self.ask().status_code, 200)
+
+
+class PipelineTests(RouteTestCase):
+    def test_the_saved_settings_end_user_format_and_no_sources(self):
+        self.opened()
+        answer = self.ask("  " + QUESTION + "\n")
+        self.assertEqual(answer.status_code, 200, answer.text)
+        self.assertEqual(answer.json(), {"answer": "Seven days.", "reference_text": None, "citations": None})
+        self.resolve.assert_called_once_with(OPEN)
+        self.assertEqual(self.pipeline.await_args.kwargs,
+                         {"question": QUESTION, "collection": OPEN, **SAVED, "include_citations": False,
+                          "response_format": "end_user"})
+        self.metrics.assert_awaited_once_with(collection=OPEN, retrieval_mode="bm25", retrieval_ms=11, llm_ms=22,
+                                              chunks_retrieved=1)
+
+    def test_sources_when_shown(self):
+        self.opened(show_sources=True)
+        answer = self.ask()
+        self.assertEqual(answer.json()["citations"], RESULT["citations"])
+        self.assertIs(self.pipeline.await_args.kwargs["include_citations"], True)
+
+    def test_a_reference_reply_is_not_counted_in_the_metrics(self):
+        self.opened()
+        self.pipeline.return_value = {**RESULT, "answer": "Ref.", "reference_text": "Ref."}
+        self.assertEqual(self.ask().json()["reference_text"], "Ref.")
+        self.metrics.assert_not_awaited()
+
+    def test_failures_are_a_503_naming_nothing(self):
+        self.opened()
+        for error in (rag_pipeline.ServiceUnavailable("weaviate"), rag_pipeline.ServiceUnavailable("weaviate", "ollama"),
+                      AnswerModelError("overloaded"), InvalidAnswerSettings(OPEN, "bad temperature"),
+                      InvalidReferenceSource("ref.txt", "missing")):
+            with self.subTest(error=repr(error)):
+                self.pipeline.side_effect = error
+                with self.assertLogs("routers.anonymous_qa", "DEBUG") if isinstance(
+                        error, rag_pipeline.ServiceUnavailable) else _nothing():
+                    answer = self.ask()
+                self.code(answer, 503, "SERVICE_UNAVAILABLE")
+                self.assertEqual(answer.json()["error"]["message"], "Anonymous questions can't be answered right now.")
+                for word in (OPEN, "weaviate", "ollama", "temperature", "ref.txt"):
+                    self.assertNotIn(word, answer.text)
+        self.assertEqual(anonymous_qa.limiter.running, 0)
+        self.assertEqual(self.usage()["questions"], 5)      # admitted, then failed: each counts
+
+    def test_a_missing_collection_is_not_found(self):
+        self.opened()
+        self.collections.discard(OPEN)
+        self.code(self.ask(), 404, "NOT_FOUND")
+        self.collections.add(OPEN)
+        self.exists_error = ConnectionError("down")
+        self.code(self.ask(), 404, "NOT_FOUND")
+        self.pipeline.assert_not_called()
+        self.assertEqual(anonymous_qa.limiter.running, 0)
+
+    def test_the_question_length(self):
+        self.opened()
+        for question in ("", "   \n"):
+            self.code(self.ask(question), 422, "QUESTION_EMPTY")
+        answer = self.ask("x" * 1001)
+        self.code(answer, 422, "QUESTION_TOO_LONG")
+        self.assertEqual(answer.json()["error"]["detail"], {"max_chars": 1000})
+        self.assertEqual(self.ask(" " + "x" * 1000 + " ").status_code, 200)
+        self.assertEqual(self.usage()["questions"], 1)
+
+
+class _nothing:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class LimitTests(RouteTestCase):
+    def setUp(self):
+        super().setUp()
+        self.opened()
+
+    def test_per_address(self):
+        self.now -= 3600                                    # all within one UTC day
+        for _ in range(5):
+            self.assertEqual(self.ask().status_code, 200)
+        answer = self.ask()
+        self.code(answer, 429, "ADDRESS_RATE_LIMITED")
+        self.assertEqual(answer.headers["Retry-After"], "60")
+        self.now += 25
+        self.assertEqual(self.ask().headers["Retry-After"], "35")
+        self.assertEqual(self.ask(address="198.51.100.8").status_code, 200)
+        self.now += 35
+        self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.usage()["questions"], 7)      # refusals count toward nothing
+
+    def test_all_addresses(self):
+        with patch.object(settings, "anonymous_qa_per_minute", 3):
+            for n in range(3):
+                self.assertEqual(self.ask(address=f"198.51.100.{n}").status_code, 200)
+                self.now += 10
+            answer = self.ask(address="198.51.100.99")
+            self.code(answer, 429, "RATE_LIMITED")
+            self.assertEqual(answer.headers["Retry-After"], "30")
+            self.now += 30
+            self.assertEqual(self.ask(address="198.51.100.99").status_code, 200)
+
+    def test_per_day_survives_a_restart_and_ends_at_midnight(self):
+        with patch.object(settings, "anonymous_qa_per_day", 2):
+            self.assertEqual(self.ask(address="a").status_code, 200)
+            self.assertEqual(self.ask(address="b").status_code, 200)
+            answer = self.ask(address="c")
+            self.code(answer, 429, "DAILY_LIMIT_REACHED")
+            self.assertEqual(answer.headers["Retry-After"], "60")       # to the next UTC midnight
+            self.assertEqual(self.usage(), {"day": "2027-03-10", "questions": 2})
+            with patch.object(anonymous_qa, "limiter", anonymous_qa.Limiter()):      # a restart
+                self.code(self.ask(address="d"), 429, "DAILY_LIMIT_REACHED")
+                self.now += 60
+                self.assertEqual(self.ask(address="d").status_code, 200)
+            self.assertEqual(self.usage(), {"day": "2027-03-11", "questions": 1})
+            self.assertEqual(self.get()["today"], {"day": "2027-03-11", "questions": 1})
+
+    def test_no_daily_cap_still_counts(self):
+        with patch.object(settings, "anonymous_qa_per_day", 0):
+            for n in range(3):
+                self.assertEqual(self.ask(address=str(n)).status_code, 200)
+        self.assertEqual(self.usage()["questions"], 3)
+
+    def test_the_count_is_written_before_the_model_is_asked(self):
+        seen = []
+
+        async def run_query(**kwargs):
+            seen.append(self.usage())
+            return dict(RESULT)
+
+        self.pipeline.side_effect = run_query
+        self.ask()
+        self.assertEqual(seen, [{"day": "2027-03-10", "questions": 1}])
+
+    def test_the_running_limit_refuses_at_once(self):
+        refusals = []
+
+        async def run_query(**kwargs):
+            refusals.append(await anonymous_qa.limiter.admit("other"))
+            return dict(RESULT)
+
+        self.pipeline.side_effect = run_query
+        with patch.object(settings, "anonymous_qa_max_running", 1):
+            self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual((refusals[0].code, refusals[0].retry_after), ("TOO_MANY_RUNNING", 5))
+        self.assertEqual(anonymous_qa.limiter.running, 0)
+
+    def test_the_running_limit_on_the_route(self):
+        async def fill():
+            await anonymous_qa.limiter.admit("x")
+            await anonymous_qa.limiter.admit("y")
+
+        asyncio.run(fill())
+        answer = self.ask()
+        self.code(answer, 429, "TOO_MANY_RUNNING")
+        self.assertEqual(answer.headers["Retry-After"], "5")
+        self.assertEqual(self.usage()["questions"], 2)
+        asyncio.run(anonymous_qa.limiter.release())
+        self.assertEqual(self.ask().status_code, 200)
+
+    def test_a_damaged_usage_file_refuses_every_question(self):
+        for text in ("{", '{"day": "2027-03-10"}', '{"day": "2027-03-10", "questions": -1}',
+                     '{"day": "2027-03-10", "questions": 1.5}', '{"day": 1, "questions": 1}'):
+            with self.subTest(text=text):
+                anonymous_qa.usage_path().write_text(text)
+                with self.assertLogs("routers.anonymous_qa", "ERROR") as logged:
+                    answer = self.ask()
+                self.code(answer, 503, "SERVICE_UNAVAILABLE")
+                self.assertIn(str(anonymous_qa.usage_path()), logged.output[0])
+                self.assertEqual(self.get()["state"], "unavailable")
+        self.pipeline.assert_not_called()
+        anonymous_qa.usage_path().unlink()                  # the operator removes it
+        self.assertEqual(self.ask().status_code, 200)
+
+    def test_an_address_is_forgotten_after_its_minute(self):
+        self.ask(address="203.0.113.1")
+        self.assertIn("203.0.113.1", anonymous_qa.limiter.per_address)
+        self.now += 61
+        self.ask(address="203.0.113.2")
+        self.assertEqual(list(anonymous_qa.limiter.per_address), ["203.0.113.2"])
+
+    def test_without_x_real_ip_the_client_host_counts(self):
+        for _ in range(5):
+            self.assertEqual(self.ask(address=None, headers={"X-Forwarded-For": "1.2.3.4"}).status_code, 200)
+        self.code(self.ask(address=None, headers={"X-Forwarded-For": "5.6.7.8"}), 429, "ADDRESS_RATE_LIMITED")
+
+
+class CrossSiteTests(RouteTestCase):
+    def test_another_site_is_refused_and_counts_nothing(self):
+        self.opened()
+        for headers in ({"Origin": "http://elsewhere.example"}, {"Origin": "null"},
+                        {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+            with self.subTest(headers=headers):
+                self.code(self.ask(headers=headers), 403, "CROSS_ORIGIN_REFUSED")
+        self.assertIsNone(self.usage())
+        for headers in ({}, {"Origin": ORIGIN}, {"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.ask(headers=headers).status_code, 200)
+
+
+class NoPersonalDataTests(RouteTestCase):
+    def test_no_question_answer_or_address_is_kept(self):
+        self.opened(show_sources=True)
+        question, address = "Zebra-marker question 4417?", "203.0.113.219"
+        self.pipeline.return_value = {**RESULT, "answer": "Answer-marker 9921."}
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            with patch.object(settings, "audit_log_questions", True):
+                before = len(self.records())
+                self.assertEqual(self.ask(question, address=address).status_code, 200)
+                self.pipeline.side_effect = rag_pipeline.ServiceUnavailable("ollama")
+                self.assertEqual(self.ask(question, address=address).status_code, 503)
+                self.pipeline.side_effect = None
+                for _ in range(5):
+                    self.ask(question, address=address)              # the last is refused
+                self.assertEqual(len(self.records()), before)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(level)
+        logged = stream.getvalue()
+        for marker in ("Zebra-marker", "Answer-marker", address):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, logged)
+                for folder in (self.root / "uploads", self.root / "audit"):
+                    for path in folder.rglob("*"):
+                        if path.is_file():
+                            self.assertNotIn(marker.encode(), path.read_bytes(), path)
 
 
 if __name__ == "__main__":
@@ -44125,7 +47835,7 @@ class PolicyTests(unittest.TestCase):
         counts = {}
         for access in policy.ACCESS.values():
             counts[access] = counts.get(access, 0) + 1
-        self.assertEqual(counts, {"public": 4, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 35})
+        self.assertEqual(counts, {"public": 5, "session": 3, "mfa": 5, "end_user": 3, "developer": 39, "engineer": 37})
         self.assertEqual(policy.ACCESS[("GET", "/health")], "public")
         self.assertEqual(policy.ACCESS[("GET", "/health/details")], "developer")   # #750
         self.assertEqual(policy.ACCESS[("DELETE", "/collections/{name}")], "engineer")
@@ -44179,7 +47889,7 @@ class PolicyTests(unittest.TestCase):
                  if path.startswith(("/auth/users", "/auth/service-principals", "/auth/mfa", "/auth/groups"))}
         self.assertTrue({"/auth/groups", "/auth/groups/{name}/members"} <= admin)
         self.assertEqual(policy.HUMAN_ONLY, admin | {"/auth/logout", "/auth/password", "/audit", "/audit.csv",
-                                                     "/collections/{name}/access"})
+                                                     "/collections/{name}/access", "/anonymous-qa/settings"})
         self.assertNotIn("/auth/me", policy.HUMAN_ONLY)
 
     def test_each_template_resolves_to_itself(self):
@@ -47843,9 +51553,12 @@ fake set of collection names; nothing reaches a backend. On the code before
 import asyncio
 import json
 import os
+import random
+import re
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -47854,16 +51567,18 @@ API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().par
 sys.path.insert(0, API_DIR)
 
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 
 from config import settings
 from main import app
+from models.schemas import COLLECTION_NAME_MAX, CollectionName
 from auth import access, passwords, store
 from services import audit, exporter, goldstandard, importer, ingest_pipeline, rag_pipeline
 from services import weaviate_client as wc
 
 ORIGIN = "http://testserver"
-SECRET, OPEN = "Secret", "Open1"
-STAGING = SECRET + "__tuning_" + "0" * 32
+PRIVATE_COLLECTION, OPEN = "Secret", "Open1"
+STAGING = PRIVATE_COLLECTION + "__tuning_" + "0" * 32
 NESTED = STAGING + "__tuning_" + "2" * 32         # a rebuild of the kept copy (#792)
 
 
@@ -47873,9 +51588,9 @@ def _no_weaviate():
 
 class AccessTestCase(unittest.TestCase):
     """A fresh store, upload and audit folder; people of each role, a
-    Developer service principal with a key; Weaviate holding OPEN, SECRET and
-    a staging copy of SECRET; SECRET restricted to `dev` and the principal, and
-    the copy given SECRET's access when it was made."""
+    Developer service principal with a key; Weaviate holding OPEN, PRIVATE_COLLECTION and
+    a staging copy of PRIVATE_COLLECTION; PRIVATE_COLLECTION restricted to `dev` and the principal, and
+    the copy given PRIVATE_COLLECTION's access when it was made."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -47887,7 +51602,7 @@ class AccessTestCase(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
         (self.root / "uploads").mkdir()
-        self.collections = {OPEN, SECRET, STAGING}
+        self.collections = {OPEN, PRIVATE_COLLECTION, STAGING}
 
         async def exists(name):
             return name[:1].upper() + name[1:] in self.collections
@@ -47911,10 +51626,11 @@ class AccessTestCase(unittest.TestCase):
         self.key2 = store.issue_key("svc2")[1]
         self.client = TestClient(app, raise_server_exceptions=False)
         self.addCleanup(self.client.close)
-        status = self.put(SECRET, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
+        status = self.put(
+            PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "service_principals": ["svc"]}).status_code
         self.assertEqual(status, 200)
-        # The staging copy got SECRET's access when it was made (collection_recovery.begin).
-        store.copy_collection_access(SECRET, STAGING)
+        # The staging copy got PRIVATE_COLLECTION's access when it was made (collection_recovery.begin).
+        store.copy_collection_access(PRIVATE_COLLECTION, STAGING)
 
     def as_(self, who):
         if who in ("svc", "svc2"):
@@ -47946,7 +51662,7 @@ class StoreTests(AccessTestCase):
                            "PRAGMA user_version = 3;")
         conn.close()
         store._ready.clear()
-        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", SECRET))
+        self.assertTrue(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))
         version = sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0]
         self.assertEqual(version, 5)
         self.assertEqual(store.list_groups(), [])
@@ -47954,51 +51670,51 @@ class StoreTests(AccessTestCase):
 
     def test_the_rule(self):
         dev, user = store.get_user("dev"), store.get_user("user")
-        self.assertTrue(store.has_access(dev.id, "developer", SECRET))
+        self.assertTrue(store.has_access(dev.id, "developer", PRIVATE_COLLECTION))
         self.assertTrue(store.has_access(dev.id, "developer", "secret"))          # canonical name
-        self.assertFalse(store.has_access(user.id, "end_user", SECRET))
-        self.assertTrue(store.has_access(user.id, "engineer", SECRET))            # Engineers reach everything
+        self.assertFalse(store.has_access(user.id, "end_user", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(user.id, "engineer", PRIVATE_COLLECTION))            # Engineers reach everything
         self.assertTrue(store.has_access(user.id, "end_user", OPEN))
 
     def test_grants_survive_disable_and_a_demoted_engineer_is_bound(self):
         store.set_enabled("dev", False)
         store.set_enabled("dev", True)
-        self.assertEqual(store.collection_access(SECRET).users, ("dev",))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).users, ("dev",))
         eng = store.get_user("eng")
-        self.assertTrue(store.has_access(eng.id, "engineer", SECRET))
-        self.assertFalse(store.has_access(eng.id, "developer", SECRET))           # once demoted
+        self.assertTrue(store.has_access(eng.id, "engineer", PRIVATE_COLLECTION))
+        self.assertFalse(store.has_access(eng.id, "developer", PRIVATE_COLLECTION))           # once demoted
 
     def test_no_store_means_nothing_to_copy_or_drop(self):
         empty = self.root / "empty-auth"
         with patch.object(settings, "auth_dir", str(empty)):
-            self.assertEqual(store.copy_collection_access(SECRET, STAGING),
+            self.assertEqual(store.copy_collection_access(PRIVATE_COLLECTION, STAGING),
                              (store.CollectionAccess(False), store.CollectionAccess(False)))
-            store.drop_collection_access(SECRET)
+            store.drop_collection_access(PRIVATE_COLLECTION)
             self.assertFalse((empty / "auth.db").exists())
 
     def test_copy_and_drop(self):
-        store.copy_collection_access(SECRET, "Copy")
-        self.assertEqual(store.collection_access("Copy"), store.collection_access(SECRET))
+        store.copy_collection_access(PRIVATE_COLLECTION, "Copy")
+        self.assertEqual(store.collection_access("Copy"), store.collection_access(PRIVATE_COLLECTION))
         store.copy_collection_access(OPEN, "Copy")
         self.assertFalse(store.collection_access("Copy").restricted)
-        store.drop_collection_access(SECRET)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        store.drop_collection_access(PRIVATE_COLLECTION)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class ListingTests(AccessTestCase):
     def test_the_list_holds_only_usable_collections(self):
         self.assertEqual(self.names("user"), [OPEN])
         self.assertEqual(self.names("dev2"), [OPEN])
-        self.assertEqual(self.names("dev"), [OPEN, SECRET, STAGING])              # a staging copy has its target's access
-        self.assertEqual(self.names("svc"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("dev"), [OPEN, PRIVATE_COLLECTION, STAGING])  # a staging copy has its target's access
+        self.assertEqual(self.names("svc"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertEqual(self.names("svc2"), [OPEN])
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
         self.assertFalse(self.records("collection.access.refused"))               # a filtered list is no refusal
 
     def test_a_change_applies_to_the_next_request(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         # The copy keeps its own state, which still restricts it (CopyTests, #788).
-        self.assertEqual(self.names("user"), [OPEN, SECRET])
+        self.assertEqual(self.names("user"), [OPEN, PRIVATE_COLLECTION])
 
 
 class CreateDeleteTests(AccessTestCase):
@@ -48026,31 +51742,32 @@ class CreateDeleteTests(AccessTestCase):
             self.collections.discard(name)
             return 1
         with patch.object(wc, "delete_collection_when_idle", delete):
-            answer = self.client.delete(f"/collections/{SECRET}?confirm=true", headers=self.as_("eng"))
+            answer = self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true", headers=self.as_("eng"))
         self.assertEqual(answer.status_code, 200, answer.text)
-        self.assertFalse(store.collection_access(SECRET).restricted)
+        self.assertFalse(store.collection_access(PRIVATE_COLLECTION).restricted)
 
 
 class AccessRouteTests(AccessTestCase):
     def test_engineers_in_a_session_only(self):
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("dev")).status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("dev")).status_code, 403)
         store.create_principal("boss", "engineer")
         key = store.issue_key("boss")[1]
-        answer = self.client.get(f"/collections/{SECRET}/access", headers={"Authorization": "Bearer " + key})
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers={"Authorization": "Bearer " + key})
         self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (403, "KEY_NOT_ALLOWED"))
 
     def test_read_and_set(self):
-        answer = self.client.get(f"/collections/{SECRET.lower()}/access", headers=self.as_("eng"))
+        answer = self.client.get(f"/collections/{PRIVATE_COLLECTION.lower()}/access", headers=self.as_("eng"))
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": ["svc"],
                                          "groups": []})
         self.assertEqual(self.client.get(f"/collections/{OPEN}/access", headers=self.as_("eng")).json(),
                          {"restricted": False, "users": [], "service_principals": [], "groups": []})
         self.refused(self.client.get("/collections/Nowhere/access", headers=self.as_("eng")))
-        answer = self.put(SECRET, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["DEV2", "user"], "service_principals": []})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev2", "user"], "service_principals": [],
                                          "groups": []})
         item = self.records("collection.access")[-1]
-        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", SECRET, "success"))
+        self.assertEqual((item["actor"], item["collection"], item["result"]), ("eng", PRIVATE_COLLECTION, "success"))
         self.assertEqual(item["details"]["added"], {"users": ["dev2", "user"], "service_principals": [], "groups": []})
         self.assertEqual(item["details"]["removed"], {"users": ["dev"], "service_principals": ["svc"], "groups": []})
         self.assertEqual((item["details"]["restricted_before"], item["details"]["restricted_after"]), (True, True))
@@ -48060,15 +51777,15 @@ class AccessRouteTests(AccessTestCase):
                      {"restricted": True, "users": ["svc"]}, {"restricted": True, "service_principals": ["dev"]},
                      {"restricted": True, "extra": 1}, {}):
             with self.subTest(body=body):
-                answer = self.put(SECRET, body)
+                answer = self.put(PRIVATE_COLLECTION, body)
                 self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.refused(self.put("Nowhere", {"restricted": False}))
 
     def test_an_empty_grant_set_leaves_engineers_only(self):
-        self.put(SECRET, {"restricted": True})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
         self.assertEqual(self.names("dev"), [OPEN])                        # the copy follows its target (#788)
-        self.assertEqual(self.names("eng"), [OPEN, SECRET, STAGING])
+        self.assertEqual(self.names("eng"), [OPEN, PRIVATE_COLLECTION, STAGING])
 
 
 class RefusalTests(AccessTestCase):
@@ -48079,7 +51796,7 @@ class RefusalTests(AccessTestCase):
         raise rag_pipeline.ServiceUnavailable("Ollama")
 
     def test_query(self):
-        body = {"question": "What?", "collection": SECRET}
+        body = {"question": "What?", "collection": PRIVATE_COLLECTION}
         with patch.object(rag_pipeline, "run_query", self.unavailable):
             self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
             self.assertEqual(self.client.post("/query", json=body, headers=self.as_("dev")).status_code, 503)
@@ -48087,23 +51804,24 @@ class RefusalTests(AccessTestCase):
             self.refused(self.client.post("/query", json=body, headers=self.as_("svc2")))
             self.refused(self.client.post("/query", json={**body, "collection": STAGING}, headers=self.as_("user")))
         item = [r for r in self.records("query") if r["actor"] == "user"][0]
-        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, SECRET))
+        self.assertEqual((item["result"], item["status_code"], item["collection"]), ("refused", 404, PRIVATE_COLLECTION))
         self.assertEqual(item["details"]["reason"], "collection_access")
         self.assertEqual(item["details"]["code"], "COLLECTION_NOT_FOUND")
 
     def test_settings_routes(self):
-        for path in (f"/retrieval/config/{SECRET}", f"/ingest/config/{SECRET}", f"/answer/config/{SECRET}"):
+        for path in (f"/retrieval/config/{PRIVATE_COLLECTION}", f"/ingest/config/{PRIVATE_COLLECTION}",
+                     f"/answer/config/{PRIVATE_COLLECTION}"):
             with self.subTest(path=path):
                 who = "user" if path.startswith("/retrieval") else "dev2"
                 self.refused(self.client.get(path, headers=self.as_(who)))
                 self.assertEqual(self.client.get(path, headers=self.as_("dev")).status_code, 200)
                 item = self.records("collection.access.refused")[-1]
                 self.assertEqual((item["actor"], item["collection"], item["status_code"], item["result"]),
-                                 (who, SECRET, 404, "refused"))
-                self.assertEqual(item["details"]["route"], "GET " + path.replace(SECRET, "{collection}"))
-        saves = (("/retrieval/config", {"collection": SECRET, "top_k": 4}),
-                 ("/answer/config", {"collection": SECRET, "rules": "Be brief."}),
-                 ("/ingest/config", {"collection": SECRET, "chunking_strategy": "fixed", "chunk_size": 300,
+                                 (who, PRIVATE_COLLECTION, 404, "refused"))
+                self.assertEqual(item["details"]["route"], "GET " + path.replace(PRIVATE_COLLECTION, "{collection}"))
+        saves = (("/retrieval/config", {"collection": PRIVATE_COLLECTION, "top_k": 4}),
+                 ("/answer/config", {"collection": PRIVATE_COLLECTION, "rules": "Be brief."}),
+                 ("/ingest/config", {"collection": PRIVATE_COLLECTION, "chunking_strategy": "fixed", "chunk_size": 300,
                                      "chunk_overlap": 0, "min_chunk_size": 50}))
         for path, body in saves:
             with self.subTest(path=path):
@@ -48127,20 +51845,22 @@ class RefusalTests(AccessTestCase):
 
     def test_developer_routes(self):
         dev2 = self.as_("dev2")
-        self.refused(self.client.post("/export", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.post("/goldstandard/generate", json={"collection": SECRET}, headers=dev2))
-        self.refused(self.client.get(f"/tune/{SECRET}", headers=dev2))
+        self.refused(self.client.post("/export", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.post("/goldstandard/generate", json={"collection": PRIVATE_COLLECTION}, headers=dev2))
+        self.refused(self.client.get(f"/tune/{PRIVATE_COLLECTION}", headers=dev2))
         files = {"files": ("a.txt", b"text", "text/plain")}
-        self.refused(self.client.post("/ingest/upload", data={"collection": SECRET}, files=files, headers=dev2))
+        self.refused(self.client.post(
+            "/ingest/upload", data={"collection": PRIVATE_COLLECTION}, files=files, headers=dev2))
         from services import preparation_jobs
 
         async def selected(body, usable=None):
             return {"records": [], "names": ["a.md"]}
         with patch.object(preparation_jobs, "import_documents", selected):
-            self.refused(self.client.post("/prepare/import", json={"collection": SECRET, "all": True}, headers=dev2))
+            self.refused(self.client.post(
+                "/prepare/import", json={"collection": PRIVATE_COLLECTION, "all": True}, headers=dev2))
 
     def test_job_status_by_id(self):
-        common = {"job_id": "j1", "status": "running", "collection": SECRET}
+        common = {"job_id": "j1", "status": "running", "collection": PRIVATE_COLLECTION}
         jobs = {
             "/ingest/job/j1": (ingest_pipeline, {**common, "files_total": 1, "files_completed": 0, "files_failed": 0,
                                                  "chunks_stored": 0, "errors": []}),
@@ -48162,7 +51882,7 @@ class RefusalTests(AccessTestCase):
             self.assertEqual(self.client.get("/import/job/j1", headers=self.as_("dev2")).status_code, 200)
 
     def test_gold_standard_sessions(self):
-        session = {"session_id": "gs_1", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_1", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.object(goldstandard, "get_session", lambda session_id: dict(session)):
             for method, path, body in (("GET", "/goldstandard/session/gs_1", None),
@@ -48179,17 +51899,17 @@ class RefusalTests(AccessTestCase):
         folder.mkdir()
         for name in ("known.json", "unknown.json"):
             (folder / name).write_text("[]")
-        goldstandard._record_export_collection("known.json", SECRET)
+        goldstandard._record_export_collection("known.json", PRIVATE_COLLECTION)
         self.refused(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev2")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/known.json", headers=self.as_("dev")).status_code, 200)
         self.refused(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("dev")), "FILE_NOT_FOUND")
         self.assertEqual(self.client.get("/goldstandard/download/unknown.json", headers=self.as_("eng")).status_code, 200)
-        self.assertEqual(goldstandard.export_collection("known.json"), SECRET)
+        self.assertEqual(goldstandard.export_collection("known.json"), PRIVATE_COLLECTION)
 
 
 class PackageTests(AccessTestCase):
     PACKAGES = [
-        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": SECRET, "chunk_count": 1,
+        {"filename": "ragpkg-secret.tar.gz", "size_bytes": 1, "collection": PRIVATE_COLLECTION, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
         {"filename": "ragpkg-open.tar.gz", "size_bytes": 1, "collection": OPEN, "chunk_count": 1,
          "fidelity": "chunks-only", "created_at": None, "readable": True},
@@ -48212,16 +51932,16 @@ class PackageTests(AccessTestCase):
         self.assertEqual(self.listed("dev2"), [n for n in everything if n != "ragpkg-secret.tar.gz"])
 
     def test_the_import_job_refuses_and_names_no_collection(self):
-        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, SECRET))
-        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, SECRET))    # kind must match
+        self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "svc", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "svc", "kind": "user"}, PRIVATE_COLLECTION))    # kind must match
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, OPEN))
-        self.assertFalse(importer._refused(None, SECRET))
+        self.assertFalse(importer._refused(None, PRIVATE_COLLECTION))
         store.restrict_to("Gone", None)
         self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, "Gone"))   # not here
 
-        manifest = {"collection": {"name": SECRET}}
+        manifest = {"collection": {"name": PRIVATE_COLLECTION}}
         job_id = "imp1"
         record = {"job_id": job_id, "status": "queued", "filename": "ragpkg-secret.tar.gz", "collection": None,
                   "owner": {"name": "dev2", "kind": "user"}, "notes": [], "restored_sessions": []}
@@ -48246,8 +51966,8 @@ class PackageTests(AccessTestCase):
     def test_a_new_collection_from_an_import(self):
         importer._start_access({"name": "dev2", "kind": "user"}, "Brandnew", "Brandnew")
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), ()))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_ab12cd34")
-        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(SECRET))
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_ab12cd34")
+        self.assertEqual(store.collection_access("Secret_ab12cd34"), store.collection_access(PRIVATE_COLLECTION))
         importer._start_access({"name": "dev", "kind": "user"}, OPEN, "Open1_ab12cd34")
         self.assertFalse(store.collection_access("Open1_ab12cd34").restricted)
         importer._start_access(None, "Untracked", "Untracked")
@@ -48327,12 +52047,12 @@ class PackageTests(AccessTestCase):
     def test_a_replace_keeps_the_target_access(self):
         def begin(*a):
             raise importer.PackageError("IMPORT_FAILED", "stopped before the replace")
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         with patch.object(importer.collection_recovery, "begin", begin), \
                 patch.object(wc, "get_client", lambda: None):
-            record = self.run_import(SECRET, "replace", {"name": "dev", "kind": "user"})
+            record = self.run_import(PRIVATE_COLLECTION, "replace", {"name": "dev", "kind": "user"})
         self.assertEqual((record["status"], record["error"]), ("failed", "stopped before the replace"), record)
-        self.assertEqual(store.collection_access(SECRET), before)
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
     def test_a_failure_after_the_build_keeps_the_new_collection_access(self):
         # The build finished, so the collection exists; a later failure must
@@ -48362,14 +52082,14 @@ class CopyTests(AccessTestCase):
                 @staticmethod
                 def delete(name):
                     pass
-        record = collection_recovery.begin(SECRET, "import", Client)
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         copy = record["staging"]
-        self.assertEqual(store.collection_access(copy), store.collection_access(SECRET))
+        self.assertEqual(store.collection_access(copy), store.collection_access(PRIVATE_COLLECTION))
         record = collection_recovery.begin(OPEN, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
-        collection_recovery.discard(collection_recovery.begin(SECRET, "tune", Client), Client)
-        collection_recovery.discard({**collection_recovery.begin(SECRET, "import", Client)}, Client)
-        last = collection_recovery.begin(SECRET, "import", Client)
+        collection_recovery.discard(collection_recovery.begin(PRIVATE_COLLECTION, "tune", Client), Client)
+        collection_recovery.discard({**collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)}, Client)
+        last = collection_recovery.begin(PRIVATE_COLLECTION, "import", Client)
         collection_recovery.discard(last, Client)
         self.assertFalse(store.collection_access(last["staging"]).restricted)
         self.assertTrue(store.collection_access(copy).restricted)          # a copy not discarded keeps it
@@ -48383,15 +52103,15 @@ class CopyTests(AccessTestCase):
             self.collections.add(kwargs["name"])
         body = {"question": "What?", "collection": STAGING}
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))                     # not opened by the delete
         self.assertIn(STAGING, self.names("dev"))                         # its own state alone now
         with patch.object(wc, "create_collection", create):
-            self.assertEqual(self.client.post("/collections", json={"name": SECRET},
+            self.assertEqual(self.client.post("/collections", json={"name": PRIVATE_COLLECTION},
                                               headers=self.as_("dev2")).status_code, 201)
-        # The new SECRET is dev2's; the copy is dev's: each lacks one side.
-        self.assertEqual(self.names("dev2"), [OPEN, SECRET])
+        # The new PRIVATE_COLLECTION is dev2's; the copy is dev's: each lacks one side.
+        self.assertEqual(self.names("dev2"), [OPEN, PRIVATE_COLLECTION])
         self.assertEqual(self.names("dev"), [OPEN])
         for who in ("dev", "dev2"):
             self.refused(self.client.post("/query", json=body, headers=self.as_(who)))
@@ -48407,12 +52127,12 @@ class CopyTests(AccessTestCase):
         self.refused(self.client.post("/query", json=body, headers=self.as_("user")))
 
     def test_narrowing_the_target_reaches_the_copy(self):
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(STAGING, self.names("svc"))
         self.assertIn(STAGING, self.names("dev"))
 
     def test_opening_the_target_leaves_the_copy_its_own_state(self):
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         self.assertNotIn(STAGING, self.names("user"))
         self.assertIn(STAGING, self.names("dev"))
 
@@ -48431,11 +52151,11 @@ class NestedCopyTests(AccessTestCase):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
 
     def test_the_chain_reaches_the_original(self):
-        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, SECRET))
-        self.assertEqual(access.scope(STAGING), (STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(NESTED), (NESTED, STAGING, PRIVATE_COLLECTION))
+        self.assertEqual(access.scope(STAGING), (STAGING, PRIVATE_COLLECTION))
         self.assertEqual(access.scope(OPEN), (OPEN,))
-        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, SECRET))
+        self.assertEqual(access.chain(NESTED.lower()), (NESTED, STAGING, PRIVATE_COLLECTION))
 
     def test_narrowing_the_original_reaches_a_copy_of_a_copy(self):
         self.open_copies()
@@ -48443,7 +52163,7 @@ class NestedCopyTests(AccessTestCase):
         self.assertNotIn(NESTED, self.names("dev2"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("dev2")))
         self.assertIn(NESTED, self.names("svc"))
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         self.assertNotIn(NESTED, self.names("svc"))
         self.refused(self.client.post("/query", json=body, headers=self.as_("svc")))
         self.assertIn(NESTED, self.names("dev"))
@@ -48474,15 +52194,15 @@ class NestedCopyTests(AccessTestCase):
 
     def test_a_package_of_a_discarded_copy_of_a_copy_follows_the_nearest_existing(self):
         gone_copy = STAGING + "__importing_" + "3" * 32          # STAGING is still here
-        gone_both = SECRET + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
+        gone_both = PRIVATE_COLLECTION + "__tuning_" + "4" * 32 + "__tuning_" + "5" * 32
         self.assertEqual(importer.package_source(gone_copy), STAGING)
-        self.assertEqual(importer.package_source(gone_both), SECRET)
+        self.assertEqual(importer.package_source(gone_both), PRIVATE_COLLECTION)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone_both)))
         self.assertFalse(importer._refused({"name": "dev", "kind": "user"}, importer.package_source(gone_both)))
         self.assertEqual(self.packages_seen(gone_both), {"dev2": 0, "dev": 1})
         _, written = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone_both),
                                             "Fromgone")
-        self.assertEqual(written, store.collection_access(SECRET))
+        self.assertEqual(written, store.collection_access(PRIVATE_COLLECTION))
 
         def unanswered(name):
             if name == gone_copy:
@@ -48499,7 +52219,7 @@ class NestedCopyTests(AccessTestCase):
             return False
         self.assertEqual(access.package_source(OPEN, none_exist), OPEN)
         self.assertEqual(asked, [])
-        self.assertEqual(access.package_source(NESTED, none_exist), SECRET)
+        self.assertEqual(access.package_source(NESTED, none_exist), PRIVATE_COLLECTION)
         self.assertEqual(asked, [NESTED, STAGING])
         asked.clear()
         self.assertEqual(access.package_source(NESTED, lambda n: asked.append(n) or n == STAGING), STAGING)
@@ -48519,17 +52239,17 @@ class NestedCopyTests(AccessTestCase):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev"]}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, ("dev",), ()))
-        for name in (SECRET, STAGING):
+        for name in (PRIVATE_COLLECTION, STAGING):
             self.assertEqual(self.put(name, {"restricted": False}).status_code, 200)
         record = collection_recovery.begin(STAGING, "tune", Client)
         self.assertFalse(store.collection_access(record["staging"]).restricted)
 
     def test_an_import_from_a_copy_of_a_copy_takes_the_narrowest_state(self):
         self.open_copies()
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, NESTED, "Fromnested2")
         self.assertEqual(written, store.CollectionAccess(False))
 
@@ -48608,7 +52328,7 @@ class CreateFailureTests(AccessTestCase):
 
 class PackageSourceTests(AccessTestCase):
     def test_a_package_of_an_existing_copy_follows_the_copy_and_its_target(self):
-        # The copy's own state is open; SECRET still restricts it (#788).
+        # The copy's own state is open; PRIVATE_COLLECTION still restricts it (#788).
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         dev2 = {"name": "dev2", "kind": "user"}
         self.assertEqual(importer.package_source(STAGING), STAGING)
@@ -48623,25 +52343,25 @@ class PackageSourceTests(AccessTestCase):
 
     def test_an_import_from_a_copy_takes_the_narrower_state(self):
         self.assertEqual(self.put(STAGING, {"restricted": True, "users": ["dev", "dev2"]}).status_code, 200)
-        self.assertEqual(self.put(SECRET, {"restricted": True, "users": ["dev"]}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))
         self.assertEqual(self.put(STAGING, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy2")
         self.assertEqual(written, store.CollectionAccess(True, ("dev",), ()))      # the target's alone
-        self.assertEqual(self.put(SECRET, {"restricted": False}).status_code, 200)
+        self.assertEqual(self.put(PRIVATE_COLLECTION, {"restricted": False}).status_code, 200)
         _, written = importer._start_access({"name": "dev", "kind": "user"}, STAGING, "Fromcopy3")
         self.assertEqual(written, store.CollectionAccess(False))
 
     def test_a_package_of_a_discarded_copy_follows_its_target(self):
-        gone = SECRET + "__importing_" + "1" * 32
-        self.assertEqual(importer.package_source(gone), SECRET)                   # the copy no longer exists
+        gone = PRIVATE_COLLECTION + "__importing_" + "1" * 32
+        self.assertEqual(importer.package_source(gone), PRIVATE_COLLECTION)                   # the copy no longer exists
         self.assertEqual(importer.package_source(STAGING), STAGING)               # an existing copy is itself
         self.assertEqual(importer.package_source(OPEN), OPEN)
         self.assertTrue(importer._refused({"name": "dev2", "kind": "user"}, importer.package_source(gone)))
         before, after = importer._start_access({"name": "dev", "kind": "user"}, importer.package_source(gone),
                                                gone + "_ab12cd34")
-        self.assertEqual(after, store.collection_access(SECRET))
+        self.assertEqual(after, store.collection_access(PRIVATE_COLLECTION))
         from routers import transfer
         listed = [{"filename": "ragpkg-gone-copy.tar.gz", "size_bytes": 1, "collection": gone, "chunk_count": 1,
                    "fidelity": "chunks-only", "created_at": None, "readable": True}]
@@ -48653,7 +52373,8 @@ class PackageSourceTests(AccessTestCase):
         import io
         import tarfile
         from services import age_stream, packager
-        manifest = json.dumps({"package_format": 1, "collection": {"name": SECRET, "chunk_count": 0}}).encode()
+        manifest = json.dumps(
+            {"package_format": 1, "collection": {"name": PRIVATE_COLLECTION, "chunk_count": 0}}).encode()
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w:gz") as tar:
             info = tarfile.TarInfo("package/manifest.json")
@@ -48684,7 +52405,7 @@ class PackageSourceTests(AccessTestCase):
 class GoldIndexOrderTests(AccessTestCase):
     def test_the_collection_is_recorded_before_the_file(self):
         order = []
-        session = {"session_id": "gs_9", "collection": SECRET, "status": "completed", "pairs": [],
+        session = {"session_id": "gs_9", "collection": PRIVATE_COLLECTION, "status": "completed", "pairs": [],
                    "pairs_total": 0, "pairs_completed": 0}
         with patch.dict(goldstandard._sessions, {"gs_9": session}), \
                 patch.object(goldstandard, "_record_export_collection", lambda *a: order.append("index")), \
@@ -48709,9 +52430,9 @@ class PrepareAreaTests(AccessTestCase):
         self.open_doc = prep.create("open-note.txt", source, None)["id"]
         self.plain_doc = prep.create("plain-note.txt", source, None)["id"]
         self.mixed_doc = prep.create("mixed-note.txt", source, None)["id"]
-        prep.add_import([self.secret_doc], SECRET, "job1")
+        prep.add_import([self.secret_doc], PRIVATE_COLLECTION, "job1")
         prep.add_import([self.open_doc], OPEN, "job2")
-        prep.add_import([self.mixed_doc], SECRET, "job3")
+        prep.add_import([self.mixed_doc], PRIVATE_COLLECTION, "job3")
         prep.add_import([self.mixed_doc], OPEN, "job4")
 
     def listed(self, who):
@@ -48741,7 +52462,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("eng")).status_code, 200)
         item = self.records("collection.access.refused")[-1]
         self.assertEqual((item["actor"], item["collection"], item["details"]["code"]),
-                         ("dev2", SECRET, "DOCUMENT_NOT_FOUND"))
+                         ("dev2", PRIVATE_COLLECTION, "DOCUMENT_NOT_FOUND"))
         download = [r for r in self.records("prepare.download") if r["actor"] == "dev2"][0]
         self.assertEqual((download["result"], download["details"]["reason"]), ("refused", "collection_access"))
 
@@ -48765,7 +52486,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertTrue(visible(OPEN))
 
     def test_a_document_with_one_usable_import_stays_visible_without_the_other_records(self):
-        # Q19: mixed imports keep the document visible; the SECRET record is left out.
+        # Q19: mixed imports keep the document visible; the PRIVATE_COLLECTION record is left out.
         doc = self.mixed_doc
         listed = {d["id"]: d for d in self.client.get("/prepare/documents", headers=self.as_("dev2")).json()["documents"]}
         self.assertEqual([i["collection"] for i in listed[doc]["imports"]], [OPEN])
@@ -48775,7 +52496,7 @@ class PrepareAreaTests(AccessTestCase):
         self.assertEqual(self.client.get(f"/prepare/documents/{doc}/raw", headers=self.as_("dev2")).status_code, 200)
         for who in ("dev", "eng"):
             seen = self.client.get(f"/prepare/documents/{doc}", headers=self.as_(who)).json()
-            self.assertEqual([i["collection"] for i in seen["imports"]], [SECRET, OPEN])
+            self.assertEqual([i["collection"] for i in seen["imports"]], [PRIVATE_COLLECTION, OPEN])
         self.assertFalse(self.records("collection.access.refused"))
 
     def test_job_records_leave_hidden_documents_out(self):
@@ -48816,12 +52537,12 @@ class PrepareAreaTests(AccessTestCase):
                                  (404, {"documents": [self.secret_doc]}))
                 item = [r for r in self.records(action) if r["actor"] == "dev2"][-1]
                 self.assertEqual((item["result"], item["collection"], item["details"].get("reason")),
-                                 ("refused", SECRET, "collection_access"), item)
+                                 ("refused", PRIVATE_COLLECTION, "collection_access"), item)
 
 
 class GroupTestCase(AccessTestCase):
     """Groups for collection access (#784): AccessTestCase, plus a group
-    `team` holding `dev2` and the principal `svc2`, neither granted SECRET
+    `team` holding `dev2` and the principal `svc2`, neither granted PRIVATE_COLLECTION
     directly."""
 
     def setUp(self):
@@ -48844,126 +52565,127 @@ class GroupRuleTests(GroupTestCase):
                            "PRAGMA user_version = 4;")
         conn.close()
         store._ready.clear()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), ("svc",)))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), ("svc",)))
         self.assertEqual(sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(store.list_groups(), [])
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
 
     def test_a_member_reaches_a_collection_granted_to_the_group(self):
         dev2 = store.get_user("dev2")
-        self.assertFalse(store.has_access(dev2.id, "developer", SECRET))
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        self.assertTrue(store.has_access(dev2.id, "developer", SECRET))
-        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", SECRET))     # direct grant
-        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", SECRET))     # not a member
-        self.assertIn(SECRET, self.names("dev2"))
-        self.assertIn(SECRET, self.names("svc2"))                                            # a key, as its principal
-        self.assertNotIn(SECRET, self.names("user"))
-        answer = self.client.post("/query", json={"question": "What?", "collection": SECRET},
+        self.assertFalse(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["TEAM"]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION),
+                         store.CollectionAccess(True, ("dev",), (), ("team",)))
+        self.assertTrue(store.has_access(dev2.id, "developer", PRIVATE_COLLECTION))
+        self.assertTrue(store.has_access(store.get_user("dev").id, "developer", PRIVATE_COLLECTION))     # direct grant
+        self.assertFalse(store.has_access(store.get_user("user").id, "end_user", PRIVATE_COLLECTION))     # not a member
+        self.assertIn(PRIVATE_COLLECTION, self.names("dev2"))
+        self.assertIn(PRIVATE_COLLECTION, self.names("svc2"))                               # a key, as its principal
+        self.assertNotIn(PRIVATE_COLLECTION, self.names("user"))
+        answer = self.client.post("/query", json={"question": "What?", "collection": PRIVATE_COLLECTION},
                                   headers=self.as_("user"))
         self.refused(answer)
 
     def test_the_restricted_listing_counts_members(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        ids = store.restricted_collections()[SECRET]
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        ids = store.restricted_collections()[PRIVATE_COLLECTION]
         self.assertEqual(ids, frozenset({store.get_user("dev2").id, store.get_principal("svc2").id}))
 
     def test_a_membership_or_grant_change_applies_to_the_next_request(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         headers = self.as_("dev2")                                   # one session throughout
         listed = lambda: [c["name"] for c in self.client.get("/collections", headers=headers).json()["collections"]]
-        self.assertIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", [], ["svc2"])
-        self.assertNotIn(SECRET, listed())
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
         store.set_group_members("team", ["dev2"], [])
-        self.assertIn(SECRET, listed())
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})        # the group's grant removed
-        self.assertNotIn(SECRET, listed())
+        self.assertIn(PRIVATE_COLLECTION, listed())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})        # the group's grant removed
+        self.assertNotIn(PRIVATE_COLLECTION, listed())
 
     def test_deleting_the_group_keeps_the_collection_restricted(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertEqual(store.delete_group("team")[0], [SECRET])
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
-        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertEqual(store.delete_group("team")[0], [PRIVATE_COLLECTION])
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
+        self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(self.names("user"), [OPEN])
         store.create_group("team")                                   # a new group of the same name gets nothing
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_disabled_member_stays_and_a_demoted_engineer_is_bound(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.set_enabled("dev2", False)
         store.set_enabled("dev2", True)
         self.assertEqual(store.get_group("team").users, ("dev2",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         store.create_user("boss", "engineer", passwords.generate_password(), must_change_password=False)
         boss = store.get_user("boss")
-        self.assertTrue(store.has_access(boss.id, "engineer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "engineer", PRIVATE_COLLECTION))
         store.set_role("boss", "developer")
-        self.assertFalse(store.has_access(boss.id, "developer", SECRET))
+        self.assertFalse(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
         store.set_group_members("team", ["boss"], [])
-        self.assertTrue(store.has_access(boss.id, "developer", SECRET))
+        self.assertTrue(store.has_access(boss.id, "developer", PRIVATE_COLLECTION))
 
     def test_a_rename_keeps_members_and_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         group = store.rename_group("team", "crew")
         self.assertEqual((group.name, group.users, group.service_principals), ("crew", ("dev2",), ("svc2",)))
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
-        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", SECRET))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
+        self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", PRIVATE_COLLECTION))
         self.assertEqual(store.rename_group("crew", "crew").name, "crew")       # its own name: no change
 
     def test_a_collection_delete_drops_its_group_grants(self):
         async def delete(name):
             self.collections.discard(name)
             return 1
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         with patch.object(wc, "delete_collection_when_idle", delete):
-            self.assertEqual(self.client.delete(f"/collections/{SECRET}?confirm=true",
+            self.assertEqual(self.client.delete(f"/collections/{PRIVATE_COLLECTION}?confirm=true",
                                                 headers=self.as_("eng")).status_code, 200)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
-                                      (SECRET,)).fetchone()[0], 0)
+                                      (PRIVATE_COLLECTION,)).fetchone()[0], 0)
         conn.close()
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(False))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(False))
         self.assertEqual(store.get_group("team").users, ("dev2",))              # the group itself stays
 
     def test_opening_drops_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.put(SECRET, {"restricted": False})
-        self.put(SECRET, {"restricted": True})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": False})
+        self.put(PRIVATE_COLLECTION, {"restricted": True})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_job_owner_reaches_through_a_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, SECRET))
-        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, SECRET))
-        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, SECRET))
-        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, SECRET))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        self.assertTrue(store.owner_has_access({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(store.owner_has_access({"name": "svc2", "kind": "service"}, PRIVATE_COLLECTION))
+        self.assertFalse(store.owner_has_access({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertFalse(importer._refused({"name": "dev2", "kind": "user"}, PRIVATE_COLLECTION))
+        self.assertTrue(importer._refused({"name": "user", "kind": "user"}, PRIVATE_COLLECTION))
 
 
 class GroupAccessRouteTests(GroupTestCase):
     def test_read_and_set_with_groups(self):
-        answer = self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        answer = self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         self.assertEqual(answer.json(), {"restricted": True, "users": ["dev"], "service_principals": [],
                                          "groups": ["team"]})
-        self.assertEqual(self.client.get(f"/collections/{SECRET}/access", headers=self.as_("eng")).json(),
+        self.assertEqual(self.client.get(f"/collections/{PRIVATE_COLLECTION}/access", headers=self.as_("eng")).json(),
                          answer.json())
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["added"], {"users": [], "service_principals": [], "groups": ["team"]})
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": ["svc"], "groups": []})
-        self.put(SECRET, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"]})            # a v1.3.0 body: no group
         item = self.records("collection.access")[-1]
         self.assertEqual(item["details"]["removed"], {"users": [], "service_principals": [], "groups": ["team"]})
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_an_unknown_group_or_groups_on_an_open_collection_change_nothing(self):
-        before = store.collection_access(SECRET)
+        before = store.collection_access(PRIVATE_COLLECTION)
         for body in ({"restricted": True, "groups": ["nobody"]}, {"restricted": True, "groups": ["dev"]},
                      {"restricted": False, "groups": ["team"]}, {"restricted": True, "groups": ["x" * 65]}):
             with self.subTest(body=body):
-                self.assertEqual(self.error(self.put(SECRET, body)), (422, "INVALID_PARAMETER"))
-        self.assertEqual(store.collection_access(SECRET), before)
+                self.assertEqual(self.error(self.put(PRIVATE_COLLECTION, body)), (422, "INVALID_PARAMETER"))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), before)
 
 
 class GroupRouteTests(GroupTestCase):
@@ -48997,11 +52719,11 @@ class GroupRouteTests(GroupTestCase):
                          (["dev"], []))
         answer = self.group_call("POST", "/legal.team/rename", {"name": "Legal"})
         self.assertEqual(answer.json()["group"]["name"], "legal")
-        self.put(SECRET, {"restricted": True, "groups": ["legal", "team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["legal", "team"]})
         self.put(OPEN, {"restricted": True, "groups": ["legal"]})
         answer = self.group_call("POST", "/legal/delete")
-        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, SECRET]})
-        self.assertEqual(store.collection_access(SECRET).groups, ("team",))
+        self.assertEqual(answer.json(), {"name": "legal", "collections": [OPEN, PRIVATE_COLLECTION]})
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("team",))
         self.assertEqual(store.collection_access(OPEN), store.CollectionAccess(True, (), (), ()))
         self.assertEqual([g["name"] for g in self.group_call("GET", "").json()["groups"]], ["team"])
 
@@ -49034,7 +52756,7 @@ class GroupRouteTests(GroupTestCase):
         self.group_call("PUT", "/crew/members", {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.group_call("PUT", "/crew/members", {"users": ["dev2"]})
         self.group_call("POST", "/crew/rename", {"name": "squad"})
-        self.put(SECRET, {"restricted": True, "groups": ["squad"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["squad"]})
         self.group_call("POST", "/squad/delete")
         self.group_call("POST", "", {"name": "team"})                      # refused: exists
         records = [r for r in self.records() if r["action"].startswith("admin.group.")]
@@ -49046,7 +52768,7 @@ class GroupRouteTests(GroupTestCase):
         self.assertEqual(records[2]["details"]["added"], {"users": ["dev2"], "service_principals": []})
         self.assertEqual(records[2]["details"]["removed"], {"users": ["dev", "user"], "service_principals": ["svc"]})
         self.assertEqual(records[3]["details"]["name"], "squad")
-        self.assertEqual(records[4]["details"]["collections"], [SECRET])
+        self.assertEqual(records[4]["details"]["collections"], [PRIVATE_COLLECTION])
         self.assertEqual(records[4]["details"]["removed"], {"users": ["dev2"], "service_principals": []})   # #854
         self.assertEqual(records[5]["details"]["code"], "GROUP_EXISTS")
         self.assertEqual(self.records("admin.group.list"), [])
@@ -49058,11 +52780,11 @@ class GroupCopyTests(GroupTestCase):
     grants (#788, #792)."""
 
     def test_a_copy_takes_the_group_grants(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        store.copy_collection_access(SECRET, "Secret_ab12cd34")
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        store.copy_collection_access(PRIVATE_COLLECTION, "Secret_ab12cd34")
         self.assertEqual(store.collection_access("Secret_ab12cd34"),
                          store.CollectionAccess(True, ("dev",), (), ("team",)))
-        importer._start_access({"name": "dev", "kind": "user"}, SECRET, "Secret_cd34ef56")
+        importer._start_access({"name": "dev", "kind": "user"}, PRIVATE_COLLECTION, "Secret_cd34ef56")
         self.assertEqual(store.collection_access("Secret_cd34ef56").groups, ("team",))
         store.set_group_members("team", [], [])                    # a membership change reaches the copy
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", "Secret_ab12cd34"))
@@ -49070,70 +52792,71 @@ class GroupCopyTests(GroupTestCase):
     def test_narrowing_intersects_accounts_and_groups_on_their_own(self):
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev", "dev2"], "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "users": ["dev"], "groups": ["team"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, ("dev",), (), ("team",)))
-        # dev2 is granted directly in SECRET but only through a group in STAGING: never wider, so no own grant.
+        # dev2 is granted directly in PRIVATE_COLLECTION but only through a group in STAGING:
+        # never wider, so no own grant.
         self.put(STAGING, {"restricted": True, "groups": ["crew"]})
         store.copy_collection_access(STAGING, NESTED, access.scope(STAGING)[1:])
         self.assertEqual(store.collection_access(NESTED), store.CollectionAccess(True, (), (), ("crew",)))
 
     def test_a_copy_needs_the_group_grant_of_every_collection_in_its_chain(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING) is False)   # the copy's own state
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), STAGING))
-        self.put(SECRET, {"restricted": True})                     # narrowing the target reaches the copy
+        self.put(PRIVATE_COLLECTION, {"restricted": True})                     # narrowing the target reaches the copy
         self.assertFalse(access.allowed(store.authenticate_key(self.key2), STAGING))
         self.assertNotIn(STAGING, self.names("svc2"))
 
     def test_put_back_restores_group_grants_and_leaves_out_a_deleted_group(self):
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, store.get_user("dev2").id)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, store.get_user("dev2").id)
         self.assertEqual(written, store.CollectionAccess(True, ("dev2",), (), ()))
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), previous)
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), previous)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, ("dev",), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, ("dev",), (), ()))
         store.create_group("crew")
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})
-        self.assertFalse(store.put_back(SECRET, written, previous))          # not the state it wrote: kept
-        self.assertEqual(store.collection_access(SECRET).groups, ("crew",))
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})
+        self.assertFalse(store.put_back(PRIVATE_COLLECTION, written, previous))          # not the state it wrote: kept
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("crew",))
 
     def test_put_back_matches_a_group_by_identity(self):
         # #854: a group is put back only if it is the same group, by id and
         # creation time, not by name; SQLite may reuse a deleted group's id.
         old_id = store.get_group("team").id                           # the only group: the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
-        previous, written = store.restrict_to(SECRET, None)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertEqual(store.get_group("team").id, old_id)            # the id is reused
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET), store.CollectionAccess(True, (), (), ()))
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION), store.CollectionAccess(True, (), (), ()))
         store.create_group("crew")                                      # now the highest id
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         old_id = store.get_group("team").id
-        previous, written = store.restrict_to(SECRET, None)
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.delete_group("team")
         store.create_group("team")
         self.assertNotEqual(store.get_group("team").id, old_id)         # a new id
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
-        self.put(SECRET, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
-        previous, written = store.restrict_to(SECRET, None)
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["crew"]})     # a renamed group is the same group
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)
         store.rename_group("crew", "squad")
-        self.assertTrue(store.put_back(SECRET, written, previous))
-        self.assertEqual(store.collection_access(SECRET).groups, ("squad",))
-        previous, written = store.restrict_to(SECRET, None)             # a state with names but no identities
-        self.assertTrue(store.put_back(SECRET, written, store.CollectionAccess(True, (), (), ("squad",))))
-        self.assertEqual(store.collection_access(SECRET).groups, ())
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, previous))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ("squad",))
+        previous, written = store.restrict_to(PRIVATE_COLLECTION, None)             # a state with names but no identities
+        self.assertTrue(store.put_back(PRIVATE_COLLECTION, written, store.CollectionAccess(True, (), (), ("squad",))))
+        self.assertEqual(store.collection_access(PRIVATE_COLLECTION).groups, ())
 
     def test_a_new_collection_starts_with_no_group(self):
-        self.put(SECRET, {"restricted": True, "groups": ["team"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team"]})
         store.restrict_to("Brandnew", store.get_user("dev2").id)
         self.assertEqual(store.collection_access("Brandnew"), store.CollectionAccess(True, ("dev2",), (), ()))
 
@@ -49155,12 +52878,12 @@ class GroupRecoveryTests(GroupTestCase):
 
     def test_begin_copies_group_grants_and_discard_drops_them(self):
         from services import collection_recovery
-        self.put(SECRET, {"restricted": True, "users": ["dev"], "groups": ["team"]})
-        record = collection_recovery.begin(SECRET, "import", self.Client)
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "users": ["dev"], "groups": ["team"]})
+        record = collection_recovery.begin(PRIVATE_COLLECTION, "import", self.Client)
         copy = record["staging"]
         self.assertEqual(store.collection_access(copy), store.CollectionAccess(True, ("dev",), (), ("team",)))
         self.assertTrue(store.has_access(store.get_user("dev2").id, "developer", copy))    # through the group
-        kept = collection_recovery.begin(SECRET, "tune", self.Client)["staging"]
+        kept = collection_recovery.begin(PRIVATE_COLLECTION, "tune", self.Client)["staging"]
         collection_recovery.discard(record, self.Client)
         conn = sqlite3.connect(store.db_path())
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM collection_group_grants WHERE collection = ?",
@@ -49168,7 +52891,7 @@ class GroupRecoveryTests(GroupTestCase):
         conn.close()
         self.assertFalse(store.collection_access(copy).restricted)
         # Deleting the group removes its grant on the kept copy too, which stays restricted.
-        self.assertEqual(store.delete_group("team")[0], sorted([SECRET, kept]))
+        self.assertEqual(store.delete_group("team")[0], sorted([PRIVATE_COLLECTION, kept]))
         self.assertEqual(store.collection_access(kept), store.CollectionAccess(True, ("dev",), (), ()))
         self.assertFalse(store.has_access(store.get_user("dev2").id, "developer", kept))
 
@@ -49176,7 +52899,7 @@ class GroupRecoveryTests(GroupTestCase):
         from services import collection_recovery
         store.create_group("crew")
         store.set_group_members("crew", ["dev2"], [])
-        self.put(SECRET, {"restricted": True, "groups": ["team", "crew"]})
+        self.put(PRIVATE_COLLECTION, {"restricted": True, "groups": ["team", "crew"]})
         self.put(STAGING, {"restricted": True, "groups": ["team"]})
         record = collection_recovery.begin(STAGING, "tune", self.Client)
         self.assertEqual(store.collection_access(record["staging"]), store.CollectionAccess(True, (), (), ("team",)))
@@ -49186,6 +52909,199 @@ class GroupRecoveryTests(GroupTestCase):
         self.assertTrue(access.allowed(store.authenticate_key(self.key2), record["staging"]))
         store.set_group_members("team", ["dev2"], [])               # svc2 leaves: the chain refuses its key
         self.assertFalse(access.allowed(store.authenticate_key(self.key2), record["staging"]))
+
+
+class StagingNameTests(unittest.TestCase):
+    """A staging or recovery copy's name is matched with string operations, in
+    time linear in the name's length, with the results the pattern before
+    #1195 gave (CodeQL py/polynomial-redos)."""
+
+    OLD = re.compile(r"(.+)__(?:tuning|importing)_[0-9a-f]{32}")      # the code before #1195
+
+    def old_target_of(self, name):
+        name = access.canonical(name)
+        found = self.OLD.fullmatch(name)
+        return found.group(1) if found else name
+
+    def old_chain(self, name):
+        names = [access.canonical(name)]
+        while (target := self.old_target_of(names[-1])) != names[-1]:
+            names.append(target)
+        return tuple(names)
+
+    def same_as_before(self, name):
+        self.assertEqual(access.target_of(name), self.old_target_of(name))
+        self.assertEqual(access.chain(name), self.old_chain(name))
+
+    def test_copy_names_and_their_chains(self):
+        imported = PRIVATE_COLLECTION + "__importing_" + "a" * 32
+        mixed = STAGING + "__importing_" + "0123456789abcdef" * 2
+        for name, expected in ((STAGING, (STAGING, PRIVATE_COLLECTION)),
+                               (NESTED, (NESTED, STAGING, PRIVATE_COLLECTION)),
+                               (NESTED.lower(), (NESTED, STAGING, PRIVATE_COLLECTION)),
+                               (imported, (imported, PRIVATE_COLLECTION)),
+                               (mixed, (mixed, STAGING, PRIVATE_COLLECTION)),
+                               (OPEN, (OPEN,))):
+            with self.subTest(name=name):
+                self.assertEqual(access.chain(name), expected)
+                self.assertEqual(access.target_of(name), expected[1] if len(expected) > 1 else expected[0])
+                self.same_as_before(name)
+
+    def test_edge_cases_match_the_old_pattern(self):
+        token = "0" * 32
+        cases = ["__tuning_" + token, "__importing_" + token,
+                 "Secret__tuning_" + "A" * 32, "Secret__tuning_" + "0" * 31 + "g",
+                 "Secret__tuning_" + "\u0660" * 32, "Secret__tuning_" + "0" * 31, "Secret__tuning_" + "0" * 33,
+                 "Sec\nret__tuning_" + token, "Secret__tuning_" + token + "\n", "___tuning_" + token,
+                 "", "secret__importing_" + token, "Secret_tuning_" + token, "Secret__tuning__" + token]
+        for name in cases:
+            with self.subTest(name=name):
+                self.same_as_before(name)
+        self.assertEqual(access.target_of("___tuning_" + token), "_")
+        self.assertEqual(access.target_of("__tuning_" + token), "__tuning_" + token)
+        self.assertEqual(access.target_of("secret__importing_" + token), "Secret")
+
+    def test_generated_names_match_the_old_pattern(self):
+        pieces = ["_", "__", "a", "A", "0", "f", "g", "\n", "__tuning_", "__importing_",
+                  "0" * 32, "f" * 31, "e" * 33]
+        rng = random.Random(1195)
+        for _ in range(3000):
+            name = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 8)))
+            with self.subTest(name=name):
+                self.same_as_before(name)
+
+    def test_long_adversarial_names_return_quickly(self):
+        for name in ("_" * 200_000, "a" * 200_000, ("__tuning_" + "0" * 31 + "g") * 5000,
+                     "A" + "__tuning_" * 20_000):
+            with self.subTest(name=name[:20], length=len(name)):
+                start = time.perf_counter()
+                target, names = access.target_of(name), access.chain(name)
+                elapsed = time.perf_counter() - start
+                self.assertEqual(target, access.canonical(name))
+                self.assertEqual(names, (access.canonical(name),))
+                self.assertLess(elapsed, 1.0)
+
+
+class CollectionNameLengthTests(AccessTestCase):
+    """A collection name a caller sends is at most Weaviate's 255 characters
+    (#1197): the longest names the product makes itself still work, and a longer
+    one is refused with 422 before access.chain, whose work grows with the
+    name's length, ever sees it."""
+
+    AT_LIMIT = "A" * 214 + "__tuning_" + "6" * 32               # a staging copy's name
+    IMPORT_AT_LIMIT = "A" * 211 + "__importing_" + "7" * 32
+    OVER = "a" * 256
+    # 61,501 characters: far over the limit, yet a URL the test client still sends
+    # (it refuses one over 65,536 characters).
+    NESTED_LONG = "A" + ("__tuning_" + "8" * 32) * 1500
+
+    def unavailable(self, *args, **kwargs):
+        raise rag_pipeline.ServiceUnavailable("Ollama")
+
+    def invalid(self, answer):
+        self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"),
+                         answer.text[:300])
+
+    def upload(self, name):
+        return self.client.post("/ingest/upload", data={"collection": name},
+                                files={"files": ("a.txt", b"text", "text/plain")}, headers=self.as_("eng"))
+
+    def test_a_name_at_the_limit_is_accepted(self):
+        self.assertEqual(COLLECTION_NAME_MAX, 255)
+        names = TypeAdapter(CollectionName)
+        for name in (self.AT_LIMIT, self.IMPORT_AT_LIMIT):
+            self.assertEqual(len(name), 255)
+            self.assertEqual(names.validate_python(name), name)
+        self.assertEqual(names.validate_python("a" * 255), "A" + "a" * 254)
+        self.collections.add(self.AT_LIMIT)
+        answer = self.client.get(f"/collections/{self.AT_LIMIT}/access", headers=self.as_("eng"))
+        self.assertEqual(answer.status_code, 200, answer.text)
+        with patch.object(rag_pipeline, "run_query", self.unavailable):
+            answer = self.client.post("/query", json={"question": "What?", "collection": self.AT_LIMIT},
+                                      headers=self.as_("eng"))
+        self.assertEqual(answer.status_code, 503, answer.text)
+
+    def test_a_name_over_the_limit_is_refused(self):
+        eng = self.as_("eng")
+        with patch.object(rag_pipeline, "run_query", self.unavailable):
+            answers = {
+                "body": self.client.post("/query", json={"question": "What?", "collection": self.OVER}, headers=eng),
+                "path": self.client.get(f"/collections/{self.OVER}/access", headers=eng),
+                "delete": self.client.delete(f"/collections/{self.OVER}?confirm=true", headers=eng),
+                "query": self.client.get(f"/metrics/latency?collection={self.OVER}", headers=eng),
+                "form": self.upload(self.OVER),
+            }
+        for where, answer in answers.items():
+            with self.subTest(where=where):
+                self.invalid(answer)
+                self.assertNotIn(self.OVER, answer.text)
+        self.assertEqual(self.records("collection.access.refused"), [])
+
+    def test_a_long_nested_suffix_name_never_reaches_chain(self):
+        lengths = []
+        original = access.chain
+
+        def recording(name):
+            lengths.append(len(name))
+            return original(name)
+
+        with patch.object(access, "chain", recording), patch.object(rag_pipeline, "run_query", self.unavailable):
+            started = time.monotonic()
+            answers = (self.client.post("/query", json={"question": "What?", "collection": self.NESTED_LONG},
+                                        headers=self.as_("eng")),
+                       self.upload(self.NESTED_LONG),
+                       self.client.get(f"/metrics/latency?collection={self.NESTED_LONG}", headers=self.as_("eng")))
+            elapsed = time.monotonic() - started
+        for answer in answers:
+            self.invalid(answer)
+        self.assertTrue(all(n <= COLLECTION_NAME_MAX for n in lengths), lengths)
+        self.assertLess(elapsed, 5.0)
+
+    def test_every_route_that_takes_a_collection_name_refuses_one_over_the_limit(self):
+        """Reviewer test (#1197): each other route whose collection name is a
+        CollectionName, in the path or the body, refuses a 256-character name with
+        422 INVALID_PARAMETER, without repeating it and before any access refusal."""
+        over, eng = self.OVER, self.as_("eng")
+        requests = {
+            "POST /collections": ("post", "/collections", {"name": over}),
+            "PUT /collections/{name}/access": ("put", f"/collections/{over}/access", {"restricted": False}),
+            "GET /ingest/config/{collection}": ("get", f"/ingest/config/{over}", None),
+            "GET /retrieval/config/{collection}": ("get", f"/retrieval/config/{over}", None),
+            "GET /answer/config/{collection}": ("get", f"/answer/config/{over}", None),
+            "GET /tune/{collection}": ("get", f"/tune/{over}", None),
+            "POST /retrieval/config": ("post", "/retrieval/config", {"collection": over, "top_k": 4}),
+            "POST /answer/config": ("post", "/answer/config", {"collection": over, "rules": "Be brief."}),
+            "POST /export": ("post", "/export", {"collection": over}),
+            "POST /goldstandard/generate": ("post", "/goldstandard/generate", {"collection": over}),
+            "POST /tune/reindex": ("post", "/tune/reindex", {"collection": over}),
+            "POST /prepare/import": ("post", "/prepare/import", {"collection": over, "all": True}),
+        }
+        for where, (method, url, body) in requests.items():
+            with self.subTest(where=where):
+                kwargs = {"headers": eng} if body is None else {"headers": eng, "json": body}
+                answer = getattr(self.client, method)(url, **kwargs)
+                self.invalid(answer)
+                self.assertNotIn(over, answer.text)
+        self.assertEqual(self.records("collection.access.refused"), [])
+
+    def test_the_upload_form_accepts_a_name_at_the_limit(self):
+        """Reviewer test (#1197): the form field's own max_length lets a
+        255-character name through to the handler, which applies the stored-name
+        rule; only a longer one is refused."""
+        started = []
+
+        async def start(collection, *args, **kwargs):
+            started.append(collection)
+            return "job-1197"
+
+        self.collections.add(self.AT_LIMIT)
+        lower = "a" + self.AT_LIMIT[1:]
+        with patch.object(ingest_pipeline, "start_ingest_job", start):
+            for name in (self.AT_LIMIT, lower):
+                answer = self.upload(name)
+                self.assertEqual(answer.status_code, 202, answer.text[:300])
+            self.invalid(self.upload(lower + "x"))
+        self.assertEqual(started, [self.AT_LIMIT, self.AT_LIMIT])
 
 
 if __name__ == "__main__":
@@ -50272,6 +54188,8 @@ PROTECTED = (
     ("GET", "/auth/mfa"), ("POST", "/auth/mfa/enroll"), ("POST", "/auth/mfa/enroll/confirm"),
     ("POST", "/auth/mfa/recovery-codes"), ("POST", "/auth/mfa/disable"), ("POST", "/auth/mfa/policy"),
     ("POST", "/auth/users/nobody/reset-mfa"),
+    # The anonymous Q&A setting (#1109); its question route is public.
+    ("GET", "/anonymous-qa/settings"), ("PUT", "/anonymous-qa/settings"),
 )
 
 
@@ -51269,6 +55187,7 @@ is unlisted, the chunks.jsonl record shape, source content-addressing, and the
 generated README and retrieve.py.
 """
 import ast, hashlib, json, os, re, sys, tarfile, tempfile
+from datetime import datetime
 from pathlib import Path
 
 archive = Path(sys.argv[1])
@@ -51277,6 +55196,14 @@ fails = []
 def check(name, ok, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  — {detail}" if detail else ""))
     if not ok: fails.append(name)
+
+def is_time(value):
+    """A real time written YYYY-MM-DDTHH:MM:SSZ."""
+    try:
+        return (re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value) is not None
+                and datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") is not None)
+    except (TypeError, ValueError):
+        return False
 
 # E5 — filename (§4.1)
 NAME_RE = re.compile(r"^ragpkg-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([1-9][0-9]*))?\.tar\.gz(?:\.age)?$")
@@ -51353,7 +55280,8 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("package_format", "created_at", "produced_by", "collection",
                 "embedding", "llm", "chunking", "fidelity", "models_bundled", "files"):
         check(f"§4.4 manifest has {key}", key in manifest)
-    check("package_format is 1", manifest.get("package_format") == 1)
+    # 2 when a chunk has one of the five in CITATION below, else 1 (#1108).
+    check("package_format is 1 or 2", manifest.get("package_format") in (1, 2))
     # #671: both LLMs are recorded with llm's shape; llm stays the answer model.
     for key in ("answer_llm", "build_llm"):
         check(f"manifest has {key} as {{'model': name}}",
@@ -51382,19 +55310,40 @@ with tempfile.TemporaryDirectory() as td:
           f"{len(lines)} lines vs {manifest['collection']['chunk_count']}")
     EIGHT = {"content","source_file","source_type","chunk_index",
              "chunk_strategy","chunk_size","chunk_overlap","created_at"}
+    # Format 2 only: never null, and at least one chunk has one (#1108).
+    CITATION = {"source_url","source_date","page","start_seconds","end_seconds"}
+    allowed = CITATION if manifest.get("package_format") == 2 else set()
+    cited = False
+    names = set()
     probs = []
     for i, line in enumerate(lines):
         rec = json.loads(line)
         if set(rec) != {"id","vector","properties","source_sha256"}:
             probs.append(f"line {i+1}: keys {sorted(rec)}")
-        elif set(rec["properties"]) != EIGHT:
+        elif set(rec["properties"]) - allowed != EIGHT:
             probs.append(f"line {i+1}: properties {sorted(rec['properties'])}")
+        elif nulls := sorted(k for k in allowed if rec["properties"].get(k, 0) is None):
+            probs.append(f"line {i+1}: null {nulls}")
         elif len(rec["vector"]) != manifest["embedding"]["dimensions"]:
             probs.append(f"line {i+1}: vector len {len(rec['vector'])}")
         elif not all(isinstance(v,(int,float)) for v in rec["vector"]):
             probs.append(f"line {i+1}: vector not all numbers")
-    check("§4.5 every chunk has the 4 fields, 8 properties and a full vector",
+        names.add((rec.get("properties") or {}).get("source_file"))
+        cited = cited or bool(allowed & set(rec.get("properties") or ()))
+    check("§4.5 every chunk has the 4 fields, its properties and a full vector",
           not probs, "; ".join(probs[:3]))
+    if allowed:
+        check("§4.5 a format 2 package has a chunk with a citation property", cited)
+
+    # §4.2 — the added dates, in either format (#1108)
+    if (pkg / "added_dates.json").is_file():
+        dates = json.loads((pkg / "added_dates.json").read_text())
+        check("§4.2 added_dates.json is an object, not empty", isinstance(dates, dict) and bool(dates))
+        dates = dates if isinstance(dates, dict) else {}
+        strange = sorted(set(dates) - names)
+        check("§4.2 every added date names a chunk's source_file", not strange, str(strange[:3]))
+        bad = [name for name, value in dates.items() if not is_time(value)]
+        check("§4.2 every added date is a real time in UTC", not bad, str(bad[:3]))
 
     if fid == "with-sources":
         idx = json.loads((pkg / "sources" / "index.json").read_text())
@@ -53253,6 +57202,90 @@ check "files over the per-file limits are split into parts: regressions (#621)" 
 (cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/split_parts.py)
 check "files over the per-file limits are stored as parts in the real Weaviate, replaced whole, all or nothing (#621)" $?
 
+# ── a citation's date, page, time and link (#1108) ───────────────────────────
+# Controlled cases: the metadata file, subtitles, positions for every strategy,
+# links, the response shape, re-chunk, package format, upgrading a collection.
+(cd "$REPO_ROOT" && docker run --rm --network none -v "$REPO_ROOT:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_citation_metadata.py)
+check "citation dates, positions and links: regressions (#1108)" $?
+# In the real Weaviate, on a scratch collection made without the six new
+# properties: the queries before and after the upgrade, the upgrade changing no
+# record, an insert with the properties, and a reindex.
+(cd "$REPO_ROOT" && docker compose exec -T api python - "$PREFIX" < scripts/verify/citation_fields.py)
+check "an existing collection gets the citation properties with its records unchanged (#1108)" $?
+
+# Reviewer (PR #1176): the same end to end, through the proxy: a metadata file
+# uploaded with a subtitle file, a PDF and a text file, the real worker and
+# Weaviate, then a query's citations.
+CITE="${PREFIX}CiteEnd"
+CITE_TMP=$(mktemp -d)
+cat > "$CITE_TMP/talk.srt" <<'SRT'
+1
+00:00:01,000 --> 00:00:04,500
+The harbour lights are checked every evening at dusk.
+
+2
+00:01:05,250 --> 00:01:09,000
+Overtime for the harbour crew is approved by the shift lead.
+SRT
+printf 'Overtime for the office team is approved by the manager.\n' > "$CITE_TMP/notes.txt"
+cp "$FIX/policies.pdf" "$CITE_TMP/policies.pdf"
+cat > "$CITE_TMP/rag-metadata.json" <<'META'
+{"talk.srt": {"url": "https://www.youtube.com/watch?v=abc123", "date": "2024-05"},
+ "policies.pdf": {"url": "https://example.org/policies.pdf", "date": "2023-01-15"},
+ "missing.txt": {"date": "2001"}}
+META
+drop_collection "$CITE"; make_collection "$CITE"
+ingest "$CITE" fixed 200 0 "$CITE_TMP/rag-metadata.json" "$CITE_TMP/talk.srt" "$CITE_TMP/policies.pdf" "$CITE_TMP/notes.txt"
+python3 - "$CITE_TMP" <<'PY'
+import json, sys
+job = json.load(open("/tmp/vfy_job.json"))
+print("  job:", job.get("status"), "skipped:", job.get("skipped"))
+ok = (job.get("status") == "completed"
+      and any("missing.txt" in s and "rag-metadata.json" in s for s in job.get("skipped") or [])
+      and not any(s.startswith("rag-metadata.json") for s in job.get("skipped") or []))
+sys.exit(0 if ok else 1)
+PY
+check "an upload with rag-metadata.json and a subtitle file completes, and lists the name it has no file for (#1108)" $?
+api_post "/query" "{\"question\":\"who approves overtime for the harbour crew?\",\"collection\":\"$CITE\",\"top_k\":50,\"include_citations\":true}" > "$CITE_TMP/answer.json"
+python3 - "$CITE_TMP/answer.json" <<'PY'
+import json, re, sys
+body = json.load(open(sys.argv[1]))
+cites = body.get("citations") or []
+by = {}
+for c in cites:
+    by.setdefault(c["source_file"], []).append(c)
+problems = []
+srt, pdf, txt = by.get("talk.srt", []), by.get("policies.pdf", []), by.get("notes.txt", [])
+if not (srt and pdf and txt):
+    problems.append(f"files cited: {sorted(by)}")
+for c in srt:
+    if not (c.get("transcript") is True and c.get("source_date") == "2024-05" and "added_at" not in c
+            and isinstance(c.get("start_seconds"), (int, float)) and c.get("end_seconds", -1) >= c["start_seconds"]
+            and c.get("link") == f"https://www.youtube.com/watch?v=abc123&t={int(c['start_seconds'])}"
+            and "page" not in c):
+        problems.append(f"subtitle citation: {c}")
+starts = sorted(c["start_seconds"] for c in srt if "start_seconds" in c)
+if srt and starts[:1] != [1.0]:
+    problems.append(f"the first cue's start: {starts}")
+# A chunk whose text isn't found in the parsed pages has no page, and links to the file itself.
+if pdf and not any("page" in c for c in pdf):
+    problems.append(f"no PDF citation has a page: {pdf}")
+for c in pdf:
+    link = "https://example.org/policies.pdf" + (f"#page={c['page']}" if "page" in c else "")
+    if not ((isinstance(c.get("page"), int) and c["page"] >= 1 or "page" not in c)
+            and c.get("source_date") == "2023-01-15" and c.get("link") == link
+            and "transcript" not in c and "start_seconds" not in c and "added_at" not in c):
+        problems.append(f"PDF citation: {c}")
+for c in txt:
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", c.get("added_at") or "")
+            and set(c) == {"source_file", "chunk_index", "score", "excerpt", "added_at"}):
+        problems.append(f"text citation: {c}")
+print("  " + ("; ".join(problems) if problems else f"{len(cites)} citations as expected"))
+sys.exit(1 if problems else 0)
+PY
+check "a query's citations carry the date, added date, page, times, transcript label and link the upload gave (#1108)" $?
+drop_collection "$CITE"; rm -rf "$CITE_TMP"
+
 # Reviewer (PR #630): the same through the API and the proxy. The collection is
 # made in Weaviate without a vectorizer, so the 13,000 chunks store in seconds;
 # the upload, the worker and the job record are the real ones.
@@ -54107,7 +58140,8 @@ done
 # varies answer to answer, so a single pair is noise. Compare the median length
 # across trials: one long answer can swing a mean over a few trials. A pair with
 # a failed query is dropped, never counted as a short answer, and more than half
-# of the trials must answer (#567).
+# of the trials must answer (#567). The default is 9 pairs: with 3, the check
+# still flipped when the two medians were close (#1188).
 answer_length() {  # answer_length <curl exit> -> the last answer's length, or "error: <why>"
   python3 - "$1" <<'ENDPY'
 import json, sys
@@ -54132,7 +58166,7 @@ else:
     print("error: no response (curl exit %s, HTTP %s)" % (sys.argv[1], code))
 ENDPY
 }
-trials="${RAG_FORMAT_TRIALS:-3}"
+trials="${RAG_FORMAT_TRIALS:-9}"
 eu_lens=""; en_lens=""; eu_wins=0; answered=0; failures=""
 for trial in $(seq 1 "$trials"); do
   ask flat end_user false;  eu=$(answer_length $?)
@@ -57389,7 +61423,7 @@ def write(src, kind, out):
         elif kind == "badmanifest":
             (root / "manifest.json").write_text("{not json")
         elif kind == "newformat":
-            edit_manifest(root, lambda m: m.update(package_format=m["package_format"] + 1))
+            edit_manifest(root, lambda m: m.update(package_format=99))
         elif kind == "badname":
             edit_manifest(root, lambda m: m["collection"].update(name="1bad-name"))
         elif kind == "countup":
@@ -59340,7 +63374,7 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
   }
 
   // ── import file types (#291) ───────────────────────────────────────────────
-  // The picker offers JSON Lines, plain and gzipped, and the hint names it.
+  // The picker offers JSON Lines, plain and gzipped, and subtitles (#1108), and the hint names them.
   r.section('import file types');
   {
     const s = await session(browser, BASE, 'developer');
@@ -59350,11 +63384,11 @@ const LOGIN_RATE_LIMITED = 'Too many login attempts. Wait a minute and try again
         const input = document.querySelector('#file-input');
         return input ? input.getAttribute('accept') : null;
       });
-      r.check('the file picker accepts .jsonl and .jsonl.gz',
-              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.zip', String(accept));
+      r.check('the file picker accepts .jsonl, .jsonl.gz, .srt and .vtt',
+              accept === '.pdf,.docx,.txt,.md,.csv,.json,.jsonl,.jsonl.gz,.srt,.vtt,.zip', String(accept));
       const hint = await bodyText(s.page);
-      r.check('the drop zone hint names JSONL among the types',
-              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, ZIP · up to 512 MB per upload'),
+      r.check('the drop zone hint names JSONL, SRT and VTT among the types',
+              hint.includes('PDF, DOCX, TXT, MD, CSV, JSON, JSONL, SRT, VTT, ZIP · up to 512 MB per upload'),
               hint.slice(0, 200));
     } finally {
       await s.ctx.close();
@@ -62766,9 +66800,20 @@ REFUSAL = 'not the top level of a git checkout'
 COMMITTED_README = 'Scratch project.\n'
 GIT = ['git', '-c', 'user.name=Package Test', '-c', 'user.email=package-test@example.invalid',
        '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=develop']
-# The scratch repository and both scripts read no system or global (or XDG) git
-# config, so a user's core.hooksPath or attributes can't change the result (#447).
-GIT_ISOLATION = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+
+
+def isolated_git_environment(source, root):
+    """Keep user and system Git config, attributes and ignores out of archive fixtures."""
+    env = dict(source)
+    for key in tuple(env):
+        if key.startswith('GIT_CONFIG_'):
+            env.pop(key)
+    home, xdg = root / 'home', root / 'xdg'
+    home.mkdir(parents=True, exist_ok=True)
+    xdg.mkdir(parents=True, exist_ok=True)
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ATTR_NOSYSTEM='1', HOME=str(home), XDG_CONFIG_HOME=str(xdg))
+    return env
 
 # Answers what package-offline.sh asks of docker, and logs each call.
 STUB_DOCKER = r'''#!/usr/bin/env bash
@@ -62806,19 +66851,22 @@ class PackageArchiveTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
-        self.git_env = dict(os.environ, **GIT_ISOLATION)
-        self.repo = self.tmp / 'project'
+        self._setup_project('project', os.environ)
+
+    def _setup_project(self, project_name, source_env):
+        self.git_env = isolated_git_environment(source_env, self.tmp)
+        self.repo = self.tmp / project_name
         self.repo.mkdir()
-        for name in SCRIPTS + ('.gitignore',):
-            shutil.copy(ROOT / name, self.repo / name)
+        for script_name in SCRIPTS + ('.gitignore',):
+            shutil.copy(ROOT / script_name, self.repo / script_name)
         # package-offline.sh reads the model names the entrypoint pulls (#647), resolved
         # from the compose settings by these two scripts (#671).
-        for name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
-            write(self.repo / 'ollama' / name, (ROOT / 'ollama' / name).read_text())
+        for script_name in ('entrypoint.sh', 'models.sh', 'compose-models.sh'):
+            write(self.repo / 'ollama' / script_name, (ROOT / 'ollama' / script_name).read_text())
         write(self.repo / 'install-offline.sh', '#!/usr/bin/env bash\necho install\n', 0o755)
         # package-offline.sh tags and saves the age image of the backup scripts (#852).
-        for name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
-            write(self.repo / name, (ROOT / name).read_text())
+        for script_name in ('scripts/backup-common.sh', 'scripts/age/Dockerfile'):
+            write(self.repo / script_name, (ROOT / script_name).read_text())
         write(self.repo / 'README.md', COMMITTED_README)
         write(self.repo / 'ingest-inbox' / '.gitkeep', '')
         write(self.repo / 'exports' / '.gitkeep', '')
@@ -62834,9 +66882,9 @@ class PackageArchiveTests(unittest.TestCase):
         with open(self.repo / 'README.md', 'a') as handle:
             handle.write('UNCOMMITTED EDIT\n')
         self.assertEqual(set(self.git('ls-files').split()), self.tracked)
-        bin_dir = self.tmp / 'bin'
+        bin_dir = self.tmp / f'bin-{project_name}'
         write(bin_dir / 'docker', STUB_DOCKER, 0o755)
-        self.log = self.tmp / 'docker.log'
+        self.log = self.tmp / f'{project_name}-docker.log'
         self.env = dict(self.git_env, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
                         STUB_DOCKER_LOG=str(self.log))
 
@@ -62917,11 +66965,28 @@ class PackageArchiveTests(unittest.TestCase):
         marker = hostile / 'hook-ran'
         write(hostile / 'hooks' / 'pre-commit', f'#!/bin/sh\ntouch "{marker}"\nexit 1\n', 0o755)
         write(hostile / 'attributes', 'README.md export-ignore\n')
+        write(hostile / '.config' / 'git' / 'attributes', 'README.md export-ignore\n')
+        write(hostile / 'xdg' / 'git' / 'attributes', 'README.md export-ignore\n')
         write(hostile / 'gitconfig', f'[core]\n\thooksPath = {hostile / "hooks"}\n'
-                                     f'\tattributesFile = {hostile / "attributes"}\n')
-        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(hostile / 'gitconfig')):
-            # A fresh scratch repository, built while the caller's global config is hostile.
-            self.setUp()
+                                     f'\tattributesFile = {hostile / "attributes"}\n'
+                                     f'\texcludesFile = {hostile / "ignore"}\n')
+        write(hostile / 'ignore', 'README.md\n')
+        hostile_env = {
+            'HOME': str(hostile),
+            'XDG_CONFIG_HOME': str(hostile / 'xdg'),
+            'GIT_CONFIG_GLOBAL': str(hostile / 'gitconfig'),
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'core.attributesFile',
+            'GIT_CONFIG_VALUE_0': str(hostile / 'attributes'),
+            'GIT_CONFIG_PARAMETERS': f"'core.hooksPath={hostile / 'hooks'}'",
+        }
+        with mock.patch.dict(os.environ, hostile_env):
+            # Rebuild through the fixture helper while every user config channel is hostile.
+            self._setup_project('isolated-project', os.environ)
+            self.assertEqual(self.git_env['HOME'], str(self.tmp / 'home'))
+            self.assertEqual(self.git_env['XDG_CONFIG_HOME'], str(self.tmp / 'xdg'))
+            self.assertEqual({k for k in self.git_env if k.startswith('GIT_CONFIG_')},
+                             {'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'})
             self.assert_archives_hold_the_tracked_files(self.repo)
         self.assertIn('README.md', self.tracked)
         self.assertFalse(marker.exists(), 'the global pre-commit hook ran')
@@ -63764,9 +67829,17 @@ check "settings embedded implementation copies match runtime" $?
 section "Settings refused before work, backends mocked (#386)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_settings_validation.py)
 check "test_settings_validation.py registered regression checks" $?
+section "Hosted answer model, the API mocked (#1105)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py)
+check "test_anthropic_answer.py registered regression checks" $?
+python3 ./anthropic_config.py "$(cd ../.. && pwd)"
+check "docker-compose.anthropic.yml adds only the api's three settings and the key's secret, with each mode file" $?
 section "Per-collection answer settings, backends mocked (#1106)"
 (cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_answer_config.py)
 check "test_answer_config.py registered regression checks" $?
+section "Exact text for references in a question, backends mocked (#1107)"
+(cd ../.. && docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api "$(docker compose images -q api)" python scripts/tests/test_reference_lookup.py)
+check "test_reference_lookup.py registered regression checks" $?
 section "Damaged answer settings on the running API (#1106)"
 ANSWERS="${PREFIX}Answers"
 # Also release the verify lock: this trap replaces the one lock.sh set.
@@ -63787,6 +67860,17 @@ check_eq "a question is refused, not answered without the rules" \
 check_eq "reading the damaged settings is refused" "$(api_code "$API/answer/config/$ANSWERS")" 409
 check_eq "saving them again repairs them" "$(api_post_code /answer/config "$SAVE")" 201
 check_eq "the repaired settings are read back" "$(api_get "/answer/config/$ANSWERS" | jfield "['rules']")" "Be brief."
+# Exact references (#1107) in the built image, without docker-compose.references.yml:
+# the folder isn't there, so no source can be named or used.
+REF_SAVE="{\"collection\":\"$ANSWERS\",\"rules\":\"Other.\",\"reference_source\":\"absent\"}"
+check_eq "a save naming a reference source that isn't there is refused (#1107)" \
+  "$(api_post /answer/config "$REF_SAVE" | answer_error)" REFERENCE_SOURCE_INVALID
+check_eq "the refused save changed nothing (#1107)" \
+  "$(api_get "/answer/config/$ANSWERS" | jfield "['rules'], d['reference_source']")" "Be brief. None"
+answer_file "import json; d = json.loads(p.read_text()); d['reference_source'] = 'absent'; p.write_text(json.dumps(d))"
+check "the saved settings name a reference source that isn't there" $?
+check_eq "a question is refused, not answered without the source (#1107)" \
+  "$(api_post /query "$ASK" | answer_error)" REFERENCE_SOURCE_INVALID
 drop_collection "$ANSWERS"
 answer_file "assert not p.exists()"
 check "deleting the collection removes its answer settings" $?
@@ -64601,7 +68685,7 @@ class ReindexTests(unittest.TestCase):
         self.assertEqual(self.backend.data['OwnedReindex'],self.original);self.stale.assert_not_called()
     def test_vectorizer_validation_checks_model_endpoint_type_and_named_vectors(self):
         from config import settings
-        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
+        cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES])
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
@@ -64615,11 +68699,19 @@ class ReindexTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
     def test_vectorizer_refuses_extra_module_options_and_changed_property_inputs(self):
         from config import settings
-        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=False,vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
+        props=[SimpleNamespace(name=p.name,data_type=p._to_dict()["dataType"][0],vectorizer='text2vec-ollama',vectorizer_config=SimpleNamespace(skip=p._to_dict()['skip_vectorization'],vectorize_property_name=True),vectorizer_configs=None,nested_properties=None) for p in tuning.wc.COLLECTION_PROPERTIES]
         cfg=SimpleNamespace(vectorizer_config=SimpleNamespace(vectorizer='text2vec-ollama',model={'model':settings.embed_model,'apiEndpoint':f'http://{settings.ollama_host}:{settings.ollama_port}'},vectorize_collection_name=False),vector_config=None,properties=props)
         client=SimpleNamespace(collections=SimpleNamespace(get=lambda name:SimpleNamespace(config=SimpleNamespace(get=lambda:cfg))))
         with patch.object(tuning.wc,'get_client',return_value=client):
             validate_vectorizer('Owned')
+            # A collection from before the citation properties reindexes; one
+            # without a standard property, or with a repeated one, doesn't (#1108).
+            for kept,accepted in [(props[:8],True),(props[:10],True),(props[1:],False),(props+props[-1:],False)]:
+                cfg.properties=kept
+                if accepted:validate_vectorizer('Owned')
+                else:
+                    with self.assertRaises(ValueError):validate_vectorizer('Owned')
+            cfg.properties=props
             cfg.vectorizer_config.model['source_properties']=['content']
             with self.assertRaises(ValueError):validate_vectorizer('Owned')
             cfg.vectorizer_config.model.pop('source_properties')
@@ -64922,7 +69014,7 @@ print('PASS independent API lifespan restores recovery, exact records and histor
 async def additional_vectorizer_and_import_checks(api,client,name,temp,created,jobs,check):
     custom=name+'Custom'
     def create_custom():
-        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content')) for p in wc.COLLECTION_PROPERTIES]
+        properties=[wc.Property(name=p.name,data_type=p.dataType,skip_vectorization=(p.name=='content' or p._to_dict()['skip_vectorization'])) for p in wc.COLLECTION_PROPERTIES]
         client.collections.create(name=custom,vectorizer_config=wc.Configure.Vectorizer.text2vec_ollama(api_endpoint='http://127.0.0.1:1',model=settings.embed_model,vectorize_collection_name=False),properties=properties)
         created.append(custom)
         client.collections.get(custom).data.insert(properties={'content':'Owned custom vectorizer input'},vector=[.125]*768)
@@ -65311,6 +69403,31 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with writes.guard('Owned'):raise RuntimeError('Owned failure')
         self.assertNotIn('Owned',writes._registry)
+
+    def test_bounded_guard_times_out_without_releasing_holder_and_is_reentrant(self):
+        held=threading.Event();release=threading.Event();entered=threading.Event()
+        def holder():
+            with writes.guard('Owned'):
+                held.set()
+                if not release.wait(5):raise TimeoutError('Owned holder release')
+        def blocking():
+            with writes.guard('owned'):entered.set()
+        def bounded(timeout):
+            with writes.guard('owned',timeout=timeout):return True
+        with ThreadPoolExecutor() as pool:
+            owner=pool.submit(holder);self.assertTrue(held.wait(2))
+            with self.assertRaises(writes.CollectionBusyError):pool.submit(bounded,.02).result(timeout=2)
+            self.assertTrue(issubclass(writes.CollectionBusyError,TimeoutError))
+            self.assertEqual(writes._registry['Owned'][1],1)
+            waiter=pool.submit(blocking);self.assertFalse(entered.wait(.05))
+            late=pool.submit(bounded,2);self.assertFalse(late.done())
+            release.set();owner.result(timeout=2);waiter.result(timeout=2);self.assertTrue(late.result(timeout=2))
+            self.assertTrue(entered.is_set())
+        with writes.guard('Owned'):
+            with writes.guard('owned',timeout=0):self.assertEqual(writes._registry['Owned'][1],2)
+        self.assertTrue(bounded(0))
+        self.assertNotIn('Owned',writes._registry)
+
     def test_backend_case_aliases_share_the_same_guard(self):
         entered=threading.Event()
         def worker():
@@ -67965,6 +72082,7 @@ import tarfile
 import tempfile
 import time
 import os
+import urllib.error
 import urllib.request
 import uuid
 
@@ -67978,8 +72096,14 @@ def run(api, collection, package):
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(api.rstrip('/') + path, data=data,
                                      headers={'Content-Type': 'application/json', **auth_headers.headers()})
-        with urllib.request.urlopen(req, timeout=60) as response:
-            return json.load(response)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            # The refusal says which request and why (#1161); it is not sent again.
+            print(f"{req.get_method()} {path}: HTTP {exc.code}: {exc.read().decode(errors='replace')}",
+                  file=sys.stderr)
+            raise
 
     def collections():
         return sorted((c['name'], c['object_count'])
@@ -68413,6 +72537,15 @@ async function runHealthPageTests(browser, base, reporter) {
       assert.equal(await cards(page), 'Weaviate=green, Answer=green, Build=green, Embed=green');
       const t = await text(page);
       assert.ok(t.includes('44ms') && t.includes('22ms'), t.slice(0, 300));
+    }],
+    ['a hosted answer model (#1105) is named, and shown as not checked', async page => {
+      const body = healthBody('ok', { status: 'ok', model: 'phi3.5' });
+      body.services.ollama.llm = { status: 'ok', latency_ms: null, model: 'claude-opus-5-5', provider: 'anthropic' };
+      await load(page, 1, { status: 200, body }, { body: metricsBody(1) });
+      assert.deepEqual(await labels(page), ['Weaviate', 'Answer LLM (claude-opus-5-5)', 'Build LLM (phi3.5)', 'Embed (nomic-embed-text)']);
+      const t = await text(page);
+      assert.ok(t.includes('Hosted (Anthropic API), not checked'), t.slice(0, 300));
+      assert.ok(!t.includes('nullms') && t.includes('44ms'), t.slice(0, 300));
     }],
     ['a missing build model (503) shows only the build card red', async page => {
       await load(page, 1, { status: 503, body: healthBody('ok', { status: 'error', model: 'qwen2.5:0.5b' }) }, { body: metricsBody(1) });
@@ -70785,6 +74918,36 @@ function qaCases() {
       const panel = await s.page.evaluate(() => [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources')?.parentElement.innerText.replace(/\s+/g, ' '));
       for (const want of ['alpha.txt', `chunk 2 ${DOT} score 0.123`, 'First excerpt.', 'beta.txt', `chunk 0 ${DOT} score n/a`, 'Second excerpt.']) assert.ok(panel.includes(want), `${want} in ${panel}`);
     } },
+    // #1108: a citation's date (or "added on"), page or times, transcript label and link.
+    { name: 'The Sources panel shows a citation\'s date or added date, page or times, transcript label and link, and nothing more for a plain one', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: [
+      { source_file: 'talk.vtt', chunk_index: 1, score: 0.5, excerpt: 'Talk excerpt.', start_seconds: 3725.9, end_seconds: 3790, link: 'https://youtu.be/x?t=3725', transcript: true },
+      { source_file: 'report.pdf', chunk_index: 0, score: 0.4, excerpt: 'Report excerpt.', source_date: '2020-05', page: 7, link: 'https://example.org/report.pdf#page=7' },
+      { source_file: 'notes.txt', chunk_index: 3, score: 0.3, excerpt: 'Notes excerpt.', added_at: '2026-12-17T10:00:00Z' },
+      { source_file: 'plain.txt', chunk_index: 4, score: 0.2, excerpt: 'Plain excerpt.' },
+    ] })) }), async run(s) {
+      await waitSelected(s.page, 0);
+      await s.page.click('input[type=checkbox]');
+      await askQuestion(s.page);
+      await waitText(s.page, 'Sources');
+      const cards = await s.page.evaluate(() => {
+        const panel = [...document.querySelectorAll('h3')].find(h => h.textContent.trim() === 'Sources').parentElement;
+        return [...panel.querySelectorAll('div.rounded')].map(card => ({
+          lines: [...card.querySelectorAll('p')].map(p => p.textContent.trim()),
+          link: card.querySelector('a') && { href: card.querySelector('a').getAttribute('href'), text: card.querySelector('a').textContent,
+            target: card.querySelector('a').getAttribute('target'), rel: card.querySelector('a').getAttribute('rel') },
+        }));
+      });
+      const added = await s.page.evaluate(() => new Date('2026-12-17T10:00:00Z').toLocaleDateString());
+      assert.equal(cards.length, 4, JSON.stringify(cards));
+      assert.deepEqual(cards[0].lines, [`transcript ${DOT} 1:02:05\u20131:03:10`, 'Talk excerpt.']);
+      assert.deepEqual(cards[0].link, { href: 'https://youtu.be/x?t=3725', text: 'talk.vtt', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[1].lines, [`2020-05 ${DOT} page 7`, 'Report excerpt.']);
+      assert.deepEqual(cards[1].link, { href: 'https://example.org/report.pdf#page=7', text: 'report.pdf', target: '_blank', rel: 'noopener noreferrer' });
+      assert.deepEqual(cards[2].lines, [`added on ${added}`, 'Notes excerpt.']);
+      assert.equal(cards[2].link, null);
+      assert.deepEqual(cards[3].lines, ['Plain excerpt.']);
+      assert.equal(cards[3].link, null);
+    } },
     { name: 'Unchecking the citations box hides the panel of the answer on screen and checking it brings it back without a new query', open: qaOpen('engineer', { 'POST /api/query': json(200, queryReply({ citations: CITATIONS })) }), async run(s) {
       await waitSelected(s.page, 0);
       await s.page.click('input[type=checkbox]');
@@ -71794,7 +75957,7 @@ if (require.main === module) (async () => {
 // answered by the check (see stub.js), and each query's answer is held until the
 // case releases it, so a response can arrive after the collection changed or
 // after a newer query. The page also says when the account can use no collection
-// (#1128). Non-ASCII UI text is written as \u escapes.
+// (#1128), and loads no image from an answer (#1158). Non-ASCII UI text is written as \u escapes.
 const assert = require('node:assert/strict');
 const S = require('./stub');
 const { json, apiError, hold, callsTo, waitFor, waitText, press, fill, buttonState } = S;
@@ -72008,6 +76171,29 @@ function qaCases() {
     const kept = await s.page.evaluate(() => [document.querySelector('textarea').value, document.querySelector('input[type=checkbox]').checked]);
     assert.deepEqual(kept, ['Question on A?', true], 'the question or the citations toggle was reset by the switch to B');
   });
+  // T12: the exact text for references is never read as Markdown or HTML, the model's part is (#1107).
+  add('The exact text for references is shown as written, and the latency only when a model answered', async (s, held) => {
+    const exact = 'Rivers 4:8 (Invented edition):\n# The *first* line\n  <b>and</b> the [second](http://x.invalid) _line_';
+    const exactShown = () => s.page.evaluate(() => {
+      const block = document.querySelector('[data-testid=reference-text]');
+      return block && { text: block.innerText, elements: block.children.length };
+    });
+    await ready(s.page);
+    await s.page.click('input[type=checkbox]');
+    await ask(s.page, 'What does Rivers 4:8 say?');
+    await untilQueries(s, 1);
+    await release(s, held[0], json(200, reply(exact + '\n\nAnswer from the documents:\n\nIt is *about* water.', { reference_text: exact })), 'What does Rivers 4:8 say?');
+    assert.deepEqual(await exactShown(), { text: exact, elements: 0 }, 'the exact text was changed');
+    let got = await shown(s.page);
+    assert.deepEqual([got.answer.replace(/\s+/g, ' '), got.latency, got.sources], ['Answer from the documents: It is about water.', true, true]);
+    const missing = '"Rivers 9:9" was not found in Invented edition.';
+    await ask(s.page, 'What does Rivers 9:9 say?');
+    await untilQueries(s, 2);
+    await release(s, held[1], json(200, reply(missing, { reference_text: missing, citations: [], retrieval_latency_ms: 0, llm_latency_ms: 0, chunks_retrieved: 0 })), 'What does Rivers 9:9 say?');
+    assert.deepEqual(await exactShown(), { text: missing, elements: 0 });
+    got = await shown(s.page);
+    assert.deepEqual([got.answer, got.latency, got.sources], [null, false, false], 'a reply no model wrote shows a latency, Sources or Markdown part');
+  });
   return cases;
 }
 
@@ -72050,10 +76236,38 @@ function noCollectionsCases() {
   return cases;
 }
 
+// An answer loads no image: the address of one could carry the question to
+// another site (#1158).
+function imageCases() {
+  const held = [];
+  const question = 'What is the secret plan?';
+  return [{
+    name: "An image in an answer isn't loaded: its description is shown, with the rest of the answer",
+    open: qaOpen(held),
+    run: async s => {
+      const asked = [];
+      s.page.on('request', r => asked.push(r.url()));
+      await ready(s.page);
+      await ask(s.page, question);
+      await untilQueries(s, 1);
+      const image = `![the plan](https://images.invalid/p.png?q=${encodeURIComponent(question)})`;
+      await release(s, held[0], json(200, reply(`Text **before**.\n\n${image}\n\n![](https://images.invalid/none.png)\n\nText after.`)), question);
+      const got = await s.page.evaluate(() => ({
+        images: document.querySelectorAll('.prose img').length,
+        bold: document.querySelector('.prose strong')?.textContent,
+        text: document.querySelector('.prose').innerText.split(/\n+/).map(t => t.trim()).filter(Boolean),
+      }));
+      assert.deepEqual(asked.filter(url => url.includes('images.invalid')), [], 'the browser asked another site for an image');
+      assert.deepEqual(got, { images: 0, bold: 'before', text: ['Text before.', 'the plan', 'Text after.'] });
+    },
+  }];
+}
+
 async function runQaPageTests(browser, baseUrl, reporter) {
   S.BASE = baseUrl;
   await S.runCases(browser, baseUrl, reporter, 'Q&A answers belong to their query and collection (#511)', qaCases());
   await S.runCases(browser, baseUrl, reporter, 'Q&A page with no collections (#1128)', noCollectionsCases());
+  await S.runCases(browser, baseUrl, reporter, 'Images in a Q&A answer (#1158)', imageCases());
 }
 
 module.exports = { runQaPageTests };
@@ -72478,7 +76692,7 @@ class Config:
     endpoint: str = field(default="", repr=False)
     headers: dict = field(default_factory=dict, repr=False)
     service: str = "rag-api"
-    version: str = "1.4.1"
+    version: str = "1.5.0"
     environment: str = "development"
     traces: bool = True
     logs: bool = True
@@ -72579,7 +76793,7 @@ class Config:
         if batch > queue:
             raise TelemetryConfigError("RAG_OTEL_BATCH_SIZE exceeds RAG_OTEL_QUEUE_SIZE")
         return cls(True, endpoint.rstrip("/"), headers,
-                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.4.1"),
+                   identifier("SERVICE_NAME", "rag-api"), identifier("SERVICE_VERSION", "1.5.0"),
                    identifier("ENVIRONMENT", "development"),
                    boolean("TRACES", True), boolean("LOGS", True), boolean("METRICS", True),
                    number("SAMPLE_RATIO", 1, 0, 1, False), queue, batch,
@@ -72597,7 +76811,7 @@ ENUMS = {
 SPAN_NAMES = frozenset("rag." + v for v in ENUMS["rag.operation"])
 
 # Explicit code-owned vocabulary. Raw URL/path values never enter this schema.
-ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
+ROUTES = frozenset(('DELETE /collections/{name}', 'DELETE /prepare/documents/{document_id}', 'DELETE /prepare/documents/{document_id}/prepared', 'GET /anonymous-qa/settings', 'GET /answer/config/{collection}', 'GET /audit', 'GET /audit.csv', 'GET /auth/groups', 'GET /auth/me', 'GET /auth/mfa', 'GET /auth/service-principals', 'GET /auth/status', 'GET /auth/users', 'GET /collections', 'GET /collections/{name}/access', 'GET /export/job/{job_id}', 'GET /export/jobs', 'GET /goldstandard/diagnostics', 'GET /goldstandard/download/{filename}', 'GET /goldstandard/session/{session_id}', 'GET /goldstandard/sessions', 'GET /health', 'GET /health/details', 'GET /help/transfer', 'GET /import/job/{job_id}', 'GET /import/jobs', 'GET /ingest/config/{collection}', 'GET /ingest/job/{job_id}', 'GET /ingest/jobs', 'GET /metrics/latency', 'GET /packages', 'GET /packages/{filename}', 'GET /prepare/documents', 'GET /prepare/documents/{document_id}', 'GET /prepare/documents/{document_id}/prepared', 'GET /prepare/documents/{document_id}/raw', 'GET /prepare/job/{job_id}', 'GET /prepare/jobs', 'GET /retrieval/config/{collection}', 'GET /tune/job/{job_id}', 'GET /tune/{collection}', 'PATCH /goldstandard/session/{session_id}/pair/{pair_id}', 'POST /anonymous-qa/query', 'POST /answer/config', 'POST /auth/groups', 'POST /auth/groups/{name}/delete', 'POST /auth/groups/{name}/rename', 'POST /auth/login', 'POST /auth/login/mfa', 'POST /auth/logout', 'POST /auth/mfa/disable', 'POST /auth/mfa/enroll', 'POST /auth/mfa/enroll/confirm', 'POST /auth/mfa/policy', 'POST /auth/mfa/recovery-codes', 'POST /auth/password', 'POST /auth/service-principals', 'POST /auth/service-principals/{name}/disable', 'POST /auth/service-principals/{name}/enable', 'POST /auth/service-principals/{name}/keys', 'POST /auth/service-principals/{name}/keys/{key_id}/revoke', 'POST /auth/service-principals/{name}/role', 'POST /auth/users', 'POST /auth/users/{username}/disable', 'POST /auth/users/{username}/enable', 'POST /auth/users/{username}/reset-mfa', 'POST /auth/users/{username}/reset-password', 'POST /auth/users/{username}/role', 'POST /collections', 'POST /export', 'POST /goldstandard/generate', 'POST /goldstandard/regenerate', 'POST /goldstandard/save', 'POST /import', 'POST /ingest/config', 'POST /ingest/upload', 'POST /prepare/import', 'POST /prepare/job/{job_id}/cancel', 'POST /prepare/jobs', 'POST /prepare/upload', 'POST /query', 'POST /retrieval/config', 'POST /tune/rechunk', 'POST /tune/reembed', 'POST /tune/reindex', 'PUT /anonymous-qa/settings', 'PUT /auth/groups/{name}/members', 'PUT /collections/{name}/access'))
 ENUMS.update({"http.route": ROUTES | {"unmatched"},
               "rag.tuning_operation": frozenset(("rechunk", "reembed", "reindex")),
               "http.status_class": frozenset(("1xx", "2xx", "3xx", "4xx", "5xx"))})
@@ -72605,14 +76819,14 @@ SPAN_NAMES |= ROUTES | frozenset(("rag.request", "rag.reformulate", "rag.retriev
     "rag.parse", "rag.chunk", "rag.store", "rag.retain", "rag.package", "rag.validate",
     "rag.rebuild", "rag.pair", "rag.regenerate", "rag.failure_report",
     "ollama.chat", "ollama.embed", "ollama.models", "ollama.health",
-    "ollama.version", "ollama.ps",
+    "ollama.version", "ollama.ps", "anthropic.chat",
     "weaviate.connect", "weaviate.health", "weaviate.create", "weaviate.delete",
     "weaviate.exists", "weaviate.list", "weaviate.meta", "weaviate.config",
     "weaviate.aggregate", "weaviate.query", "weaviate.iterate", "weaviate.batch"))
 
 # Separate finite metric schemas: correlation never enters SDK aggregation.
 JOB_NAMES = frozenset("rag." + v for v in ("ingest", "export", "import", "tuning", "evaluation"))
-DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("ollama.", "weaviate.")))
+DEPENDENCIES = frozenset(n for n in SPAN_NAMES if n.startswith(("anthropic.", "ollama.", "weaviate.")))
 ENUMS.update({"http.method": frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", "unknown")),
               "rag.dependency": DEPENDENCIES})
 ENUMS["http.status_class"] |= {"unknown"}
@@ -73595,7 +77809,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api'))
+def _api_dir():
+    return os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2] / 'api')
+
+sys.path.insert(0, _api_dir())
 from services.telemetry import Config, Runtime, TelemetryConfigError, bootstrap, sanitize_wire, _session, safe_attributes
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
@@ -73673,6 +77890,11 @@ def no_file_reads():
         yield
 
 class TelemetryTests(unittest.TestCase):
+    def test_empty_api_dir_uses_repository_api_directory(self):
+        expected = str(Path(__file__).resolve().parents[2] / 'api')
+        with patch.dict(os.environ, {'RAG_TEST_API_DIR': ''}):
+            self.assertEqual(_api_dir(), expected)
+
     def test_disabled_never_constructs_transport_or_reads_secrets(self):
         with patch('services.telemetry._session', side_effect=AssertionError), no_file_reads():
             runtime = bootstrap({'RAG_OTEL_HEADERS_FILE': SECRET, 'RAG_OTEL_ENDPOINT': SECRET})
@@ -73889,7 +78111,7 @@ class TelemetryTests(unittest.TestCase):
                 self.assertNotIn(SECRET.encode(), body)
             traces = ExportTraceServiceRequest.FromString(by_path['/v1/traces'])
             resource = {a.key: a.value.string_value for a in traces.resource_spans[0].resource.attributes}
-            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.4.1', 'deployment.environment.name':'development'})
+            self.assertEqual(resource, {'service.name':'rag-api', 'service.version':'1.5.0', 'deployment.environment.name':'development'})
             span = traces.resource_spans[0].scope_spans[0].spans[0]
             self.assertEqual(span.name, 'rag.operation')
             self.assertFalse(span.events);self.assertFalse(span.links);self.assertFalse(span.status.message)
@@ -73979,7 +78201,7 @@ class TelemetryTests(unittest.TestCase):
                 processor = runtime._providers[0]._multi_log_record_processor._log_record_processors[0]._batch_processor
                 self.assertEqual(len(processor._queue), 2)
                 for queued in processor._queue:
-                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.4.1', 'deployment.environment.name':'development'})
+                    self.assertEqual(dict(queued.resource.attributes), {'service.name':'rag-api', 'service.version':'1.5.0', 'deployment.environment.name':'development'})
                     self.assertFalse(queued.resource.schema_url)
                     self.assertEqual(queued.instrumentation_scope.name, 'rag.telemetry')
                     self.assertFalse(queued.instrumentation_scope.version)
@@ -74337,7 +78559,7 @@ class TelemetryTests(unittest.TestCase):
         from contextlib import asynccontextmanager
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
-        api=Path(os.environ.get('RAG_TEST_API_DIR') or str(Path(__file__).resolve().parents[2]/'api'))
+        api=Path(_api_dir())
         tree=ast.parse((api/'main.py').read_text())
         function=next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name=='lifespan')
         namespace={'asynccontextmanager':asynccontextmanager,'FastAPI':object}
@@ -78234,7 +82456,7 @@ services:
     environment:
       RAG_OTEL_ENABLED: "${RAG_VERIFY_OTEL_ENABLED:-true}"
       RAG_OTEL_PROTOCOL: http/protobuf
-      RAG_OTEL_SERVICE_VERSION: "1.4.1"
+      RAG_OTEL_SERVICE_VERSION: "1.5.0"
       RAG_OTEL_QUEUE_SIZE: "256"
       RAG_OTEL_BATCH_SIZE: "64"
       RAG_OTEL_ENDPOINT: http://otel-collector:4318
@@ -80821,3 +85043,717 @@ fi
 summary
 ```
 
+
+### scripts/tests/test_anthropic_answer.py
+
+```python
+"""The optional hosted answer model (#1105): its settings, the request sent to
+the Anthropic API, every failure, where the key must not appear, a collection's
+answer settings with each provider, the health and model checks, and the overlay.
+
+The Anthropic API is mocked at the HTTP transport, under the real SDK: no
+network, no key. Runs with the API's dependencies: in the built API image with
+no network, as `07_settings.sh` does,
+
+    docker run --rm --network none -v "$PWD:/repo:ro" -w /repo -e RAG_TEST_API_DIR=/repo/api \\
+      "$(docker compose images -q api)" python scripts/tests/test_anthropic_answer.py
+
+or on the host with them installed.
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().parents[2] / "api")
+sys.path.insert(0, API_DIR)
+ROOT = Path(API_DIR).parent
+
+import httpx
+import httpx2
+from pydantic import SecretStr, ValidationError
+
+import test_answer_config as rules  # the script's own directory: collections with answer settings (#1106)
+import config
+from config import settings
+from models.schemas import QueryRequest
+from routers import query
+from services import anthropic_client, importer, ollama_client, rag_pipeline, telemetry
+from services.anthropic_client import AnswerModelError
+
+KEY = "made-up-key-0123456789"
+QUESTION = "What does the zebra clause say?"
+PASSAGE = "The zebra clause says seven days."
+NAMES = ("ANSWER_LLM_PROVIDER", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_FILE")
+
+
+def load(**env):
+    """config.Settings() with only these four settings set."""
+    with patch.dict(os.environ, env):
+        for name in NAMES:
+            if name not in env:
+                os.environ.pop(name, None)
+        return config.Settings(_env_file=None)
+
+
+def message(*content, stop="end_turn"):
+    content = content or ({"type": "thinking", "thinking": "private thoughts", "signature": "s"},
+                          {"type": "text", "text": "Seven "}, {"type": "text", "text": "days."})
+    return {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": list(content), "stop_reason": stop, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def reply(status=200, body=None, **headers):
+    return lambda request: httpx2.Response(
+        status, json=message() if body is None else body,
+        headers={"request-id": "req_test1", **{k.replace("_", "-"): v for k, v in headers.items()}})
+
+
+def error(status, **headers):
+    """An error whose body repeats the question, as a real one may."""
+    return reply(status, {"type": "error", "error": {"type": "x", "message": f"bad: {QUESTION}"}}, **headers)
+
+
+@contextmanager
+def hosted(handler=None, key=KEY, model="claude-opus-5-5"):
+    """The hosted mode, with the requests that reach `handler` collected. The
+    SDK's waits between retries are recorded, not waited."""
+    requests, waits = [], []
+    handler = handler or reply()
+
+    async def transport(request):
+        requests.append(request)
+        result = handler(request)
+        return await result if asyncio.iscoroutine(result) else result
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    def client(sdk):
+        return sdk.DefaultAsyncHttpxClient(follow_redirects=False,
+                                           transport=httpx2.MockTransport(transport))
+
+    with patch.object(settings, "answer_llm_provider", "anthropic"), \
+            patch.object(settings, "anthropic_model", model), \
+            patch.object(settings, "anthropic_api_key", SecretStr(key)), \
+            patch.object(anthropic_client, "_http_client", client), \
+            patch("anyio.sleep", no_wait):
+        yield SimpleNamespace(requests=requests, waits=waits)
+
+
+@contextmanager
+def all_logs():
+    """Everything logged at DEBUG by any logger, as text."""
+    out, root = io.StringIO(), logging.getLogger()
+    handler, level = logging.StreamHandler(out), root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield out
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+
+
+def ask(system="System text", user=QUESTION):
+    return asyncio.run(anthropic_client.chat(system, user))
+
+
+# ── Start-up ─────────────────────────────────────────────────────────────────
+
+class StartupTests(unittest.TestCase):
+    SCRIPT = """
+import asyncio, logging, sys
+from unittest.mock import AsyncMock, patch
+logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+sys.path.insert(0, sys.argv[1])
+from main import app, lifespan
+from services import importer, packager, weaviate_client as wc
+async def run():
+    with patch.object(wc, 'sweep_staging', new=AsyncMock(return_value=[])), \\
+         patch.object(importer, 'sweep_interrupted_imports', return_value=[]), \\
+         patch.object(importer, 'sweep_stale_workdirs', return_value=[]), \\
+         patch.object(packager, 'sweep_build_leftovers', return_value=[]), \\
+         patch.object(wc, 'close_client'):
+        async with lifespan(app):
+            print('SERVING')
+asyncio.run(run())
+"""
+
+    def start(self, **extra):
+        """What the API logs while it starts, in a process of its own."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if k not in NAMES}
+            env.update(UPLOAD_DIR=folder, EXPORTS_DIR=f"{folder}/exports", SOURCES_DIR=f"{folder}/sources",
+                       AUDIT_DIR=f"{folder}/audit", PREPARATION_DIR=f"{folder}/preparation",
+                       OLLAMA_MODELS_DIR=f"{folder}/ollama-models", AUTH_DIR=f"{folder}/auth", **extra)
+            result = subprocess.run([sys.executable, "-c", self.SCRIPT, API_DIR], capture_output=True,
+                                    text=True, timeout=120, cwd=API_DIR, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SERVING", result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    def test_the_hosted_mode_warns_that_questions_leave_the_host(self):
+        logged = self.start(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY)
+        self.assertEqual(logged.count("Questions are answered by the Anthropic API (claude-opus-5-5)"), 1, logged)
+        self.assertIn("leave this host", logged)
+        self.assertIn("(with their source file names, in the engineer format)", logged)  # #1167
+        self.assertNotIn(KEY, logged)
+
+    def test_the_local_mode_says_nothing_about_it(self):
+        self.assertNotIn("Anthropic", self.start())
+
+
+# ── Settings ─────────────────────────────────────────────────────────────────
+
+class SettingsTests(unittest.TestCase):
+    def refused(self, **env):
+        with self.assertRaises(ValidationError) as caught:
+            load(**env)
+        lines = config.refusal_lines(caught.exception)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("Settings refused: "), lines)
+        for text in (lines[0], str(caught.exception)):
+            self.assertNotIn("made-up-key", text)
+        return lines[0]
+
+    def test_the_default_is_the_local_model(self):
+        for env in ({}, {"ANSWER_LLM_PROVIDER": ""}, {"ANSWER_LLM_PROVIDER": "ollama"}):
+            with self.subTest(env=env):
+                self.assertFalse(load(**env).hosted_answers)
+
+    def test_with_ollama_the_other_three_cannot_stop_the_api(self):
+        found = load(ANTHROPIC_MODEL="not a model!", ANTHROPIC_API_KEY="made-up-key x",
+                     ANTHROPIC_API_KEY_FILE="/nonexistent/key")
+        self.assertFalse(found.hosted_answers)
+
+    def test_key_from_the_variable(self):
+        found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=f" {KEY}\n", ANTHROPIC_API_KEY_FILE="",
+                     ANTHROPIC_MODEL="")
+        self.assertTrue(found.hosted_answers)
+        self.assertEqual(found.anthropic_model, "claude-opus-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found) + str(found) + found.model_dump_json())
+
+    def test_key_from_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            path.write_text(KEY + "\n")
+            found = load(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path),
+                         ANTHROPIC_MODEL="claude-haiku-5-5")
+        self.assertEqual(found.anthropic_model, "claude-haiku-5-5")
+        self.assertEqual(found.anthropic_api_key.get_secret_value(), KEY)
+        self.assertNotIn(KEY, repr(found))
+
+    def test_unknown_provider(self):
+        for value in ("Anthropic", "claude", "openai", " ollama"):
+            with self.subTest(value=value):
+                self.assertEqual(self.refused(ANSWER_LLM_PROVIDER=value),
+                                 "Settings refused: ANSWER_LLM_PROVIDER must be exactly ollama or anthropic")
+
+    def test_exactly_one_key_setting(self):
+        self.assertIn("neither is set", self.refused(ANSWER_LLM_PROVIDER="anthropic"))
+        self.assertIn("both are set", self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY,
+                                                   ANTHROPIC_API_KEY_FILE="/nonexistent/key"))
+
+    def test_malformed_keys(self):
+        for value in ("made-up-key with-space", "made-up-key\nsecond", "made-up-key-\u00e9", "made-up-key" * 100):
+            with self.subTest(value=value[:30]):
+                self.assertIn("ANTHROPIC_API_KEY doesn't hold a key",
+                              self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=value))
+        self.assertIn("ANTHROPIC_API_KEY holds no key",
+                      self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="  "))
+
+    def test_bad_key_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "key"
+            cases = ((b"", "holds no key"), (b"\n \n", "holds no key"), (b"made-up-key\nmade-up-key", "doesn't hold"),
+                     (b"made-up-key\xff", "doesn't hold"), (b"made-up-key" * 5000, "doesn't hold"))
+            for content, problem in cases:
+                with self.subTest(content=content[:20]):
+                    path.write_bytes(content)
+                    line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=str(path))
+                    self.assertIn(f"ANTHROPIC_API_KEY_FILE {problem}", line)
+            for missing, kind in ((str(path) + "2", "FileNotFoundError"), (folder, "IsADirectoryError")):
+                line = self.refused(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY_FILE=missing)
+                self.assertTrue(line.endswith(f"ANTHROPIC_API_KEY_FILE can't be read ({kind})"), line)
+
+    def test_bad_model_ids(self):
+        for value in ("claude opus", "claude/opus", "x" * 101, "claude\n"):
+            with self.subTest(value=value[:20]):
+                self.assertIn("ANTHROPIC_MODEL must be", self.refused(
+                    ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=KEY, ANTHROPIC_MODEL=value))
+
+    def test_the_api_stops_with_one_line(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        env.update(ANSWER_LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY="made-up-key second")
+        run = subprocess.run([sys.executable, "-c", "import config"], cwd=API_DIR, env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+        self.assertNotIn("made-up-key", run.stdout + run.stderr)
+
+
+# ── The request ──────────────────────────────────────────────────────────────
+
+class RequestTests(unittest.TestCase):
+    def test_what_is_sent_and_returned(self):
+        with hosted(model="claude-sonnet-5-5") as calls:
+            self.assertEqual(ask(), "Seven days.")        # the text blocks, without the thinking
+        (request,) = calls.requests
+        self.assertEqual((request.method, str(request.url)), ("POST", "https://api.anthropic.com/v1/messages"))
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")     # how this SDK sends the key
+        self.assertNotIn(KEY, str(request.url) + request.content.decode())
+        self.assertNotIn("traceparent", request.headers)
+        # The whole body: no temperature, no streaming, no metadata about the caller.
+        self.assertEqual(json.loads(request.content), {
+            "model": "claude-sonnet-5-5", "max_tokens": 16000, "system": "System text",
+            "messages": [{"role": "user", "content": QUESTION}]})
+
+    def test_the_environment_cannot_redirect_it(self):
+        with hosted() as plain:
+            ask()
+        planted = "authorization: Bearer other\nanthropic-version: 1999-01-01\nx-planted: yes"
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://elsewhere.test", "ANTHROPIC_API_KEY": "other",
+                                     "ANTHROPIC_AUTH_TOKEN": "other", "ANTHROPIC_CUSTOM_HEADERS": planted}), \
+                hosted() as calls:
+            ask()
+        (request,) = calls.requests
+        self.assertEqual(request.url.host, "api.anthropic.com")
+        self.assertEqual(request.headers["authorization"], f"Bearer {KEY}")
+        self.assertEqual(request.headers["anthropic-version"], plain.requests[0].headers["anthropic-version"])
+        self.assertNotIn("x-planted", request.headers)
+
+    def test_a_redirect_is_not_followed(self):
+        with hosted(reply(307, {}, location="http://elsewhere.test/")) as calls:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        self.assertEqual(caught.exception.reason, "request_refused")
+        self.assertEqual({r.url.host for r in calls.requests}, {"api.anthropic.com"})
+
+    def test_the_real_client_does_not_follow_redirects(self):
+        self.assertFalse(anthropic_client._http_client(anthropic_client._sdk()).follow_redirects)
+
+    def test_with_ollama_the_sdk_is_not_imported(self):
+        env = {k: v for k, v in os.environ.items() if k not in NAMES}
+        code = "import sys; import routers.query; sys.exit('anthropic' in sys.modules)"
+        run = subprocess.run([sys.executable, "-c", code], cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-500:])
+
+
+# ── Failures ─────────────────────────────────────────────────────────────────
+
+class FailureTests(unittest.TestCase):
+    def fails(self, handler, reason, requests=1):
+        with hosted(handler) as calls, all_logs() as logs:
+            with self.assertRaises(AnswerModelError) as caught:
+                ask()
+        exc = caught.exception
+        self.assertEqual((exc.reason, str(exc)), (reason, reason))
+        self.assertEqual(len(calls.requests), requests)
+        ours = [line for line in logs.getvalue().splitlines() if "gave no answer" in line]
+        self.assertEqual(len(ours), 1, logs.getvalue())
+        for text in (KEY, QUESTION, "zebra", "private thoughts"):
+            self.assertNotIn(text, logs.getvalue())
+        # Nothing of the SDK's exception, whose text holds the response body.
+        self.assertIsNone(exc.__context__)
+        self.assertEqual(str(exc.__cause__ or ""), "")
+        return exc, ours[0]
+
+    def test_by_status(self):
+        cases = {400: "request_refused", 401: "key_refused", 402: "billing", 403: "key_refused",
+                 404: "model_not_found", 413: "request_refused", 418: "request_refused", 422: "request_refused"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                _, line = self.fails(error(status), reason)
+                self.assertIn(f"HTTP status {status}, request ID req_test1", line)
+
+    def test_retried_statuses(self):
+        cases = {408: "unavailable", 409: "unavailable", 429: "rate_limited", 500: "unavailable",
+                 503: "unavailable", 529: "unavailable"}
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                self.fails(error(status), reason, requests=3)
+
+    def test_a_retry_can_answer(self):
+        replies = [error(529), error(429, retry_after="7"), reply()]
+        with hosted(lambda request: replies.pop(0)(request)) as calls:
+            self.assertEqual(ask(), "Seven days.")
+        self.assertEqual(len(calls.waits), 2)
+        self.assertEqual(calls.waits[1], 7)
+
+    def test_connection_and_timeout(self):
+        def raising(exc):
+            def handler(request):
+                raise exc
+            return handler
+        exc, _ = self.fails(raising(httpx2.ConnectError("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "connection")
+        exc, _ = self.fails(raising(httpx2.ReadTimeout("zebra")), "unavailable", requests=3)
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+
+    def test_the_overall_limit(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.05):
+            exc, _ = self.fails(slow, "unavailable")
+        self.assertEqual(telemetry.error_type(exc), "timeout")
+        # A question's two calls fit in the proxy's 300 s.
+        self.assertLess(2 * anthropic_client.CALL_SECONDS, 300)
+
+    def test_a_long_retry_after_ends_at_the_overall_limit(self):
+        async def forever(seconds):
+            await asyncio.Event().wait()
+        with patch.object(anthropic_client, "CALL_SECONDS", 0.2), hosted(error(429, retry_after="50")) as calls, \
+                patch("anyio.sleep", forever), self.assertRaises(AnswerModelError) as caught:
+            ask()
+        self.assertEqual((caught.exception.reason, len(calls.requests)), ("unavailable", 1))
+
+    def test_unreadable_replies(self):
+        for name, response in (
+                ("text", httpx2.Response(200, text="zebra", headers={"content-type": "text/plain"})),
+                ("broken JSON", httpx2.Response(200, text="{zebra", headers={"content-type": "application/json"})),
+                ("another object", httpx2.Response(200, json={"zebra": 1})),
+                ("a list", httpx2.Response(200, json=["zebra"]))):
+            with self.subTest(name):
+                self.fails(lambda request, response=response: response, "unavailable")
+
+    def test_unusable_answers(self):
+        text = {"type": "text", "text": "Half an answ"}
+        self.fails(reply(body=message(text, stop="refusal")), "declined")
+        for stop in ("max_tokens", "pause_turn", "model_context_window_exceeded", "zebra"):
+            with self.subTest(stop=stop):
+                self.fails(reply(body=message(text, stop=stop)), "incomplete")
+        self.fails(reply(body=message({"type": "thinking", "thinking": "private thoughts", "signature": "s"})),
+                   "incomplete")
+        self.fails(reply(body=message({"type": "text", "text": " \n"})), "incomplete")
+
+    def test_a_strange_request_id_is_not_logged(self):
+        _, line = self.fails(error(400, request_id="zebra zebra"), "request_refused")
+        self.assertIn("request ID none", line)
+
+    def test_cancellation_passes_through(self):
+        async def slow(request):
+            await asyncio.Event().wait()
+
+        async def run():
+            task = asyncio.create_task(anthropic_client.chat("s", "u"))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await task
+        # asyncio's own sleep here: hosted() replaces only anyio's.
+        with hosted(slow), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run())
+
+
+class SecrecyTests(unittest.TestCase):
+    def test_nothing_private_is_logged_after_a_success(self):
+        # A subprocess, so that the SDK is imported with its debug logging asked for.
+        code = (
+            "import asyncio, logging, sys\n"
+            "logging.basicConfig(level=logging.DEBUG)\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import test_anthropic_answer as t\n"
+            "with t.hosted():\n"
+            "    assert t.ask() == 'Seven days.'\n")
+        env = {**os.environ, "ANTHROPIC_LOG": "debug", "RAG_TEST_API_DIR": API_DIR}
+        run = subprocess.run([sys.executable, "-c", code, str(Path(__file__).resolve().parent)],
+                             cwd=API_DIR, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-1000:])
+        self.assertIn("DEBUG", run.stderr)         # debug logging was on
+        for text in (KEY, "zebra", "System text", "Seven", "private thoughts"):
+            self.assertNotIn(text, run.stdout + run.stderr)
+
+    def test_telemetry_gets_only_the_name(self):
+        self.assertIn("anthropic.chat", telemetry.SPAN_NAMES)
+        self.assertIn("anthropic.chat", telemetry.DEPENDENCIES)
+        seen = []
+        real = telemetry.span
+
+        def span(name, *args, **kwargs):
+            seen.append((name, args, kwargs))
+            return real(name, *args, **kwargs)
+        with patch.object(telemetry, "span", span), hosted():
+            ask()
+        self.assertEqual(seen, [("anthropic.chat", (), {})])
+
+
+# ── A question, with each provider ───────────────────────────────────────────
+
+class QueryTests(unittest.TestCase):
+    def ask(self, response_format="end_user", chat=None):
+        chunks = [{"content": PASSAGE, "source_file": "a.txt", "chunk_index": 0, "score": 0.9}]
+        self.embed = AsyncMock(return_value=[0.1])
+        self.chat = chat or AsyncMock(side_effect=["Rewritten", "Local answer"])
+        body = QueryRequest(question=QUESTION, collection="Docs", retrieval_mode="hnsw",
+                            response_format=response_format)
+        with patch.object(ollama_client, "chat", self.chat), patch.object(ollama_client, "embed", self.embed), \
+                patch.object(rag_pipeline.wc, "near_vector_query", AsyncMock(return_value=chunks)), \
+                patch.object(query.access, "check", AsyncMock(return_value=True)), \
+                patch.object(query.wc, "collection_exists", AsyncMock(return_value=True)), \
+                patch.object(query.metrics, "record", AsyncMock()):
+            return asyncio.run(query.run_query(body))
+
+    def test_ollama_answers_by_default(self):
+        with patch.object(anthropic_client, "chat", AsyncMock()) as claude:
+            result = self.ask()
+        self.assertEqual(result.answer, "Local answer")
+        self.assertEqual(self.chat.await_count, 2)
+        self.embed.assert_awaited_once_with("Rewritten")
+        claude.assert_not_called()
+
+    def test_claude_rewrites_and_answers(self):
+        for response_format in ("end_user", "engineer"):
+            with self.subTest(response_format), hosted() as calls:
+                result = self.ask(response_format)
+                self.assertEqual(len(calls.requests), 2)
+                self.chat.assert_not_called()           # no local answer
+                self.embed.assert_awaited_once()        # the embedding stays local
+                rewrite, answer = (json.loads(r.content) for r in calls.requests)
+                self.assertEqual(rewrite["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                self.assertNotIn(PASSAGE, json.dumps(rewrite))
+                self.assertIn(PASSAGE, answer["messages"][0]["content"])
+                self.assertIn("Seven days.", result.model_dump_json())
+                self.assertNotIn("private thoughts", result.model_dump_json())
+
+    def test_a_temperature_is_not_sent(self):
+        with hosted() as calls:
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        self.assertNotIn("temperature", json.loads(calls.requests[0].content))
+        chat = AsyncMock(return_value="x")
+        with patch.object(ollama_client, "chat", chat):
+            asyncio.run(rag_pipeline._answer_llm("s", "u", temperature=0.2))
+        chat.assert_called_once_with("s", "u", temperature=0.2)
+
+    def test_the_error_answers(self):
+        cases = ((error(401), 502, "ANSWER_MODEL_ERROR", "key_refused"),
+                 (error(402), 502, "ANSWER_MODEL_ERROR", "billing"),
+                 (error(404), 502, "ANSWER_MODEL_ERROR", "model_not_found"),
+                 (error(400), 502, "ANSWER_MODEL_ERROR", "request_refused"),
+                 (error(429), 503, "ANSWER_MODEL_ERROR", "rate_limited"),
+                 (error(529), 503, "SERVICE_UNAVAILABLE", None),
+                 (reply(body=message(stop="refusal")), 502, "ANSWER_MODEL_ERROR", "declined"),
+                 (reply(body=message(stop="max_tokens")), 502, "ANSWER_MODEL_ERROR", "incomplete"))
+        for handler, status, code, reason in cases:
+            with self.subTest(reason=reason), hosted(handler):
+                response = self.ask()
+                body = json.loads(response.body)["error"]
+                self.assertEqual((response.status_code, body["code"]), (status, code))
+                self.assertEqual(body["detail"], {"collection": "Docs", **({"reason": reason} if reason else {})})
+                self.assertNotIn("zebra", response.body.decode())
+                self.assertNotIn(KEY, response.body.decode())
+                self.chat.assert_not_called()           # never falls back to the local model
+                if reason is None:
+                    self.assertIn("the Anthropic API could not be reached", body["message"])
+
+    def test_every_reason_has_an_answer(self):
+        reasons = {*anthropic_client._REASONS.values(), "request_refused", "declined", "incomplete"}
+        self.assertEqual(set(query._HOSTED_FAILURES), reasons)
+
+    def test_a_local_failure_still_names_the_local_model(self):
+        response = self.ask(chat=AsyncMock(side_effect=httpx.ConnectError("x")))
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Ollama", json.loads(response.body)["error"]["message"])
+
+
+# ── A collection's answer settings (#1106), with each provider ───────────────
+
+class CollectionRulesTests(rules.RouteCase):
+    """The same settings give both providers the same prompt; `test_answer_config.py`
+    has what that prompt must be."""
+
+    def claude(self, collection="Corpus", response_format="end_user"):
+        """The (rewrite, answer) requests Claude gets for one question."""
+        rules.Ollama.bodies = []
+        with hosted() as calls:
+            asyncio.run(self.query(collection, response_format))
+        self.assertEqual(rules.Ollama.bodies, [])       # none went to the local model
+        self.assertEqual(len(calls.requests), 2)
+        return [json.loads(request.content) for request in calls.requests]
+
+    def test_every_setting_reaches_both_providers_alike(self):
+        cases = (None, {}, {"temperature": 0}, {"temperature": 0.2}, {"rules": "R1"}, {"scope": "S1"},
+                 {"scope": "S1", "out_of_scope_reply": "O1"}, {"no_answer_reply": "N1"},
+                 {"handoff_topics": ["T1"], "handoff_reply": "H1"}, rules.FULL)
+        for fields in cases:
+            if fields is not None:
+                self.put("Corpus", **fields)
+            # Code uses these two; no model gets the source's name (#1107).
+            texts = [text for name, value in (fields or {}).items() if name not in ("temperature", "reference_source")
+                     for text in (value if isinstance(value, list) else [value])]
+            for response_format, base in rules.BASES.items():
+                with self.subTest(fields=fields, response_format=response_format):
+                    local = self.ask(response_format=response_format)
+                    claude = self.claude(response_format=response_format)
+                    for ours, theirs in zip(local, claude):
+                        system, user = (m["content"] for m in ours["messages"])
+                        # The whole request, so no temperature or other option is in it.
+                        self.assertEqual(theirs, {"model": "claude-opus-5-5", "max_tokens": 16000, "system": system,
+                                                  "messages": [{"role": "user", "content": user}]})
+                    self.assertEqual(claude[0]["system"], rag_pipeline.REFORMULATE_SYSTEM)
+                    if texts:
+                        self.assertTrue(claude[1]["system"].startswith(base + "\n\n"))
+                        self.assertTrue(claude[1]["system"].endswith("\n\n" + rag_pipeline.ANSWER_SETTINGS_END))
+                        for text in texts:
+                            self.assertIn(text, claude[1]["system"])
+                        if "reference_source" in fields:
+                            self.assertNotIn(fields["reference_source"], json.dumps(claude))
+                    else:
+                        self.assertEqual(claude[1]["system"], base)
+                    # The local model still gets the temperature, with the answer only.
+                    self.assertNotIn("temperature", local[0]["options"])
+                    self.assertEqual(local[1]["options"].get("temperature"), (fields or {}).get("temperature"))
+
+    def test_claude_gets_only_the_named_collections_settings(self):
+        self.cols.create("Plain")
+        self.put("Corpus", rules="corpus-rule", temperature=0)
+        self.put("Other", rules="other-rule")
+        names = ("Corpus", "Other", "Plain")
+
+        async def slow(request):
+            await asyncio.sleep(0)                      # lets questions asked together interleave
+            return reply()(request)
+
+        async def together():
+            await asyncio.gather(*(self.query(name) for name in names * 5))
+        with hosted(slow) as calls:
+            asyncio.run(together())
+        bodies = [json.loads(request.content) for request in calls.requests]
+        answers = [body for body in bodies if "a passage of " in body["messages"][0]["content"]]
+        self.assertEqual((len(bodies), len(answers)), (30, 15))
+        answers += [self.claude(name)[1] for name in names]     # and one after the other
+        for body in answers:
+            name = next(n for n in names if f"a passage of {n}" in body["messages"][0]["content"])
+            for owner, text in (("Corpus", "corpus-rule"), ("Other", "other-rule")):
+                self.assertEqual(text in body["system"], name == owner, (name, body["system"]))
+            if name == "Plain":
+                self.assertEqual(body["system"], rag_pipeline.SYNTHESIS_END_USER_SYSTEM)
+
+    def test_damaged_settings_send_nothing_to_claude(self):
+        self.put("Corpus", rules="Be brief.")
+        self.path("Corpus").write_text("{")
+        with hosted() as calls, self.assertLogs("services.answer_config", "WARNING"):
+            self.code(self.question(), 409, "ANSWER_SETTINGS_INVALID")
+            self.assertEqual(calls.requests, [])
+            self.assertEqual(self.save(rules="repaired").status_code, 201)
+            self.assertEqual(self.question().status_code, 200)
+            self.assertIn("repaired", json.loads(calls.requests[1].content)["system"])
+        self.assertEqual(rules.Ollama.bodies, [])
+
+    def test_a_failed_call_does_not_repeat_the_settings(self):
+        self.put("Corpus", rules=rules.MARK)
+        refused = reply(400, {"type": "error", "error": {"type": "x", "message": rules.MARK}})
+
+        def handler(request):
+            return (refused if rules.MARK in request.content.decode() else reply())(request)
+        with hosted(handler) as calls, all_logs() as logs:
+            answer = self.question()
+        self.assertEqual(len(calls.requests), 2)        # the answer's call carried them, and failed
+        self.code(answer, 502, "ANSWER_MODEL_ERROR")
+        self.assertNotIn("Zebra", answer.text + logs.getvalue())
+
+
+# ── Health and model checks ──────────────────────────────────────────────────
+
+class ModelCheckTests(unittest.TestCase):
+    MODELS = {"embed_model": "embed:1", "answer_llm_model": "answer:1", "build_llm_model": "build:1"}
+
+    def setUp(self):
+        for name, value in self.MODELS.items():
+            patcher = patch.object(settings, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def health(self, up=True):
+        def tags(request):
+            if not up:
+                raise httpx.ConnectError("down")
+            return httpx.Response(200, json={"models": [{"name": "embed:1"}, {"name": "build:1"}]})
+        real = httpx.AsyncClient
+        with patch.object(ollama_client.httpx, "AsyncClient",
+                          lambda **kw: real(**{**kw, "transport": httpx.MockTransport(tags)})):
+            return asyncio.run(ollama_client.check_health())
+
+    def test_required_models(self):
+        self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1", "build:1"])
+        with hosted():
+            self.assertEqual(ollama_client.required_models(), ["embed:1", "build:1"])
+            with patch.object(settings, "build_llm_model", "answer:1"):
+                self.assertEqual(ollama_client.required_models(), ["embed:1", "answer:1"])
+
+    def test_health(self):
+        entry = {"status": "ok", "latency_ms": None, "model": "claude-opus-5-5", "provider": "anthropic"}
+        for up in (True, False):
+            with self.subTest(up=up), hosted() as calls:
+                found = self.health(up)
+                self.assertEqual(found["llm"], entry)
+                self.assertFalse(found["same_model"])
+                self.assertEqual(found["build_llm"]["status"], "ok" if up else "error")
+                self.assertEqual(calls.requests, [])            # never calls Anthropic
+        self.assertNotIn("provider", self.health()["llm"])
+        self.assertNotEqual(self.health()["llm"]["status"], "ok")   # answer:1 is missing, as today
+
+    def test_the_import_note(self):
+        def notes(asked):
+            with tempfile.TemporaryDirectory() as folder, \
+                    patch.object(importer.model_bundle, "bundled_models", return_value=[]), \
+                    patch.object(importer, "_ollama_reports", lambda model: asked.append(model) or model == "embed:1"):
+                return importer._ensure_models_external(Path(folder), {})
+        asked = []
+        self.assertIn("ollama pull answer:1", notes(asked)[-1])
+        self.assertEqual(asked, ["embed:1", "answer:1"])
+        asked = []
+        with hosted():
+            self.assertEqual(notes(asked), [
+                "model 'embed:1' reported by the external Ollama",
+                "the Anthropic API (claude-opus-5-5) answers questions here, so no local answer model was checked"])
+        self.assertEqual(asked, ["embed:1"])
+
+
+# ── The overlay and the files around it ──────────────────────────────────────
+
+class OverlayTests(unittest.TestCase):
+    def test_it_changes_only_the_api(self):
+        text = (ROOT / "docker-compose.anthropic.yml").read_text()
+        body = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(body, [
+            "services:", "  api:", "    environment:",
+            "      ANSWER_LLM_PROVIDER: anthropic",
+            '      ANTHROPIC_MODEL: "${ANTHROPIC_MODEL:-}"',
+            "      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key",
+            "    secrets:", "      - anthropic_api_key",
+            "secrets:", "  anthropic_api_key:",
+            '    file: "${ANTHROPIC_API_KEY_FILE:?set it to the path of the file that holds your Anthropic API key}"'])
+        self.assertIn("DATA LEAVES THIS HOST", text)
+
+    def test_the_base_file_says_nothing_about_it(self):
+        base = (ROOT / "docker-compose.yml").read_text()
+        self.assertNotIn("ANTHROPIC", base)
+        self.assertNotIn("ANSWER_LLM_PROVIDER", base)
+
+    def test_the_implementation_copies_match(self):
+        # IMPLEMENTATION.md's copies of the hosted-answer files (#1167); api/main.py and
+        # api/config.py are checked by test_auth.py.
+        document = (ROOT / "IMPLEMENTATION.md").read_text()
+        for name in ("api/services/anthropic_client.py", "scripts/verify/anthropic_config.py",
+                     "scripts/tests/test_anthropic_answer.py"):
+            with self.subTest(name=name):
+                header = "### " + name + "\n\n```"
+                start = document.index("\n", document.index(header) + len(header)) + 1
+                end = document.index("\n```\n", start)
+                self.assertEqual(document[start:end], (ROOT / name).read_text().rstrip("\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()
+```

@@ -87,6 +87,7 @@ ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/ingest/config"): "ingest.config",
     ("POST", "/retrieval/config"): "retrieval.config",
     ("POST", "/answer/config"): "answer.config",                      # #1106
+    ("PUT", "/anonymous-qa/settings"): "anonymous-qa.settings",       # #1109
     ("POST", "/export"): "export",
     ("POST", "/import"): "import",
     ("POST", "/tune/rechunk"): "tune.rechunk",
