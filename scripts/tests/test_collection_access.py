@@ -34,9 +34,11 @@ API_DIR = os.environ.get("RAG_TEST_API_DIR") or str(Path(__file__).resolve().par
 sys.path.insert(0, API_DIR)
 
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 
 from config import settings
 from main import app
+from models.schemas import COLLECTION_NAME_MAX, CollectionName
 from auth import access, passwords, store
 from services import audit, exporter, goldstandard, importer, ingest_pipeline, rag_pipeline
 from services import weaviate_client as wc
@@ -1445,6 +1447,128 @@ class StagingNameTests(unittest.TestCase):
                 self.assertEqual(target, access.canonical(name))
                 self.assertEqual(names, (access.canonical(name),))
                 self.assertLess(elapsed, 1.0)
+
+
+class CollectionNameLengthTests(AccessTestCase):
+    """A collection name a caller sends is at most Weaviate's 255 characters
+    (#1197): the longest names the product makes itself still work, and a longer
+    one is refused with 422 before access.chain, whose work grows with the
+    name's length, ever sees it."""
+
+    AT_LIMIT = "A" * 214 + "__tuning_" + "6" * 32               # a staging copy's name
+    IMPORT_AT_LIMIT = "A" * 211 + "__importing_" + "7" * 32
+    OVER = "a" * 256
+    # 61,501 characters: far over the limit, yet a URL the test client still sends
+    # (it refuses one over 65,536 characters).
+    NESTED_LONG = "A" + ("__tuning_" + "8" * 32) * 1500
+
+    def unavailable(self, *args, **kwargs):
+        raise rag_pipeline.ServiceUnavailable("Ollama")
+
+    def invalid(self, answer):
+        self.assertEqual((answer.status_code, answer.json()["error"]["code"]), (422, "INVALID_PARAMETER"),
+                         answer.text[:300])
+
+    def upload(self, name):
+        return self.client.post("/ingest/upload", data={"collection": name},
+                                files={"files": ("a.txt", b"text", "text/plain")}, headers=self.as_("eng"))
+
+    def test_a_name_at_the_limit_is_accepted(self):
+        self.assertEqual(COLLECTION_NAME_MAX, 255)
+        names = TypeAdapter(CollectionName)
+        for name in (self.AT_LIMIT, self.IMPORT_AT_LIMIT):
+            self.assertEqual(len(name), 255)
+            self.assertEqual(names.validate_python(name), name)
+        self.assertEqual(names.validate_python("a" * 255), "A" + "a" * 254)
+        self.collections.add(self.AT_LIMIT)
+        answer = self.client.get(f"/collections/{self.AT_LIMIT}/access", headers=self.as_("eng"))
+        self.assertEqual(answer.status_code, 200, answer.text)
+        with patch.object(rag_pipeline, "run_query", self.unavailable):
+            answer = self.client.post("/query", json={"question": "What?", "collection": self.AT_LIMIT},
+                                      headers=self.as_("eng"))
+        self.assertEqual(answer.status_code, 503, answer.text)
+
+    def test_a_name_over_the_limit_is_refused(self):
+        eng = self.as_("eng")
+        with patch.object(rag_pipeline, "run_query", self.unavailable):
+            answers = {
+                "body": self.client.post("/query", json={"question": "What?", "collection": self.OVER}, headers=eng),
+                "path": self.client.get(f"/collections/{self.OVER}/access", headers=eng),
+                "delete": self.client.delete(f"/collections/{self.OVER}?confirm=true", headers=eng),
+                "query": self.client.get(f"/metrics/latency?collection={self.OVER}", headers=eng),
+                "form": self.upload(self.OVER),
+            }
+        for where, answer in answers.items():
+            with self.subTest(where=where):
+                self.invalid(answer)
+                self.assertNotIn(self.OVER, answer.text)
+        self.assertEqual(self.records("collection.access.refused"), [])
+
+    def test_a_long_nested_suffix_name_never_reaches_chain(self):
+        lengths = []
+        original = access.chain
+
+        def recording(name):
+            lengths.append(len(name))
+            return original(name)
+
+        with patch.object(access, "chain", recording), patch.object(rag_pipeline, "run_query", self.unavailable):
+            started = time.monotonic()
+            answers = (self.client.post("/query", json={"question": "What?", "collection": self.NESTED_LONG},
+                                        headers=self.as_("eng")),
+                       self.upload(self.NESTED_LONG),
+                       self.client.get(f"/metrics/latency?collection={self.NESTED_LONG}", headers=self.as_("eng")))
+            elapsed = time.monotonic() - started
+        for answer in answers:
+            self.invalid(answer)
+        self.assertTrue(all(n <= COLLECTION_NAME_MAX for n in lengths), lengths)
+        self.assertLess(elapsed, 5.0)
+
+    def test_every_route_that_takes_a_collection_name_refuses_one_over_the_limit(self):
+        """Reviewer test (#1197): each other route whose collection name is a
+        CollectionName, in the path or the body, refuses a 256-character name with
+        422 INVALID_PARAMETER, without repeating it and before any access refusal."""
+        over, eng = self.OVER, self.as_("eng")
+        requests = {
+            "POST /collections": ("post", "/collections", {"name": over}),
+            "PUT /collections/{name}/access": ("put", f"/collections/{over}/access", {"restricted": False}),
+            "GET /ingest/config/{collection}": ("get", f"/ingest/config/{over}", None),
+            "GET /retrieval/config/{collection}": ("get", f"/retrieval/config/{over}", None),
+            "GET /answer/config/{collection}": ("get", f"/answer/config/{over}", None),
+            "GET /tune/{collection}": ("get", f"/tune/{over}", None),
+            "POST /retrieval/config": ("post", "/retrieval/config", {"collection": over, "top_k": 4}),
+            "POST /answer/config": ("post", "/answer/config", {"collection": over, "rules": "Be brief."}),
+            "POST /export": ("post", "/export", {"collection": over}),
+            "POST /goldstandard/generate": ("post", "/goldstandard/generate", {"collection": over}),
+            "POST /tune/reindex": ("post", "/tune/reindex", {"collection": over}),
+            "POST /prepare/import": ("post", "/prepare/import", {"collection": over, "all": True}),
+        }
+        for where, (method, url, body) in requests.items():
+            with self.subTest(where=where):
+                kwargs = {"headers": eng} if body is None else {"headers": eng, "json": body}
+                answer = getattr(self.client, method)(url, **kwargs)
+                self.invalid(answer)
+                self.assertNotIn(over, answer.text)
+        self.assertEqual(self.records("collection.access.refused"), [])
+
+    def test_the_upload_form_accepts_a_name_at_the_limit(self):
+        """Reviewer test (#1197): the form field's own max_length lets a
+        255-character name through to the handler, which applies the stored-name
+        rule; only a longer one is refused."""
+        started = []
+
+        async def start(collection, *args, **kwargs):
+            started.append(collection)
+            return "job-1197"
+
+        self.collections.add(self.AT_LIMIT)
+        lower = "a" + self.AT_LIMIT[1:]
+        with patch.object(ingest_pipeline, "start_ingest_job", start):
+            for name in (self.AT_LIMIT, lower):
+                answer = self.upload(name)
+                self.assertEqual(answer.status_code, 202, answer.text[:300])
+            self.invalid(self.upload(lower + "x"))
+        self.assertEqual(started, [self.AT_LIMIT, self.AT_LIMIT])
 
 
 if __name__ == "__main__":

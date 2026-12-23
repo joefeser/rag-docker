@@ -35,8 +35,13 @@ SearchEf = Annotated[int, BeforeValidator(_numeric), Field(ge=SEARCH_EF_MIN, le=
 OVERLAP_RULE = "chunk_overlap must be smaller than chunk_size for overlap/language"
 # A collection name as a caller sends it, replaced by the name Weaviate stores
 # (first character upper-cased), so every file, registry entry, session, metric
-# and guard is keyed by one spelling (#372).
-CollectionName = Annotated[str, AfterValidator(canonical)]
+# and guard is keyed by one spelling (#372). At most COLLECTION_NAME_MAX
+# characters, checked before that: Weaviate's longest class name
+# (ClassNameMaxLength in its entities/schema/validation.go), so a longer one
+# can't be a collection and is refused, 422 INVALID_PARAMETER, before it reaches
+# access.chain, whose work grows with the name's length (#1197).
+COLLECTION_NAME_MAX = 255
+CollectionName = Annotated[str, Field(max_length=COLLECTION_NAME_MAX), AfterValidator(canonical)]
 
 
 # ── Collections ──────────────────────────────────────────────────────────────
