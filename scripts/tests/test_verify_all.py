@@ -133,7 +133,7 @@ class AllShTests(unittest.TestCase):
                               ({'RAG_VERIFY_TELEMETRY': '1', 'RAG_SKIP_SLOW': '1'}, 0)):
             with self.subTest(env=env):
                 self.log.unlink(missing_ok=True)
-                result = self.run_all('15', **env)
+                result = self.run_all('27_telemetry', **env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.prechecks(), expected)
                 skipped = 'LLM pre-check skipped: no selected suite calls the LLM.' in result.stdout

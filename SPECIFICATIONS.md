@@ -6388,6 +6388,9 @@ layer hashes against that config; never trust archive tags or image overrides.
 Missing/mismatched optional images fail without pulling. Default offline behavior
 remains unchanged.
 
+- [x] `package-offline.sh --telemetry` includes the selected Collector image and its integrity/platform manifest; `install-offline.sh --telemetry` validates the archive against the tracked config identity and layer hashes before loading it, then starts Compose with the checked local image and never pulls. The default offline package and install path remain unchanged (#285, #517).
+  *Evidence: #285's maintainer-approved disposable `stack.sh run --telemetry` completed all eight suites, including its end-to-end telemetry acceptance, on 2026-10-24 (recorded in #517). `scripts/tests/test_collector.py` covers offline archive identity/layers, platform selection, tampering, optional packaging and installation, and the emitted telemetry install command.*
+
 The registered disposable telemetry suite distinguishes default-mode checks from
 explicit `--telemetry` acceptance. Enabled acceptance must decode received
 protobuf after the actual Collector: a real synthetic query and concurrent jobs
